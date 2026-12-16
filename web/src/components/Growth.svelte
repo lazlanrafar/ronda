@@ -48,7 +48,7 @@
     {:else if !growth}
       <p class="text-muted-ink" role="status">Loading changes.</p>
     {:else if growth.since === null}
-      <p class="text-muted-ink">There is no older scan yet. Ronda keeps the first scan of each day, so come back tomorrow.</p>
+      <p class="text-muted-ink">There is no older scan yet. Temuku keeps the first scan of each day, so come back tomorrow.</p>
     {:else}
       <div class="grid gap-6">
         {#each lists as { title, items } (title)}

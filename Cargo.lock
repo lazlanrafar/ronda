@@ -728,51 +728,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ronda-agent"
-version = "0.4.0"
-dependencies = [
- "flate2",
- "libc",
- "ronda-proto",
- "rustls",
- "serde",
- "serde_json",
- "tungstenite",
- "ureq",
- "webpki-roots",
-]
-
-[[package]]
-name = "ronda-hub"
-version = "0.4.0"
-dependencies = [
- "argon2",
- "axum",
- "flate2",
- "futures-util",
- "getrandom 0.3.4",
- "hmac",
- "ronda-proto",
- "rusqlite",
- "rust-embed",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
- "tokio",
- "tower",
- "tungstenite",
- "ureq",
-]
-
-[[package]]
-name = "ronda-proto"
-version = "0.4.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "rsqlite-vfs"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1068,6 +1023,51 @@ name = "sync_wrapper"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
+
+[[package]]
+name = "temuku-agent"
+version = "0.5.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "rustls",
+ "serde",
+ "serde_json",
+ "temuku-proto",
+ "tungstenite",
+ "ureq",
+ "webpki-roots",
+]
+
+[[package]]
+name = "temuku-hub"
+version = "0.5.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "flate2",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hmac",
+ "rusqlite",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "temuku-proto",
+ "tokio",
+ "tower",
+ "tungstenite",
+ "ureq",
+]
+
+[[package]]
+name = "temuku-proto"
+version = "0.5.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "thiserror"

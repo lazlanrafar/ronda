@@ -23,7 +23,7 @@
   }
 </script>
 
-<Gate title="Log in to Ronda" note="No account? An admin of this hub can invite you.">
+<Gate title="Log in to Temuku" note="No account? An admin of this hub can invite you.">
     <Form run={login} action="Log in">
       <label class="grid gap-1">
         <span>Username or email</span>

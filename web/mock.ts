@@ -40,7 +40,7 @@ const groups = [
   g('coolify', 'postgres-z0k4', 4.2, 910, 'Shop', 'supabase'), g('coolify', 'kong-z0k4', 0.6, 240, 'Shop', 'supabase'),
   g('coolify', 'studio-a-very-long-container-name-z0k4-that-must-not-break-the-table', 0.1, 190, 'Shop', 'supabase'),
   g('coolify', 'blog-w0o8', 0.3, 160, 'Personal', 'blog'), g('container', 'coolify', 2.2, 410), g('container', 'coolify-proxy', 0.8, 60),
-  ...['docker', 'ssh', 'cron', 'systemd-journald', 'ronda-agent', 'fail2ban', 'containerd', 'rsyslog', 'snapd', 'ufw', 'chrony', 'dbus', 'polkit', 'udisks2', 'getty@tty1'].map((n, i) => g('service', `${n}.service`, 1.2 / (i + 1), 140 / (i + 1))),
+  ...['docker', 'ssh', 'cron', 'systemd-journald', 'temuku-agent', 'fail2ban', 'containerd', 'rsyslog', 'snapd', 'ufw', 'chrony', 'dbus', 'polkit', 'udisks2', 'getty@tty1'].map((n, i) => g('service', `${n}.service`, 1.2 / (i + 1), 140 / (i + 1))),
 ]
 const d = (kind: DiskItem['kind'], name: string, gb: number, unused = false): DiskItem => ({ kind, name, bytes: gb * GB, unused })
 const items = [
@@ -49,7 +49,7 @@ const items = [
   d('build_cache', 'build cache', 24.8, true), d('log', '/var/log/journal', 3.9), d('container', 'api-k8s0c4w', 0.3), d('folder', '/data/coolify/backups', 18.4), d('folder', '/home', 2.2),
 ]
 const summary = (id: string, name: string, over: Partial<ServerSummary>): ServerSummary => ({
-  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '0.4.0', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
+  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '0.5.0', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
   disk_used: 74 * GB, disk_total: 193 * GB, top: { name: 'Shop / api', cpu_pct: 12.4, mem_bytes: 1420 * MB }, alerts: [], apps_down: [], disk_full_days: null, muted_until: null, thresholds: { ...thresholds }, ...over,
 })
 const empty = { cpu_pct: null, mem_used: null, mem_total: null, disk_used: null, disk_total: null, top: null, agent_version: null, last_seen: null }
@@ -68,7 +68,7 @@ const report = (s: ServerSummary): Report => ({
   v: 1, agent_version: s.agent_version!, hostname: s.name, os: 'Ubuntu 24.04.3 LTS', arch: 'x86_64', kernel: '6.8.0-71-generic', uptime_secs: 3456789, cores: 4, interval_secs: 10,
   cpu_pct: s.cpu_pct!, load: [0.92, 1.1, 0.87], mem_total: s.mem_total!, mem_used: s.mem_used!, swap_total: 2 * GB, swap_used: 0.3 * GB,
   disks: [{ mount: '/', fs: 'ext4', total: s.disk_total!, used: s.disk_used! }, { mount: '/mnt/backup', fs: 'xfs', total: 100 * GB, used: 22 * GB }],
-  net_rx_bps: 2e5, net_tx_bps: 9e4, groups, procs: ['postgres', 'node', 'dockerd', 'traefik', 'ronda-agent'].map((name, i) => ({ pid: 1200 + i * 317, name, cpu_pct: 9 / (i + 1), mem_bytes: (800 * MB) / (i + 1) })),
+  net_rx_bps: 2e5, net_tx_bps: 9e4, groups, procs: ['postgres', 'node', 'dockerd', 'traefik', 'temuku-agent'].map((name, i) => ({ pid: 1200 + i * 317, name, cpu_pct: 9 / (i + 1), mem_bytes: (800 * MB) / (i + 1) })),
 })
 const apps: WatchedApp[] = [
   ...['Shop / api', 'Shop / web', 'Shop / supabase', 'Personal / blog'].map((label) => ({ key: label.replace(' / ', '/'), kind: 'coolify' as const, label, running: true, watched: true, last_seen: now(), down_since: null })),
@@ -189,12 +189,12 @@ function usersRoute(req: Request, url: URL, body: any): Response | null {
   return Response.json(u)
 }
 
-const enrolled = (server: ServerSummary) => ({ server, install_command: `curl -fsSL https://ronda.example.com/install.sh | sudo RONDA_HUB=https://ronda.example.com RONDA_TOKEN=rnd_mock_${server.id} sh` })
+const enrolled = (server: ServerSummary) => ({ server, install_command: `curl -fsSL https://temuku.example.com/install.sh | sudo TEMUKU_HUB=https://temuku.example.com TEMUKU_TOKEN=tmk_mock_${server.id} sh` })
 
 async function apiRoute(req: Request, url: URL): Promise<Response> {
   const key = `${req.method} ${url.pathname.slice(4)}`
   const body = await req.json().catch(() => ({}))
-  if (key === 'GET /me') return Response.json({ setup_required: setup, authenticated: !!me(), totp_enabled: me()?.totp_enabled ?? false, version: '0.4.0', user: me() ? { id: me()!.id, username: me()!.username, email: me()!.email, role: me()!.role } : null })
+  if (key === 'GET /me') return Response.json({ setup_required: setup, authenticated: !!me(), totp_enabled: me()?.totp_enabled ?? false, version: '0.5.0', user: me() ? { id: me()!.id, username: me()!.username, email: me()!.email, role: me()!.role } : null })
   if (key === 'POST /setup') {
     if (!setup) return fail(409, 'already_set_up', 'This hub is set up already. Log in.')
     const username = String(body.username).toLowerCase()
@@ -242,7 +242,7 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
     if (shortPassword(body.password)) return weak()
     return passwords.set(own.id, body.password), none()
   }
-  if (key === 'POST /totp/start') return Response.json({ secret: 'JBSWY3DPEHPK3PXP', otpauth_url: 'otpauth://totp/Ronda?secret=JBSWY3DPEHPK3PXP&issuer=Ronda' })
+  if (key === 'POST /totp/start') return Response.json({ secret: 'JBSWY3DPEHPK3PXP', otpauth_url: 'otpauth://totp/Temuku?secret=JBSWY3DPEHPK3PXP&issuer=Temuku' })
   if (key === 'POST /totp/enable' || key === 'POST /totp/disable') {
     if (body.code !== '123456') return fail(401, 'bad_code', 'The code is wrong or expired. Try the next one.')
     return (own.totp_enabled = key.endsWith('enable')), none()

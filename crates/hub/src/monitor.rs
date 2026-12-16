@@ -1,7 +1,7 @@
 //! Server state: ingesting reports and summaries.
 use crate::{alerts, api::ApiError, apps, auth::User, disk, App};
 use flate2::read::GzDecoder;
-use ronda_proto::{Group, Report, PROTOCOL};
+use temuku_proto::{Group, Report, PROTOCOL};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, io::Read};
@@ -193,7 +193,7 @@ pub fn pct(used: u64, total: u64) -> f64 {
     if total == 0 { 0.0 } else { (used as f64 / total as f64 * 100.0).min(100.0) }
 }
 
-pub fn fullest_disk(r: &Report) -> Option<&ronda_proto::Disk> {
+pub fn fullest_disk(r: &Report) -> Option<&temuku_proto::Disk> {
     r.disks.iter().max_by(|a, b| pct(a.used, a.total).total_cmp(&pct(b.used, b.total)))
 }
 

@@ -1,6 +1,6 @@
 //! What fills the disk: Docker, logs and the largest folders. Runs in its own low priority thread.
 use crate::docker;
-use ronda_proto::{DiskItem, DiskKind, DiskUsage};
+use temuku_proto::{DiskItem, DiskKind, DiskUsage};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn folders_split_and_count_hard_links_once() {
-        let root = std::env::temp_dir().join(format!("ronda-folders-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("temuku-folders-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for d in ["big/a", "big/b", "skipped"] {
             fs::create_dir_all(root.join(d)).unwrap();

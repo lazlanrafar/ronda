@@ -1,8 +1,8 @@
 //! The live channel: one WebSocket to the hub, opened by this agent, for a sample every second while somebody
-//! looks at Ronda. The hub can only switch that on and off. Anything else it sends ends the connection, so a
+//! looks at Temuku. The hub can only switch that on and off. Anything else it sends ends the connection, so a
 //! hub in the wrong hands still cannot make this server do anything. Normal reports do not depend on this.
 use crate::{gzip, sample::Sampler, REJECTED_RETRY};
-use ronda_proto::{LIVE_FAST, LIVE_NORMAL};
+use temuku_proto::{LIVE_FAST, LIVE_NORMAL};
 use rustls::{pki_types::ServerName, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -136,7 +136,7 @@ fn connect(hub: &str, token: &str) -> Result<(Socket, TcpStream), End> {
     let mut auth = HeaderValue::from_str(&format!("Bearer {token}")).map_err(lost)?;
     auth.set_sensitive(true);
     request.headers_mut().insert("Authorization", auth);
-    request.headers_mut().insert("User-Agent", HeaderValue::from_static(concat!("ronda-agent/", env!("CARGO_PKG_VERSION"))));
+    request.headers_mut().insert("User-Agent", HeaderValue::from_static(concat!("temuku-agent/", env!("CARGO_PKG_VERSION"))));
     let limits = WebSocketConfig::default()
         .read_buffer_size(4096)
         .write_buffer_size(0)
@@ -235,7 +235,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let hub = thread::spawn(move || hub(tungstenite::accept(listener.accept().unwrap().0).unwrap()));
-        let (mut ws, tcp) = connect(&url, "rnd_test").unwrap();
+        let (mut ws, tcp) = connect(&url, "tmk_test").unwrap();
         let end = follow(&mut ws, &tcp, &mut None);
         drop((ws, tcp));
         hub.join().unwrap();
@@ -316,7 +316,7 @@ mod tests {
                 write!(s, "HTTP/1.1 {answer}\r\nContent-Length: 0\r\n\r\n").unwrap();
                 n
             });
-            let end = connect(&url, "rnd_test").err().unwrap();
+            let end = connect(&url, "tmk_test").err().unwrap();
             assert_eq!(matches!(end, End::Refused(_)), refused, "{end:?}");
             assert!(hub.join().unwrap() > 0);
         }

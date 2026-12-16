@@ -13,7 +13,7 @@ export async function api<T = void>(method: string, path: string, body?: unknown
   const res = await fetch(`/api${path}`, {
     method,
     // The hub refuses a change without this header, which other sites cannot send.
-    headers: { 'X-Ronda': '1', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+    headers: { 'X-Temuku': '1', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body),
   }).catch(() => {
     throw new ApiFailure('network', 'The hub does not answer. Check that it runs, then try again.')

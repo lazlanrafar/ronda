@@ -1,12 +1,13 @@
 services:
   hub:
-    image: ghcr.io/lazlanrafar/ronda:latest
+    image: ghcr.io/lazlanrafar/temuku:latest
     restart: unless-stopped
     environment:
-      RONDA_PUBLIC_URL: ${RONDA_PUBLIC_URL:?set the https address of the hub}
+      TEMUKU_PUBLIC_URL: ${TEMUKU_PUBLIC_URL:?set the https address of the hub}
     volumes:
       - ronda-data:/data
     ports:
       - "127.0.0.1:8090:8090"
 volumes:
+  # The name from before v0.5. Another name would start with an empty volume.
   ronda-data:

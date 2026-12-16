@@ -1,6 +1,8 @@
-# Ronda
+# Temuku
 
 A light monitor for your Linux servers. It shows how much CPU, RAM and SSD is left on each VPS, and what is using the rest.
+
+The name comes from Bali: a *temuku* divides the water of an irrigation channel over the rice fields. Until v0.4 this app was called Ronda; see [Coming from Ronda](#coming-from-ronda).
 
 ![All servers with their use over 24 hours](docs/images/servers.jpg)
 
@@ -24,28 +26,28 @@ The hub needs an https address. Pick one way. A proxy in front must allow WebSoc
 
 | Setting | Value |
 |---|---|
-| Image | `ghcr.io/lazlanrafar/ronda:latest` |
+| Image | `ghcr.io/lazlanrafar/temuku:latest` |
 | Port | `8090` |
 | Volume | `/data` |
 | Domain | your address |
-| Environment | `RONDA_PUBLIC_URL=https://ronda.example.com` |
+| Environment | `TEMUKU_PUBLIC_URL=https://temuku.example.com` |
 
 **Docker Compose.** With [docker-compose.yml](docker-compose.yml):
 
 ```sh
-RONDA_PUBLIC_URL=https://ronda.example.com docker compose up -d
+TEMUKU_PUBLIC_URL=https://temuku.example.com docker compose up -d
 ```
 
 **Without Docker**, on Ubuntu or Debian:
 
 ```sh
-curl -fsSL https://github.com/lazlanrafar/ronda/releases/latest/download/install-hub.sh | sudo sh -s -- --url https://ronda.example.com
+curl -fsSL https://github.com/lazlanrafar/temuku/releases/latest/download/install-hub.sh | sudo sh -s -- --url https://temuku.example.com
 ```
 
 The last two listen on `127.0.0.1:8090` and need an https proxy in front. With Caddy, this is the whole configuration:
 
 ```
-ronda.example.com {
+temuku.example.com {
 	reverse_proxy 127.0.0.1:8090
 }
 ```
@@ -60,15 +62,15 @@ Open the server menu, choose **Add server** and run the command it shows on that
 
 An admin sees and changes everything. A viewer reads the servers you share with them, and nothing else. Share single servers, or put servers in a group under **Groups** and share that.
 
-Under **Users**, choose **Invite**, then send the link yourself: Ronda sends no email. The link works once, for 7 days. If somebody forgets their password, make a reset link there.
+Under **Users**, choose **Invite**, then send the link yourself: Temuku sends no email. The link works once, for 7 days. If somebody forgets their password, make a reset link there.
 
-Alerts go to the one Telegram chat or webhook of the hub. Viewers see the alerts of their servers in Ronda.
+Alerts go to the one Telegram chat or webhook of the hub. Viewers see the alerts of their servers in Temuku.
 
 ## Alerts
 
-Ronda sends one message when an alert opens and one when it ends. The limits are 90% CPU for 10 minutes, 90% RAM for 2 minutes, 85% SSD and 2 minutes offline. Change them per server under **Server settings**. It also warns when the SSD will be full within 7 days.
+Temuku sends one message when an alert opens and one when it ends. The limits are 90% CPU for 10 minutes, 90% RAM for 2 minutes, 85% SSD and 2 minutes offline. Change them per server under **Server settings**. It also warns when the SSD will be full within 7 days.
 
-**Apps that stop.** Coolify apps are watched by themselves after 30 minutes. Ronda tells you when one is gone for 5 minutes, so a normal deploy stays silent. Turn watching on or off per app, container or service under **Apps and processes**.
+**Apps that stop.** Coolify apps are watched by themselves after 30 minutes. Temuku tells you when one is gone for 5 minutes, so a normal deploy stays silent. Turn watching on or off per app, container or service under **Apps and processes**.
 
 **Maintenance.** Mute one server or all of them for a while. Alerts are still logged, and those still open are sent when the mute ends.
 
@@ -88,26 +90,37 @@ When the hub's own server goes down, its alerts stop too. Create a check at a se
 | | Update | Remove |
 |---|---|---|
 | Hub in Docker | pull the new image and start it again | remove the container and the volume |
-| Hub without Docker | run `install-hub.sh` again, without options | the same script with `--uninstall`; data stays in `/var/lib/ronda` |
+| Hub without Docker | run `install-hub.sh` again, without options | the same script with `--uninstall`; data stays in `/var/lib/temuku` |
 | Agent | run `install.sh` from the hub again, without options | the same script with `--uninstall`, then delete the server in the hub |
 
 From 0.3 or older: your account is now called `admin`. Log in with that name and your old password, and change the name under **Account**.
 
-Back up the hub's data before you update it: an older hub cannot open the data of a newer one. Stop the hub, then copy the volume or `/var/lib/ronda`.
+Back up the hub's data before you update it: an older hub cannot open the data of a newer one. Stop the hub, then copy the volume or `/var/lib/temuku`.
 
-Update the hub first. It marks agents that are behind. The agent script is at `https://ronda.example.com/install.sh`:
+Update the hub first. It marks agents that are behind. The agent script is at `https://temuku.example.com/install.sh`:
 
 ```sh
-curl -fsSL https://ronda.example.com/install.sh | sudo sh
+curl -fsSL https://temuku.example.com/install.sh | sudo sh
 ```
+
+## Coming from Ronda
+
+v0.5.0 only changes the name. Your users, servers, history and agent tokens stay, and everybody logs in once more. Back up the data, then update the hub before the agents.
+
+- **Coolify:** change the image to `ghcr.io/lazlanrafar/temuku` and keep the volume on `/data`. Rename `RONDA_PUBLIC_URL` to `TEMUKU_PUBLIC_URL`; the other settings change the same way. The hub still reads the old names until v0.6.
+- **Docker Compose:** use the new [docker-compose.yml](docker-compose.yml) in the **same folder** as before. Compose puts the folder name in front of the volume name, so from another folder the hub starts empty. If the folder has to change, add `-p` with the old folder name.
+- **Without Docker:** run the new `install-hub.sh` without options. It moves the data to `/var/lib/temuku`. If the new hub does not start, the old one comes back.
+- **Agents:** run `install.sh` from the hub again on each server, without options. Old agents keep reporting until you do.
+
+Does the hub ask for a first account after the update? Then it does not see your old data: stop it and check the volume. The data file keeps the name `ronda.db`, and v0.4.0 can still open it. The old image `ghcr.io/lazlanrafar/ronda` gets no updates after v0.4.0.
 
 ## Forgot the password
 
 Ask an admin for a reset link. The only admin can do it on the hub's server. This sets a new password, turns two-step login off and ends your sessions. With several admins, add your username at the end.
 
 ```sh
-docker exec -i CONTAINER /ronda-hub reset-password
-sudo runuser -u ronda -- env RONDA_DATA_DIR=/var/lib/ronda ronda-hub reset-password
+docker exec -i CONTAINER /temuku-hub reset-password
+sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-password
 ```
 
 ## Security

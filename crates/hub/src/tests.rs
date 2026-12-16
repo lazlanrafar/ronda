@@ -5,7 +5,7 @@ use axum::{
     http::{Request, Response, StatusCode},
 };
 use flate2::{write::GzEncoder, Compression};
-use ronda_proto::{Disk, DiskItem, DiskKind, DiskUsage, Group, GroupKind, Report};
+use temuku_proto::{Disk, DiskItem, DiskKind, DiskUsage, Group, GroupKind, Report};
 use serde_json::{json, Value};
 use futures_util::StreamExt;
 use std::{
@@ -33,8 +33,8 @@ impl Hub {
     fn fresh() -> Hub {
         let config = Config {
             listen: "127.0.0.1:0".parse().unwrap(),
-            data_dir: std::env::temp_dir().join(format!("ronda-test-{}", auth::random_hex(8))),
-            public_url: "https://ronda.test".into(),
+            data_dir: std::env::temp_dir().join(format!("temuku-test-{}", auth::random_hex(8))),
+            public_url: "https://temuku.test".into(),
             agent_dir: None,
         };
         Hub { app: App::new(config, now()).unwrap(), cookie: String::new() }
@@ -88,7 +88,7 @@ impl Hub {
         let e = self.json("POST", "/api/servers", json!({ "name": "web-1; rm -rf /" })).await;
         let command = e["install_command"].as_str().unwrap();
         let token = command.rsplit(' ').next().unwrap();
-        assert_eq!(command, format!("curl -fsSL https://ronda.test/install.sh | sudo sh -s -- --hub https://ronda.test --token {token}"));
+        assert_eq!(command, format!("curl -fsSL https://temuku.test/install.sh | sudo sh -s -- --hub https://temuku.test --token {token}"));
         assert_eq!(e["server"]["status"], "pending");
         (e["server"]["id"].as_str().unwrap().into(), token.into())
     }
@@ -147,7 +147,7 @@ fn session_cookie(res: &Response<Body>) -> String {
 }
 
 fn link_token(invited: &Value) -> String {
-    invited["link"].as_str().unwrap().strip_prefix("https://ronda.test/welcome#").unwrap().into()
+    invited["link"].as_str().unwrap().strip_prefix("https://temuku.test/welcome#").unwrap().into()
 }
 
 async fn read(res: Response<Body>) -> Value {
@@ -234,8 +234,8 @@ async fn failed_logins_are_limited() {
 async fn strangers_cannot_lock_out_a_known_browser() {
     let mut hub = Hub::fresh();
     let res = hub.call("POST", "/api/setup", json!({ "username": "admin", "password": PASSWORD })).await;
-    let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().strip_prefix("ronda_device=")).unwrap();
-    let device = format!("ronda_device={}", device.split(';').next().unwrap());
+    let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().strip_prefix("temuku_device=")).unwrap();
+    let device = format!("temuku_device={}", device.split(';').next().unwrap());
     let right = json!({ "login": "admin", "password": PASSWORD });
     let wrong = json!({ "login": "admin", "password": "wrong" });
 
@@ -279,9 +279,9 @@ async fn mutations_refuse_other_sites() {
     let hub = Hub::ready().await;
     let post = || Request::post("/api/totp/start").header("cookie", &hub.cookie);
     assert_eq!(hub.send(post().body(Body::empty()).unwrap()).await.status(), 403);
-    let foreign = post().header("x-ronda", "1").header("origin", "https://evil.test").body(Body::empty()).unwrap();
+    let foreign = post().header("x-temuku", "1").header("origin", "https://evil.test").body(Body::empty()).unwrap();
     assert_eq!(hub.send(foreign).await.status(), 403);
-    let own = post().header("x-ronda", "1").header("origin", "https://ronda.test").body(Body::empty()).unwrap();
+    let own = post().header("x-temuku", "1").header("origin", "https://temuku.test").body(Body::empty()).unwrap();
     assert_eq!(hub.send(own).await.status(), 200);
 }
 
@@ -347,7 +347,7 @@ async fn report_limits() {
     assert!(bomb.len() < 1024 * 1024);
     assert_eq!(hub.report(&token, bomb).await.status(), 413);
     assert_eq!(hub.report(&token, vec![0; 1024 * 1024 + 1]).await.status(), 413);
-    assert_eq!(hub.report("rnd_unknown", vec![0; 1024 * 1024 + 1]).await.status(), 401);
+    assert_eq!(hub.report("tmk_unknown", vec![0; 1024 * 1024 + 1]).await.status(), 401);
     let huge = String::from_utf8(serde_json::to_vec(&sample(7.0, 1, 1)).unwrap()).unwrap().replace("\"cpu_pct\":7.0", "\"cpu_pct\":1e300");
     assert_eq!(hub.report(&token, gzip(huge.as_bytes())).await.status(), 400, "infinite as f32");
     let mut long = sample(1.0, 1, 1);
@@ -465,10 +465,10 @@ async fn public_paths() {
     assert_eq!(code(get("/api/nope").await).await, "not_found");
     assert_eq!(get("/healthz").await.status(), 200);
     assert_eq!(get("/install.sh").await.status(), 200);
-    let file = get("/download/ronda-agent-linux-arm64.sha256").await;
-    let url = format!("https://github.com/lazlanrafar/ronda/releases/download/v{}/ronda-agent-linux-arm64.sha256", crate::VERSION);
+    let file = get("/download/temuku-agent-linux-arm64.sha256").await;
+    let url = format!("https://github.com/lazlanrafar/temuku/releases/download/v{}/temuku-agent-linux-arm64.sha256", crate::VERSION);
     assert_eq!((file.status(), file.headers()["location"].to_str().unwrap()), (StatusCode::FOUND, url.as_str()));
-    assert_eq!(get("/download/..%2Fronda.db").await.status(), 404);
+    assert_eq!(get("/download/..%2Ftemuku.db").await.status(), 404);
 }
 
 /// A report of a healthy server that runs these Coolify apps, beside one service.
@@ -509,11 +509,40 @@ fn receiver(statuses: &'static [&'static str]) -> (String, std::thread::JoinHand
     (url, seen)
 }
 
+#[test]
+fn never_starts_empty_beside_old_data() {
+    let dir = std::env::temp_dir().join(format!("temuku-test-{}", auth::random_hex(8)));
+    let users = |conn: rusqlite::Connection| conn.query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(users(db::open(&dir).unwrap()), 0);
+    assert!(dir.join("temuku.db").exists(), "a new hub uses the new name");
+
+    std::fs::rename(dir.join("temuku.db"), dir.join("ronda.db")).unwrap();
+    // The old hub still runs, and its newest rows are only in the write-ahead log.
+    let old = db::open(&dir).unwrap();
+    old.execute("INSERT INTO users (username, admin) VALUES ('admin', 1)", []).unwrap();
+    assert_eq!(users(db::open(&dir).unwrap()), 1);
+    assert!(!dir.join("temuku.db").exists());
+
+    std::fs::write(dir.join("temuku.db"), "").unwrap();
+    assert!(db::open(&dir).unwrap_err().to_string().contains("both ronda.db and temuku.db"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reads_settings_under_their_old_name() {
+    let get = |vars: &'static [(&str, &str)]| crate::setting("TEMUKU_PUBLIC_URL", |name| vars.iter().find(|v| v.0 == name).map(|v| v.1.to_string()));
+    assert_eq!(get(&[("RONDA_PUBLIC_URL", "old")]).as_deref(), Some("old"));
+    assert_eq!(get(&[("RONDA_PUBLIC_URL", "old"), ("TEMUKU_PUBLIC_URL", "")]).as_deref(), Some("old"));
+    assert_eq!(get(&[("RONDA_PUBLIC_URL", "old"), ("TEMUKU_PUBLIC_URL", "new")]).as_deref(), Some("new"));
+    assert_eq!(get(&[]), None);
+}
+
 #[tokio::test]
 async fn upgrades_a_v0_1_0_database() {
-    let dir = std::env::temp_dir().join(format!("ronda-test-{}", auth::random_hex(8)));
+    let dir = std::env::temp_dir().join(format!("temuku-test-{}", auth::random_hex(8)));
     std::fs::create_dir_all(&dir).unwrap();
     let t0 = now();
+    // The app was called Ronda before v0.5: its file and its tokens keep working.
     let token = "rnd_old";
     let old = rusqlite::Connection::open(dir.join("ronda.db")).unwrap();
     old.execute_batch(db::MIGRATIONS[0]).unwrap();
@@ -543,8 +572,8 @@ async fn upgrades_a_v0_1_0_database() {
     .unwrap();
     drop(old);
 
-    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir, public_url: "https://ronda.test".into(), agent_dir: None };
-    let hub = Hub { app: App::new(config, t0 - 1000).unwrap(), cookie: "ronda_session=session".into() };
+    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir, public_url: "https://temuku.test".into(), agent_dir: None };
+    let hub = Hub { app: App::new(config, t0 - 1000).unwrap(), cookie: "temuku_session=session".into() };
     let servers = hub.json("GET", "/api/servers", Value::Null).await;
     assert_eq!((&servers[0]["alerts"], &servers[0]["status"]), (&json!(["disk"]), &json!("online")));
     assert_eq!((&servers[1]["alerts"], &servers[1]["status"]), (&json!(["offline"]), &json!("offline")));
@@ -953,10 +982,10 @@ async fn live_channel_needs_a_token() {
     let bearer = ("authorization", format!("Bearer {token}"));
     let path = "/api/agent/live";
     assert_eq!(dial(addr, path, &[]).err(), Some(401));
-    assert_eq!(dial(addr, path, &[("authorization", "Bearer rnd_wrong".into())]).err(), Some(401));
+    assert_eq!(dial(addr, path, &[("authorization", "Bearer tmk_wrong".into())]).err(), Some(401));
     assert_eq!(dial(addr, &format!("{path}?token={token}"), &[]).err(), Some(401), "never in the URL");
     assert_eq!(dial(addr, path, &[("cookie", hub.cookie.clone())]).err(), Some(401), "a login is not a token");
-    assert_eq!(dial(addr, path, &[bearer.clone(), ("origin", "https://ronda.test".into())]).err(), Some(403), "no browser");
+    assert_eq!(dial(addr, path, &[bearer.clone(), ("origin", "https://temuku.test".into())]).err(), Some(403), "no browser");
     assert!(dial(addr, path, std::slice::from_ref(&bearer)).is_ok());
     let plain = Request::get(path).header(bearer.0, &bearer.1).body(Body::empty()).unwrap();
     assert_eq!(code(hub.send(plain).await).await, "websocket_required");
@@ -1146,7 +1175,7 @@ async fn who_may_call_what() {
     let (mine, _) = hub.enroll().await;
     let (other, _) = hub.enroll().await;
     let (_, viewer) = hub.join("viewer", "viewer", &[], &[&mine]).await;
-    let stranger = hub.with("ronda_session=forged");
+    let stranger = hub.with("temuku_session=forged");
 
     for (method, path) in [EVERYONE, ADMINS].concat() {
         let res = stranger.call(method, &path.replace("{id}", &mine), Value::Null).await;
@@ -1340,7 +1369,7 @@ async fn a_device_counts_only_for_its_own_user() {
     let guest = hub.with("");
     let device = async || {
         let res = guest.call("POST", "/api/login", json!({ "login": "dana", "password": PASSWORD })).await;
-        let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().split(';').next().filter(|c| c.starts_with("ronda_device="))).unwrap();
+        let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().split(';').next().filter(|c| c.starts_with("temuku_device="))).unwrap();
         hub.with(device)
     };
     let guess = json!({ "login": "admin", "password": "wrong" });
@@ -1366,9 +1395,9 @@ async fn two_first_visitors_make_one_admin() {
 
 #[test]
 fn data_of_v0_3_0_becomes_the_first_user() {
-    let dir = std::env::temp_dir().join(format!("ronda-test-{}", auth::random_hex(8)));
+    let dir = std::env::temp_dir().join(format!("temuku-test-{}", auth::random_hex(8)));
     std::fs::create_dir_all(&dir).unwrap();
-    let conn = rusqlite::Connection::open(dir.join("ronda.db")).unwrap();
+    let conn = rusqlite::Connection::open(dir.join("temuku.db")).unwrap();
     for sql in &db::MIGRATIONS[..2] {
         conn.execute_batch(sql).unwrap();
     }
@@ -1467,7 +1496,7 @@ async fn one_user_cannot_fill_the_password_queue() {
     hub.join("dana", "viewer", &[], &[]).await;
     let login = json!({ "login": "dana", "password": PASSWORD });
     let res = hub.with("").call("POST", "/api/login", login.clone()).await;
-    let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().split(';').next().filter(|c| c.starts_with("ronda_device="))).unwrap();
+    let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().split(';').next().filter(|c| c.starts_with("temuku_device="))).unwrap();
     let browser = hub.with(device);
     let queue = hub.app.hashing.acquire().await.unwrap();
     let all = futures_util::future::join_all((0..8).map(|_| browser.call("POST", "/api/login", login.clone())));

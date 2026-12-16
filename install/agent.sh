@@ -1,15 +1,25 @@
 #!/bin/sh
-# Ronda agent installer. Run it again to update; it keeps the saved hub and token.
-#   curl -fsSL https://HUB/install.sh | sudo sh -s -- --hub https://HUB --token rnd_...
+# Temuku agent installer. Run it again to update; it keeps the saved hub and token.
+#   curl -fsSL https://HUB/install.sh | sudo sh -s -- --hub https://HUB --token tmk_...
 #   ... | sudo sh -s -- --uninstall
 set -eu
 umask 077
 
-BIN=/usr/local/bin/ronda-agent
-CONF=/etc/ronda/agent.env
-UNIT=/etc/systemd/system/ronda-agent.service
+BIN=/usr/local/bin/temuku-agent
+CONF=/etc/temuku/agent.env
+UNIT=/etc/systemd/system/temuku-agent.service
+# The names from before v0.5, when the app was called Ronda.
+OLD_BIN=/usr/local/bin/ronda-agent
+OLD_CONF=/etc/ronda/agent.env
+OLD_UNIT=/etc/systemd/system/ronda-agent.service
 
-die() { echo "ronda: $*" >&2; exit 1; }
+remove_old() {
+  systemctl disable --now ronda-agent 2>/dev/null || true
+  rm -f "$OLD_UNIT" "$OLD_BIN" "$OLD_CONF"
+  rmdir /etc/ronda 2>/dev/null || true
+}
+
+die() { echo "temuku: $*" >&2; exit 1; }
 
 main() {
   hub='' token='' uninstall='' allow_http=''
@@ -27,18 +37,21 @@ main() {
   command -v systemctl >/dev/null || die "systemd is required"
 
   if [ -n "$uninstall" ]; then
-    systemctl disable --now ronda-agent 2>/dev/null || true
+    systemctl disable --now temuku-agent 2>/dev/null || true
     rm -f "$UNIT" "$BIN" "$CONF"
-    rmdir /etc/ronda 2>/dev/null || true
+    rmdir /etc/temuku 2>/dev/null || true
+    remove_old
     systemctl daemon-reload
-    echo "ronda: agent removed. Delete the server in the hub as well."
+    echo "temuku: agent removed. Delete the server in the hub as well."
     return
   fi
 
-  if [ -f "$CONF" ]; then
-    [ -n "$hub" ] || hub=$(sed -n 's/^RONDA_HUB=//p' "$CONF")
-    [ -n "$token" ] || token=$(sed -n 's/^RONDA_TOKEN=//p' "$CONF")
-    [ -n "$allow_http" ] || allow_http=$(sed -n 's/^RONDA_ALLOW_HTTP=//p' "$CONF")
+  saved=$CONF
+  if [ ! -f "$CONF" ] && [ -f "$OLD_CONF" ]; then saved=$OLD_CONF; fi
+  if [ -f "$saved" ]; then
+    [ -n "$hub" ] || hub=$(sed -n 's/^[A-Z]*_HUB=//p' "$saved")
+    [ -n "$token" ] || token=$(sed -n 's/^[A-Z]*_TOKEN=//p' "$saved")
+    [ -n "$allow_http" ] || allow_http=$(sed -n 's/^[A-Z]*_ALLOW_HTTP=//p' "$saved")
   fi
   if [ -z "$hub" ] || [ -z "$token" ]; then die "--hub and --token are required"; fi
   case "$token" in *[!A-Za-z0-9_-]*) die "the token has unexpected characters" ;; esac
@@ -57,7 +70,7 @@ main() {
 
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
-  file=ronda-agent-linux-$arch
+  file=temuku-agent-linux-$arch
   curl -fsSL "$hub/download/$file" -o "$tmp/agent" || die "could not download the agent from $hub"
   want=$(curl -fsSL "$hub/download/$file.sha256" | cut -d' ' -f1) || die "could not download the checksum"
   got=$(sha256sum "$tmp/agent" | cut -d' ' -f1)
@@ -65,10 +78,10 @@ main() {
   chmod 755 "$tmp/agent"
   "$tmp/agent" --version >/dev/null || die "the agent does not run on this machine"
 
-  mkdir -p /etc/ronda
-  { echo "RONDA_HUB=$hub"; echo "RONDA_TOKEN=$token"
-    [ -z "$allow_http" ] || echo "RONDA_ALLOW_HTTP=1"
-    [ ! -f "$CONF" ] || grep -E '^RONDA_(INTERVAL|DISK_SCAN_HOURS)=' "$CONF" || true
+  mkdir -p /etc/temuku
+  { echo "TEMUKU_HUB=$hub"; echo "TEMUKU_TOKEN=$token"
+    [ -z "$allow_http" ] || echo "TEMUKU_ALLOW_HTTP=1"
+    [ ! -f "$saved" ] || sed -nE 's/^[A-Z]+_(INTERVAL|DISK_SCAN_HOURS)=/TEMUKU_\1=/p' "$saved"
   } > "$tmp/env"
   install -m 600 "$tmp/env" "$CONF"
   install -m 755 "$tmp/agent" "$BIN"
@@ -76,13 +89,13 @@ main() {
   # Root is needed for Docker and to size every folder; the sandbox takes away writing.
   cat > "$UNIT" <<'U'
 [Unit]
-Description=Ronda monitoring agent
+Description=Temuku monitoring agent
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-EnvironmentFile=/etc/ronda/agent.env
-ExecStart=/usr/local/bin/ronda-agent
+EnvironmentFile=/etc/temuku/agent.env
+ExecStart=/usr/local/bin/temuku-agent
 Restart=always
 RestartSec=10
 MemoryMax=64M
@@ -107,11 +120,19 @@ WantedBy=multi-user.target
 U
   chmod 644 "$UNIT"
   systemctl daemon-reload
-  systemctl enable -q ronda-agent
-  systemctl restart ronda-agent
+  if [ -f "$OLD_UNIT" ]; then systemctl stop ronda-agent || true; fi
+  systemctl enable -q temuku-agent
+  systemctl restart temuku-agent || true
   sleep 2
-  systemctl is-active -q ronda-agent || die "the agent did not start, see: journalctl -u ronda-agent"
-  echo "ronda: agent installed. It reports to $hub"
+  if ! systemctl is-active -q temuku-agent; then
+    if [ -f "$OLD_UNIT" ]; then
+      systemctl disable -q --now temuku-agent || true
+      systemctl start ronda-agent && echo "temuku: the old ronda-agent runs again" >&2
+    fi
+    die "the agent did not start, see: journalctl -u temuku-agent"
+  fi
+  if [ -f "$OLD_UNIT" ]; then remove_old; systemctl daemon-reload; fi
+  echo "temuku: agent installed. It reports to $hub"
 }
 
 main "$@"

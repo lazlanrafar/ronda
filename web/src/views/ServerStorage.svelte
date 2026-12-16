@@ -26,7 +26,7 @@
   let opened = $state<Record<string, boolean>>({})
 </script>
 
-<Card icon="disk" title="What fills the SSD" note={usage ? `${bytes(data.used)} in use. Scanned ${ago(usage.scanned_at, store.now)}. Read only, Ronda never deletes.` : 'The first scan has not arrived yet.'}>
+<Card icon="disk" title="What fills the SSD" note={usage ? `${bytes(data.used)} in use. Scanned ${ago(usage.scanned_at, store.now)}. Read only, Temuku never deletes.` : 'The first scan has not arrived yet.'}>
   {#if forecast(server)}
     <p class="mb-4"><Forecast {server} prefix="SSD" /></p>
   {:else if young}

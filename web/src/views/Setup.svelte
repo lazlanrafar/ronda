@@ -16,7 +16,7 @@
   }
 </script>
 
-<Gate title="Set up Ronda" note="This hub has no user yet. The first account is the admin.">
+<Gate title="Set up Temuku" note="This hub has no user yet. The first account is the admin.">
   <Form run={setup} action="Create admin account">
     <Identity bind:username bind:email />
     <NewPassword bind:value={password} />

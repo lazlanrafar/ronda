@@ -1,17 +1,36 @@
 #!/bin/sh
-# Ronda hub installer for a server without Docker. Run it again to update; it keeps the settings and data.
-#   curl -fsSL https://github.com/lazlanrafar/ronda/releases/latest/download/install-hub.sh | sudo sh -s -- --url https://ronda.example.com
-#   ... | sudo sh -s -- --uninstall   (keeps /var/lib/ronda)
+# Temuku hub installer for a server without Docker. Run it again to update; it keeps the settings and data.
+#   curl -fsSL https://github.com/lazlanrafar/temuku/releases/latest/download/install-hub.sh | sudo sh -s -- --url https://temuku.example.com
+#   ... | sudo sh -s -- --uninstall   (keeps /var/lib/temuku)
 set -eu
 umask 077
 
-RELEASES=https://github.com/lazlanrafar/ronda/releases
-BIN=/usr/local/bin/ronda-hub
-CONF=/etc/ronda/hub.env
-DATA=/var/lib/ronda
-UNIT=/etc/systemd/system/ronda-hub.service
+RELEASES=https://github.com/lazlanrafar/temuku/releases
+BIN=/usr/local/bin/temuku-hub
+CONF=/etc/temuku/hub.env
+DATA=/var/lib/temuku
+UNIT=/etc/systemd/system/temuku-hub.service
+# The names from before v0.5, when the app was called Ronda.
+OLD_BIN=/usr/local/bin/ronda-hub
+OLD_CONF=/etc/ronda/hub.env
+OLD_DATA=/var/lib/ronda
+OLD_UNIT=/etc/systemd/system/ronda-hub.service
 
-die() { echo "ronda: $*" >&2; exit 1; }
+remove_old() {
+  systemctl disable --now ronda-hub 2>/dev/null || true
+  rm -f "$OLD_UNIT" "$OLD_BIN" "$OLD_CONF"
+  rmdir /etc/ronda 2>/dev/null || true
+}
+
+# Puts the data back and starts the old hub again.
+back() {
+  [ -f "$OLD_UNIT" ] || return 0
+  systemctl disable -q --now temuku-hub 2>/dev/null || true
+  if [ ! -e "$OLD_DATA" ] && [ -d "$DATA" ]; then mv "$DATA" "$OLD_DATA"; chown -R ronda:ronda "$OLD_DATA"; fi
+  systemctl start ronda-hub && echo "temuku: the old ronda-hub runs again" >&2
+}
+
+die() { echo "temuku: $*" >&2; exit 1; }
 
 main() {
   url='' listen='' version='' uninstall=''
@@ -29,23 +48,28 @@ main() {
   command -v systemctl >/dev/null || die "systemd is required"
 
   if [ -n "$uninstall" ]; then
-    systemctl disable --now ronda-hub 2>/dev/null || true
+    systemctl disable --now temuku-hub 2>/dev/null || true
     rm -f "$UNIT" "$BIN" "$CONF"
-    rmdir /etc/ronda 2>/dev/null || true
+    rmdir /etc/temuku 2>/dev/null || true
+    remove_old
     systemctl daemon-reload
-    echo "ronda: hub removed. Its data is still in $DATA, delete it yourself if you no longer need it."
+    [ -d "$DATA" ] || DATA=$OLD_DATA
+    echo "temuku: hub removed. Its data is still in $DATA, delete it yourself if you no longer need it."
     return
   fi
 
-  if [ -f "$CONF" ]; then
-    [ -n "$url" ] || url=$(sed -n 's/^RONDA_PUBLIC_URL=//p' "$CONF")
-    [ -n "$listen" ] || listen=$(sed -n 's/^RONDA_LISTEN=//p' "$CONF")
+  saved=$CONF
+  if [ -f "$OLD_UNIT" ] && [ -f "$OLD_CONF" ]; then saved=$OLD_CONF; fi
+  if [ -f "$saved" ]; then
+    [ -n "$url" ] || url=$(sed -n 's/^[A-Z]*_PUBLIC_URL=//p' "$saved")
+    [ -n "$listen" ] || listen=$(sed -n 's/^[A-Z]*_LISTEN=//p' "$saved")
   fi
+  if [ -e "$OLD_DATA" ] && [ -e "$DATA" ]; then die "both $OLD_DATA and $DATA exist. Move the one you do not need somewhere else, then run this again"; fi
   listen=${listen:-127.0.0.1:8090}
   case "$url" in
     *[!A-Za-z0-9:/._-]*) die "the address has unexpected characters" ;;
     https://?* | http://localhost*) ;;
-    *) die "--url must be the https address of the hub, for example https://ronda.example.com" ;;
+    *) die "--url must be the https address of the hub, for example https://temuku.example.com" ;;
   esac
   case "$listen" in *[!A-Za-z0-9:.]* | *: | :*) die "--listen must look like 127.0.0.1:8090" ;; *:*) ;; *) die "--listen must look like 127.0.0.1:8090" ;; esac
   case "$version" in *[!A-Za-z0-9.-]*) die "--version must look like v0.2.0" ;; esac
@@ -58,7 +82,7 @@ main() {
 
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
-  file=ronda-hub-linux-$arch
+  file=temuku-hub-linux-$arch
   if [ -n "$version" ]; then from=$RELEASES/download/$version; else from=$RELEASES/latest/download; fi
   curl -fsSL "$from/$file" -o "$tmp/hub" || die "could not download $from/$file"
   want=$(curl -fsSL "$from/$file.sha256" | cut -d' ' -f1) || die "could not download the checksum"
@@ -67,30 +91,37 @@ main() {
   chmod 755 "$tmp/hub"
   "$tmp/hub" --version >/dev/null || die "the hub does not run on this machine"
 
-  id ronda >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir "$DATA" --shell /usr/sbin/nologin ronda
-  install -d -m 700 -o ronda -g ronda "$DATA"
-  mkdir -p /etc/ronda
-  printf 'RONDA_PUBLIC_URL=%s\nRONDA_LISTEN=%s\nRONDA_DATA_DIR=%s\n' "$url" "$listen" "$DATA" > "$tmp/env"
+  id temuku >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir "$DATA" --shell /usr/sbin/nologin temuku
+  if [ -d "$OLD_DATA" ]; then
+    # From here on every failure puts the old hub back.
+    trap 'rm -rf "$tmp"; back' EXIT
+    [ ! -f "$OLD_UNIT" ] || systemctl stop ronda-hub
+    mv "$OLD_DATA" "$DATA"
+    chown -R temuku:temuku "$DATA"
+  fi
+  install -d -m 700 -o temuku -g temuku "$DATA"
+  mkdir -p /etc/temuku
+  printf 'TEMUKU_PUBLIC_URL=%s\nTEMUKU_LISTEN=%s\nTEMUKU_DATA_DIR=%s\n' "$url" "$listen" "$DATA" > "$tmp/env"
   install -m 600 "$tmp/env" "$CONF"
   install -m 755 "$tmp/hub" "$BIN"
 
   cat > "$UNIT" <<'U'
 [Unit]
-Description=Ronda hub
+Description=Temuku hub
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=ronda
-Group=ronda
-EnvironmentFile=/etc/ronda/hub.env
-ExecStart=/usr/local/bin/ronda-hub
+User=temuku
+Group=temuku
+EnvironmentFile=/etc/temuku/hub.env
+ExecStart=/usr/local/bin/temuku-hub
 Restart=always
 RestartSec=5
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/ronda
+ReadWritePaths=/var/lib/temuku
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -109,16 +140,19 @@ WantedBy=multi-user.target
 U
   chmod 644 "$UNIT"
   systemctl daemon-reload
-  systemctl enable -q ronda-hub
-  systemctl restart ronda-hub
+  systemctl enable -q temuku-hub
+  systemctl restart temuku-hub || true
   tries=0
   until curl -fsS -o /dev/null "http://127.0.0.1:${listen##*:}/healthz" 2>/dev/null; do
     tries=$((tries + 1))
-    [ "$tries" -lt 15 ] || die "the hub did not start, see: journalctl -u ronda-hub"
+    [ "$tries" -lt 15 ] || die "the hub did not start, see: journalctl -u temuku-hub"
     sleep 1
   done
-  echo "ronda: $("$BIN" --version) runs on $listen. Point your https proxy for $url at it."
-  echo "ronda: first time? Open the hub now: the first visitor becomes the admin"
+  trap 'rm -rf "$tmp"' EXIT
+  remove_old
+  systemctl daemon-reload
+  echo "temuku: $("$BIN" --version) runs on $listen. Point your https proxy for $url at it."
+  echo "temuku: first time? Open the hub now: the first visitor becomes the admin"
 }
 
 main "$@"

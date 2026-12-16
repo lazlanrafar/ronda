@@ -20,7 +20,7 @@
 </script>
 
 {#if steps.length}
-  <Card icon="build_cache" title="Free up space" note="Ronda runs nothing. Copy a command and run it on the server, as root. Sizes are from the last scan.">
+  <Card icon="build_cache" title="Free up space" note="Temuku runs nothing. Copy a command and run it on the server, as root. Sizes are from the last scan.">
     <ul class="grid gap-6">
       {#each steps as s (s.kind)}
         {@const shown = all || s.kind !== 'volume' ? s.commands : s.commands.slice(0, FEW)}
@@ -45,7 +45,7 @@
             <button class="link min-h-10 justify-self-start text-xs" onclick={() => (all = true)}>Show all {s.commands.length}</button>
           {/if}
           {#if s.skipped}
-            <p class="text-muted-ink text-xs">{s.skipped === 1 ? '1 volume has' : `${s.skipped} volumes have`} an unusual name. Ronda shows no command for {s.skipped === 1 ? 'it' : 'them'}.</p>
+            <p class="text-muted-ink text-xs">{s.skipped === 1 ? '1 volume has' : `${s.skipped} volumes have`} an unusual name. Temuku shows no command for {s.skipped === 1 ? 'it' : 'them'}.</p>
           {/if}
         </li>
       {/each}

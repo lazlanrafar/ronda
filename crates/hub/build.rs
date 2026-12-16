@@ -7,7 +7,7 @@ fn main() {
         fs::create_dir_all(dist).expect("create web/dist");
         fs::write(
             dist.join("index.html"),
-            "<!doctype html><title>Ronda</title><p>The web app is not built. Run the web build, then build the hub again.</p>\n",
+            "<!doctype html><title>Temuku</title><p>The web app is not built. Run the web build, then build the hub again.</p>\n",
         )
         .expect("write placeholder index.html");
     }

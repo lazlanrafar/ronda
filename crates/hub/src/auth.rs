@@ -133,7 +133,7 @@ impl Drop for Place<'_> {
 /// Signed with the stored password hash, so it needs no table and a new password voids it.
 fn sign_device(password_hash: &str, id: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(password_hash.as_bytes()).expect("HMAC takes any key length");
-    mac.update(b"ronda device ");
+    mac.update(b"temuku device ");
     mac.update(id.as_bytes());
     let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
     format!("{id}.{sig}")
@@ -142,7 +142,7 @@ fn sign_device(password_hash: &str, id: &str) -> String {
 /// The id in the request's device cookie, when this hub signed it for this account. It opens nothing by itself.
 /// A cookie of somebody else does not count: every login makes a new one, so its owner could guess without a limit.
 fn known_device(account: &Account, headers: &HeaderMap) -> Option<String> {
-    let value = cookie(headers, "ronda_device=")?;
+    let value = cookie(headers, "temuku_device=")?;
     let id = value.split('.').next()?;
     (sha256(&sign_device(account.password_hash.as_deref()?, id)) == sha256(value)).then(|| id.to_owned())
 }
@@ -305,12 +305,12 @@ fn set_cookie(app: &App, name: &str, value: &str, max_age: i64) -> (header::Head
 }
 
 fn logged_in(app: &App, token: &str, password_hash: &str) -> impl IntoResponse + use<> {
-    let cookies = [set_cookie(app, "ronda_session", token, SESSION_SECS), device_cookie(app, password_hash)];
+    let cookies = [set_cookie(app, "temuku_session", token, SESSION_SECS), device_cookie(app, password_hash)];
     (StatusCode::NO_CONTENT, AppendHeaders(cookies))
 }
 
 fn device_cookie(app: &App, password_hash: &str) -> (header::HeaderName, String) {
-    set_cookie(app, "ronda_device", &sign_device(password_hash, &random_hex(16)), DEVICE_SECS)
+    set_cookie(app, "temuku_device", &sign_device(password_hash, &random_hex(16)), DEVICE_SECS)
 }
 
 /// Who sends a request. Handlers below `require_session` get it as an extension.
@@ -335,7 +335,7 @@ pub fn user_of(conn: &Connection, session: [u8; 32]) -> rusqlite::Result<Option<
 }
 
 async fn user(app: &Shared, headers: &HeaderMap) -> Result<Option<User>, ApiError> {
-    let Some(session) = cookie(headers, "ronda_session=").map(sha256) else { return Ok(None) };
+    let Some(session) = cookie(headers, "temuku_session=").map(sha256) else { return Ok(None) };
     app.blocking(move |app| Ok(user_of(&app.conn(), session)?)).await
 }
 
@@ -401,7 +401,7 @@ pub struct Setup {
 
 /// The first visitor becomes the admin. After that this path only says no.
 pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Setup>) -> Result<impl IntoResponse, ApiError> {
-    let done = || ApiError::conflict("already_set_up", "Ronda is already set up. Log in instead.");
+    let done = || ApiError::conflict("already_set_up", "Temuku is already set up. Log in instead.");
     let (token, hash) = attempt(&app, &parts, None, move |app| {
         if !no_user_yet(&app.conn())? {
             return Err(done());
@@ -472,7 +472,7 @@ pub async fn logout(State(app): State<Shared>, Extension(user): Extension<User>)
         Ok(())
     })
     .await?;
-    Ok((StatusCode::NO_CONTENT, [set_cookie(&app, "ronda_session", "", 0)]))
+    Ok((StatusCode::NO_CONTENT, [set_cookie(&app, "temuku_session", "", 0)]))
 }
 
 #[derive(Deserialize)]
@@ -606,7 +606,7 @@ pub async fn totp_start(State(app): State<Shared>, Extension(user): Extension<Us
         getrandom::fill(&mut secret).map_err(|e| ApiError::internal("random", e))?;
         app.conn().execute("UPDATE users SET totp_pending = ? WHERE id = ?", params![secret, user.id])?;
         let secret = base32(&secret);
-        let url = format!("otpauth://totp/Ronda:{}?secret={secret}&issuer=Ronda", account.username);
+        let url = format!("otpauth://totp/Temuku:{}?secret={secret}&issuer=Temuku", account.username);
         Ok(Json(serde_json::json!({ "secret": secret, "otpauth_url": url })))
     })
     .await
@@ -686,7 +686,7 @@ pub async fn totp_disable(
     .map_err(not_a_logout)
 }
 
-/// For `ronda-hub reset-password`: whoever can run it owns the data anyway. Returns the username.
+/// For `temuku-hub reset-password`: whoever can run it owns the data anyway. Returns the username.
 /// Without a name it takes the only admin, and makes one when the hub has no user yet.
 pub fn reset_password(conn: &mut Connection, username: Option<&str>, password: &str) -> Result<String, ApiError> {
     let hash = hash_password(password)?;

@@ -5,7 +5,7 @@ Success returns the type directly. Failure returns `{"error":{"code","message"}}
 
 ## Agent to hub
 
-`POST /api/agent/report`, `Authorization: Bearer rnd_...`, `Content-Encoding: gzip`, body `Report`.
+`POST /api/agent/report`, `Authorization: Bearer tmk_...`, `Content-Encoding: gzip`, body `Report`.
 Returns 204; 401 for an unknown or revoked token (the agent keeps retrying slowly); 413 above 1 MB compressed or 8 MB inflated.
 The response carries no instructions.
 
@@ -22,9 +22,9 @@ The response carries no instructions.
 |---|---|
 | `GET /healthz` | `ok` |
 | `GET /install.sh` | the agent installer (`install/agent.sh`, embedded in the hub) |
-| `GET /download/ronda-agent-linux-{amd64,arm64}` and the same plus `.sha256` | from `RONDA_AGENT_DIR`, else redirect to the GitHub release of the hub's version |
+| `GET /download/temuku-agent-linux-{amd64,arm64}` and the same plus `.sha256` | from `TEMUKU_AGENT_DIR`, else redirect to the GitHub release of the hub's version |
 
-## Browser (cookie `ronda_session`, HttpOnly, SameSite=Strict, Secure when the public URL is https)
+## Browser (cookie `temuku_session`, HttpOnly, SameSite=Strict, Secure when the public URL is https)
 
 | Method and path | Body | Result |
 |---|---|---|
@@ -96,7 +96,8 @@ type ServerGroup = { id: string; name: string; server_ids: string[]; user_ids: s
 - Alert log: every alert, kept 90 days. Mute holds messages back, not the log. When a mute ends, alerts that are still open are sent; those that opened and ended inside it never are.
 - Growth: the first scan of each day is kept for 30 days and compared with the newest scan. Unchanged items are left out, and so are folders found in only one of the two: agents send only their largest.
 - Messages go to Telegram and to the webhook, each with its own retries. The webhook body is `{"content", "allowed_mentions": {"parse": []}}` for Discord, `{"text"}` for Slack, else `{"event": "opened" | "resolved" | "test", "kind", "server", "subject", "message", "at"}`. It must be http(s), gets no redirects and 10 s.
-- Failed logins: 10 in 15 minutes per address, 100 in total. A browser that logged in before (cookie `ronda_device`, one year, void after a password reset) is counted on its own when it logs in as the same user, so strangers cannot lock anyone out and a viewer cannot use it to guess the password of somebody else. During an attack a new browser may have to wait 15 minutes; invitations and reset links work all the time. A wrong username and a wrong password give the same answer in the same time. Restarting the hub clears the counts.
-- Hub environment: `RONDA_LISTEN` (0.0.0.0:8090), `RONDA_DATA_DIR` (./data), `RONDA_PUBLIC_URL` (required for the install command), `RONDA_AGENT_DIR`.
-- Agent environment (`/etc/ronda/agent.env`, mode 0600): `RONDA_HUB`, `RONDA_TOKEN`, `RONDA_INTERVAL` (10), `RONDA_DISK_SCAN_HOURS` (6).
-- https is required for `RONDA_HUB` unless the host is loopback or `RONDA_ALLOW_HTTP=1`.
+- Failed logins: 10 in 15 minutes per address, 100 in total. A browser that logged in before (cookie `temuku_device`, one year, void after a password reset) is counted on its own when it logs in as the same user, so strangers cannot lock anyone out and a viewer cannot use it to guess the password of somebody else. During an attack a new browser may have to wait 15 minutes; invitations and reset links work all the time. A wrong username and a wrong password give the same answer in the same time. Restarting the hub clears the counts.
+- Hub environment: `TEMUKU_LISTEN` (0.0.0.0:8090), `TEMUKU_DATA_DIR` (./data), `TEMUKU_PUBLIC_URL` (required for the install command), `TEMUKU_AGENT_DIR`. Until v0.6 the hub also reads each one as `RONDA_*`, the name from before v0.5, when the new name is not set.
+- Data file: `temuku.db`, or `ronda.db` when the folder already has that one. With both, the hub does not start.
+- Agent environment (`/etc/temuku/agent.env`, mode 0600): `TEMUKU_HUB`, `TEMUKU_TOKEN`, `TEMUKU_INTERVAL` (10), `TEMUKU_DISK_SCAN_HOURS` (6).
+- https is required for `TEMUKU_HUB` unless the host is loopback or `TEMUKU_ALLOW_HTTP=1`.

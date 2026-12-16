@@ -71,7 +71,7 @@
     </Menu>
   {/if}
   <p class="mt-1.5 flex items-center gap-2 border-t px-2 pt-2.5 pb-1 text-xs">
-    <Icon name="chart" /><span class="font-semibold">Ronda</span><span class="text-muted-ink">VPS monitor</span>
+    <Icon name="chart" /><span class="font-semibold">Temuku</span><span class="text-muted-ink">VPS monitor</span>
     <span class="text-muted-ink ml-auto">{store.me?.version}</span>
   </p>
 </div>

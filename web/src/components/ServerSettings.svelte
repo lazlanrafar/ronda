@@ -93,7 +93,7 @@
 {:else if dialog === 'delete'}
   <Modal title="Delete {server.name}" onclose={close}>
     <Form run={remove} action="Delete server" danger disabled={typed !== server.name}>
-      <p>This removes the server and its history from Ronda. The VPS itself is not touched. Uninstall the agent there by hand.</p>
+      <p>This removes the server and its history from Temuku. The VPS itself is not touched. Uninstall the agent there by hand.</p>
       <label class="grid gap-1">
         <span>Type <strong class="break-all">{server.name}</strong> to confirm</span>
         <input class="input" bind:value={typed} autocomplete="off" autocapitalize="off" spellcheck="false" />

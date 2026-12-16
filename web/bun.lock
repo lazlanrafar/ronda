@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "ronda-web",
+      "name": "temuku-web",
       "dependencies": {
         "uplot": "^1.6.32",
       },

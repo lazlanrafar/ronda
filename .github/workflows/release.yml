@@ -26,8 +26,8 @@ jobs:
         run: |
           id=$(docker create ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.arch }})
           mkdir dist && docker cp "$id:/agents/." dist/
-          docker cp "$id:/ronda-hub" dist/ronda-hub-linux-${{ matrix.arch }}
-          cd dist && sha256sum ronda-hub-linux-${{ matrix.arch }} > ronda-hub-linux-${{ matrix.arch }}.sha256
+          docker cp "$id:/temuku-hub" dist/temuku-hub-linux-${{ matrix.arch }}
+          cd dist && sha256sum temuku-hub-linux-${{ matrix.arch }} > temuku-hub-linux-${{ matrix.arch }}.sha256
       - uses: actions/upload-artifact@v4
         with: { name: "dist-${{ matrix.arch }}", path: dist }
   publish:

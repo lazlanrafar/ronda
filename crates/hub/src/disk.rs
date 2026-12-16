@@ -4,7 +4,7 @@ use crate::{
     db::DAY,
     monitor::{pct, size, stored, to_json, Server},
 };
-use ronda_proto::{Disk, DiskItem, DiskKind, DiskUsage, Report};
+use temuku_proto::{Disk, DiskItem, DiskKind, DiskUsage, Report};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::HashMap;

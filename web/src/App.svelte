@@ -70,7 +70,7 @@
   }
 </script>
 
-<svelte:head><title>{authenticated ? `${trouble ? `(${trouble}) ` : ''}${title}${current ? `, ${current.name}` : ''}, Ronda` : 'Ronda'}</title></svelte:head>
+<svelte:head><title>{authenticated ? `${trouble ? `(${trouble}) ` : ''}${title}${current ? `, ${current.name}` : ''}, Temuku` : 'Temuku'}</title></svelte:head>
 
 {#if path === '/welcome'}
   <Lazy load={() => import('./views/Welcome.svelte')} />

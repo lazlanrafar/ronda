@@ -15,18 +15,20 @@ COPY --from=web /web/dist web/dist
 ARG TARGETARCH
 RUN cargo build --release --locked \
  && mkdir -p /out/agents /out/data \
- && cp target/release/ronda-hub /out/ \
- && cp target/release/ronda-agent /out/agents/ronda-agent-linux-$TARGETARCH \
- && cd /out/agents && sha256sum ronda-agent-linux-$TARGETARCH > ronda-agent-linux-$TARGETARCH.sha256
+ && cp target/release/temuku-hub /out/ \
+ && cp target/release/temuku-agent /out/agents/temuku-agent-linux-$TARGETARCH \
+ && cd /out/agents && sha256sum temuku-agent-linux-$TARGETARCH > temuku-agent-linux-$TARGETARCH.sha256
 
 # The agent for the other architecture comes from the GitHub release of the same version.
 FROM scratch
-COPY --from=build /out/ronda-hub /ronda-hub
+COPY --from=build /out/temuku-hub /temuku-hub
 COPY --from=build /out/agents /agents
 COPY --from=build --chown=65532:65532 /out/data /data
-ENV RONDA_DATA_DIR=/data RONDA_AGENT_DIR=/agents
+# The data folder is the default, ./data. Setting it here would hide an old RONDA_DATA_DIR.
+WORKDIR /
+ENV TEMUKU_AGENT_DIR=/agents
 USER 65532:65532
 VOLUME /data
 EXPOSE 8090
-HEALTHCHECK --interval=30s --timeout=5s CMD ["/ronda-hub", "healthcheck"]
-ENTRYPOINT ["/ronda-hub"]
+HEALTHCHECK --interval=30s --timeout=5s CMD ["/temuku-hub", "healthcheck"]
+ENTRYPOINT ["/temuku-hub"]

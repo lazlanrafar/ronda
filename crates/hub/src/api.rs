@@ -112,8 +112,8 @@ async fn csrf(State(app): State<Shared>, req: Request, next: Next) -> Response {
         let text = |name: HeaderName| h.get(name).and_then(|v| v.to_str().ok());
         let json = text(header::CONTENT_TYPE)
             .is_some_and(|v| v.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json"));
-        if !json && !h.contains_key("x-ronda") {
-            return ApiError::new(StatusCode::FORBIDDEN, "csrf", "Send Content-Type: application/json or an X-Ronda header.").into_response();
+        if !json && !h.contains_key("x-temuku") {
+            return ApiError::new(StatusCode::FORBIDDEN, "csrf", "Send Content-Type: application/json or an X-Temuku header.").into_response();
         }
         if h.contains_key(header::ORIGIN) {
             let origin = text(header::ORIGIN).unwrap_or_default();
@@ -127,7 +127,7 @@ async fn csrf(State(app): State<Shared>, req: Request, next: Next) -> Response {
                 origin == public.strip_suffix(port).unwrap_or(public)
             };
             if !same {
-                return ApiError::new(StatusCode::FORBIDDEN, "wrong_origin", "Open Ronda at the address in RONDA_PUBLIC_URL.").into_response();
+                return ApiError::new(StatusCode::FORBIDDEN, "wrong_origin", "Open Temuku at the address in TEMUKU_PUBLIC_URL.").into_response();
             }
         }
     }
@@ -243,10 +243,10 @@ async fn web(method: Method, uri: Uri) -> Response {
 
 async fn download(State(app): State<Shared>, Path(file): Path<String>) -> Response {
     const FILES: [&str; 4] = [
-        "ronda-agent-linux-amd64",
-        "ronda-agent-linux-arm64",
-        "ronda-agent-linux-amd64.sha256",
-        "ronda-agent-linux-arm64.sha256",
+        "temuku-agent-linux-amd64",
+        "temuku-agent-linux-arm64",
+        "temuku-agent-linux-amd64.sha256",
+        "temuku-agent-linux-arm64.sha256",
     ];
     if !FILES.contains(&file.as_str()) {
         return ApiError::not_found("This download does not exist. The agent runs on Linux, amd64 and arm64.").into_response();
@@ -307,7 +307,7 @@ struct Enrolled {
 /// A new token and the command that holds it. The server's name must never be part of the command.
 fn enroll_command(app: &App) -> Result<(String, String), ApiError> {
     let url = app.public_url()?;
-    let token = format!("rnd_{}", auth::random_hex(32));
+    let token = format!("tmk_{}", auth::random_hex(32));
     let command = format!("curl -fsSL {url}/install.sh | sudo sh -s -- --hub {url} --token {token}");
     Ok((token, command))
 }
@@ -698,7 +698,7 @@ async fn test_telegram(State(app): State<Shared>) -> Result<StatusCode, ApiError
         let Some((token, chat_id)) = notify::telegram_settings(app)? else {
             return Err(ApiError::conflict("telegram_not_set", "Save a bot token and a chat id first."));
         };
-        notify::send_telegram(&app.telegram_api, &token, &chat_id, "Ronda: this is a test message.")
+        notify::send_telegram(&app.telegram_api, &token, &chat_id, "Temuku: this is a test message.")
             .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "telegram_failed", format!("{e}. Check the bot token and the chat id.")))?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -711,7 +711,7 @@ async fn test_webhook(State(app): State<Shared>) -> Result<StatusCode, ApiError>
             return Err(ApiError::conflict("webhook_not_set", "Save a webhook URL first."));
         };
         let event = serde_json::json!({
-            "event": "test", "kind": null, "server": null, "subject": null, "message": "Ronda: this is a test message.", "at": app.now(),
+            "event": "test", "kind": null, "server": null, "subject": null, "message": "Temuku: this is a test message.", "at": app.now(),
         });
         notify::send_webhook(&url, &event)
             .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "webhook_failed", format!("{e}. Check the webhook URL.")))?;

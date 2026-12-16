@@ -90,7 +90,7 @@
   {@const lost = losses(deleting, users, groups ?? [])}
   <Modal title="Delete {deleting.name}" onclose={() => (deleting = null)}>
     <Form run={remove} action="Delete group" danger>
-      <p>The servers of this group stay in Ronda.</p>
+      <p>The servers of this group stay in Temuku.</p>
       {#if lost.length}
         <div class="border-bad text-bad grid gap-1 border p-3 text-xs">
           <p class="font-medium">These users lose access at once:</p>

@@ -113,7 +113,7 @@ impl App {
 
     pub fn public_url(&self) -> Result<&str, ApiError> {
         Some(self.config.public_url.as_str()).filter(|url| !url.is_empty()).ok_or_else(|| {
-            ApiError::conflict("public_url_missing", "Set RONDA_PUBLIC_URL on the hub, for example https://ronda.example.com, and restart it.")
+            ApiError::conflict("public_url_missing", "Set TEMUKU_PUBLIC_URL on the hub, for example https://temuku.example.com, and restart it.")
         })
     }
 }
@@ -134,20 +134,32 @@ fn public_url(value: &str) -> Result<String, String> {
     match host {
         _ if url.is_empty() => Ok(url),
         Some(h) if !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)) => Ok(url),
-        _ => Err("RONDA_PUBLIC_URL must look like https://ronda.example.com, without a path".into()),
+        _ => Err("TEMUKU_PUBLIC_URL must look like https://temuku.example.com, without a path".into()),
     }
 }
 
+/// Falls back to the name from before v0.5, when the app was called Ronda.
+/// shortcut: both names work, drop the old one in v0.6.
+fn setting(name: &str, get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let get = |name: &str| get(name).filter(|v| !v.is_empty());
+    get(name).or_else(|| {
+        let old = name.replacen("TEMUKU", "RONDA", 1);
+        let value = get(&old)?;
+        eprintln!("{old} is the old name of this setting. Rename it to {name}, v0.6 no longer reads it.");
+        Some(value)
+    })
+}
+
 fn config() -> Result<Config, String> {
-    let var = |name: &str| env::var(name).ok().filter(|v| !v.is_empty());
+    let var = |name: &str| setting(name, |name| env::var(name).ok());
     Ok(Config {
-        listen: var("RONDA_LISTEN")
+        listen: var("TEMUKU_LISTEN")
             .unwrap_or_else(|| "0.0.0.0:8090".into())
             .parse()
-            .map_err(|_| "RONDA_LISTEN must look like 0.0.0.0:8090")?,
-        data_dir: var("RONDA_DATA_DIR").unwrap_or_else(|| "./data".into()).into(),
-        public_url: public_url(&var("RONDA_PUBLIC_URL").unwrap_or_default())?,
-        agent_dir: var("RONDA_AGENT_DIR").map(Into::into),
+            .map_err(|_| "TEMUKU_LISTEN must look like 0.0.0.0:8090")?,
+        data_dir: var("TEMUKU_DATA_DIR").unwrap_or_else(|| "./data".into()).into(),
+        public_url: public_url(&var("TEMUKU_PUBLIC_URL").unwrap_or_default())?,
+        agent_dir: var("TEMUKU_AGENT_DIR").map(Into::into),
     })
 }
 
@@ -156,17 +168,17 @@ fn main() -> ExitCode {
     let result = match arg.as_deref() {
         None => serve(),
         Some("--version" | "-V") => {
-            println!("ronda-hub {VERSION}");
+            println!("temuku-hub {VERSION}");
             Ok(())
         }
         Some("healthcheck") => healthcheck(),
         Some("reset-password") => reset_password(),
-        Some(_) => Err("usage: ronda-hub [healthcheck | reset-password [USERNAME] | --version]".into()),
+        Some(_) => Err("usage: temuku-hub [healthcheck | reset-password [USERNAME] | --version]".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("ronda-hub: {e}");
+            eprintln!("temuku-hub: {e}");
             ExitCode::FAILURE
         }
     }
@@ -195,15 +207,15 @@ fn reset_password() -> Result<(), Box<dyn std::error::Error>> {
 fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new(config()?, now())?;
     if app.conn().query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0))? == 0 {
-        println!("No user yet: the first visitor becomes the admin. Open Ronda now and create your account.");
+        println!("No user yet: the first visitor becomes the admin. Open Temuku now and create your account.");
     }
     if app.config.public_url.is_empty() {
-        eprintln!("RONDA_PUBLIC_URL is not set: servers cannot be added until it is.");
+        eprintln!("TEMUKU_PUBLIC_URL is not set: servers cannot be added until it is.");
     }
     spawn_background(&app)?;
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(16).enable_all().build()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(app.config.listen).await?;
-        println!("ronda-hub {VERSION} listens on {}", listener.local_addr()?);
+        println!("temuku-hub {VERSION} listens on {}", listener.local_addr()?);
         let mut stopping = app.stopping.subscribe();
         let server = axum::serve(listener, api::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async move {

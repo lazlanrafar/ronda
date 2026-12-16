@@ -7,7 +7,7 @@ use crate::{
     monitor::{self, fullest_disk, label, pct, size, Server},
     App,
 };
-use ronda_proto::Report;
+use temuku_proto::Report;
 use rusqlite::{params, types::Value as Sql, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::json;

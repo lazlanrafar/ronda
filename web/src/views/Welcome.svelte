@@ -51,7 +51,7 @@
 
 {#if link}
   <Gate
-    title={link.kind === 'invite' ? 'Welcome to Ronda' : `New password for ${link.username}`}
+    title={link.kind === 'invite' ? 'Welcome to Temuku' : `New password for ${link.username}`}
     note={link.kind === 'invite' ? 'You are invited. Choose how you log in.' : 'This logs you out everywhere else and turns two-step login off.'}
   >
     <Form run={accept} action={link.kind === 'invite' ? 'Create account' : 'Set password'}>
@@ -67,7 +67,7 @@
   </Gate>
 {:else if dead}
   <Gate title="This link does not work" note="It was used already, it expired, or part of it is missing. Ask an admin for a new one.">
-    <a class="btn btn-primary" href="/">Go to Ronda</a>
+    <a class="btn btn-primary" href="/">Go to Temuku</a>
   </Gate>
 {:else if error}
   <Gate title="The link could not be checked" note={error}><button class="btn btn-primary" onclick={check}>Try again</button></Gate>

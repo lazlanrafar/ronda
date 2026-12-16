@@ -1,6 +1,6 @@
 //! One sample of the machine from /proc and cgroup v2. Rates come from the previous sample.
 use crate::docker::{self, Meta};
-use ronda_proto::{Disk, Group, GroupKind, Proc, Report, PROTOCOL};
+use temuku_proto::{Disk, Group, GroupKind, Proc, Report, PROTOCOL};
 use std::{
     collections::HashMap,
     ffi::CString,

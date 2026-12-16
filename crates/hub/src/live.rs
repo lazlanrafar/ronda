@@ -1,4 +1,4 @@
-//! The live channel: every agent keeps one WebSocket open. While somebody looks at Ronda the hub asks for
+//! The live channel: every agent keeps one WebSocket open. While somebody looks at Temuku the hub asks for
 //! "fast" and the agent sends a sample every second. Nothing here is stored: history and alerts come from
 //! the normal reports over https, so they do not depend on this channel.
 use crate::{api, api::ApiError, lock, monitor, App, Shared};
@@ -10,7 +10,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::Response,
 };
-use ronda_proto::{Report, LIVE_FAST, LIVE_NORMAL};
+use temuku_proto::{Report, LIVE_FAST, LIVE_NORMAL};
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::{

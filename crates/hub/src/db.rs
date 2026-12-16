@@ -1,6 +1,6 @@
 //! SQLite schema, rollups and retention. Times are unix seconds of the hub's clock.
 use rusqlite::{params, Connection};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt, path::{Path, PathBuf}};
 
 pub const HOUR: i64 = 3600;
 pub const DAY: i64 = 24 * HOUR;
@@ -211,12 +211,24 @@ CREATE VIEW visible AS
   SELECT u.user_id, s.server_id FROM user_server_groups u JOIN server_group_servers s ON s.group_id = u.group_id;
 "];
 
+/// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,
+/// and a hub that misses its data would make the next visitor the admin.
+fn file(dir: &Path) -> Result<PathBuf, String> {
+    let (old, new) = (dir.join("ronda.db"), dir.join("temuku.db"));
+    match (old.try_exists(), new.try_exists()) {
+        (Ok(true), Ok(true)) => Err(format!("{} holds both ronda.db and temuku.db. Move the one you do not need to another folder.", dir.display())),
+        (Ok(true), Ok(false)) => Ok(old),
+        (Ok(false), Ok(_)) => Ok(new),
+        (Err(e), _) | (_, Err(e)) => Err(format!("cannot read {}: {e}", dir.display())),
+    }
+}
+
 pub fn open(dir: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     if !dir.exists() {
         fs::create_dir_all(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
-    let path = dir.join("ronda.db");
+    let path = file(dir)?;
     let mut conn = Connection::open(&path)?;
     // The WAL files inherit this mode. The file holds the Telegram token and the TOTP secret.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
@@ -227,7 +239,7 @@ pub fn open(dir: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     conn.set_prepared_statement_cache_capacity(64);
     let version: usize = conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? as usize;
     if version > MIGRATIONS.len() {
-        return Err("the database was written by a newer version of ronda-hub".into());
+        return Err("the database was written by a newer version of temuku-hub".into());
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
         let tx = conn.transaction()?;

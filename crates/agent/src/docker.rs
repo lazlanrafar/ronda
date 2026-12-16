@@ -1,5 +1,5 @@
 //! Two read-only calls to the local Docker socket. HTTP/1.0 keeps the answer unchunked.
-use ronda_proto::GroupKind;
+use temuku_proto::GroupKind;
 use serde::{de::DeserializeOwned, Deserialize};
 use std::{
     collections::HashMap,

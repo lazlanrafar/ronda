@@ -1,11 +1,11 @@
-//! Ronda agent: samples this Linux server and posts a small report to the hub.
+//! Temuku agent: samples this Linux server and posts a small report to the hub.
 mod disk;
 mod docker;
 mod live;
 mod sample;
 
 use flate2::{write::GzEncoder, Compression};
-use ronda_proto::{DiskUsage, Report};
+use temuku_proto::{DiskUsage, Report};
 use sample::Sampler;
 use std::{
     env,
@@ -39,15 +39,15 @@ impl Config {
                 .filter(|n| (1..=max).contains(n))
                 .ok_or(format!("{k} must be a whole number from 1 to {max}")),
         };
-        let token = var("RONDA_TOKEN");
+        let token = var("TEMUKU_TOKEN");
         if token.is_empty() {
-            return Err("RONDA_TOKEN is missing. Copy the install command from the hub.".into());
+            return Err("TEMUKU_TOKEN is missing. Copy the install command from the hub.".into());
         }
         Ok(Self {
-            hub: check_hub(&var("RONDA_HUB"), var("RONDA_ALLOW_HTTP") == "1")?,
+            hub: check_hub(&var("TEMUKU_HUB"), var("TEMUKU_ALLOW_HTTP") == "1")?,
             token,
-            interval: number("RONDA_INTERVAL", 10, 3600)?,
-            scan_every: Duration::from_secs(number("RONDA_DISK_SCAN_HOURS", 6, 8760)? as u64 * 3600),
+            interval: number("TEMUKU_INTERVAL", 10, 3600)?,
+            scan_every: Duration::from_secs(number("TEMUKU_DISK_SCAN_HOURS", 6, 8760)? as u64 * 3600),
         })
     }
 }
@@ -55,9 +55,9 @@ impl Config {
 /// Uses the HTTP client's own URL parser, so the host checked here is the host it connects to.
 fn check_hub(url: &str, allow_http: bool) -> Result<String, String> {
     if url.is_empty() {
-        return Err("RONDA_HUB is missing. Set it to the hub address, like https://ronda.example.com".into());
+        return Err("TEMUKU_HUB is missing. Set it to the hub address, like https://temuku.example.com".into());
     }
-    let invalid = || "RONDA_HUB is not a valid address. Use one like https://ronda.example.com".to_string();
+    let invalid = || "TEMUKU_HUB is not a valid address. Use one like https://temuku.example.com".to_string();
     let uri: ureq::http::Uri = url.parse().map_err(|_| invalid())?;
     let host = uri.host().filter(|h| !h.is_empty()).ok_or_else(invalid)?;
     let bare = host.trim_start_matches('[').trim_end_matches(']');
@@ -66,8 +66,8 @@ fn check_hub(url: &str, allow_http: bool) -> Result<String, String> {
         Some("https") => {}
         Some("http") if loopback || allow_http => {}
         Some("http") => {
-            return Err("RONDA_HUB must start with https://, or the token can be read on the network. \
-                        Set RONDA_ALLOW_HTTP=1 to accept that on a private network."
+            return Err("TEMUKU_HUB must start with https://, or the token can be read on the network. \
+                        Set TEMUKU_ALLOW_HTTP=1 to accept that on a private network."
                 .into())
         }
         _ => return Err(invalid()),
@@ -89,7 +89,7 @@ fn run(cfg: Config) -> ! {
         .max_redirects(0)
         .max_redirects_will_error(false)
         .max_idle_age(interval + Duration::from_secs(5))
-        .user_agent(format!("ronda-agent/{VERSION}"))
+        .user_agent(format!("temuku-agent/{VERSION}"))
         .build()
         .into();
     let url = format!("{}/api/agent/report", cfg.hub);
@@ -102,7 +102,7 @@ fn run(cfg: Config) -> ! {
     let mut wait = interval;
     let mut last_status = None;
 
-    eprintln!("ronda-agent {VERSION} started, reporting to {} every {} s", cfg.hub, cfg.interval);
+    eprintln!("temuku-agent {VERSION} started, reporting to {} every {} s", cfg.hub, cfg.interval);
     live::start(cfg.hub.clone(), cfg.token.clone());
     sampler.sample();
     sleep(Duration::from_secs(1));
@@ -161,7 +161,7 @@ fn run(cfg: Config) -> ! {
 
 fn main() -> ExitCode {
     match env::args().nth(1).as_deref() {
-        Some("--version" | "-V") => println!("ronda-agent {VERSION}"),
+        Some("--version" | "-V") => println!("temuku-agent {VERSION}"),
         Some("--once") => {
             let mut sampler = Sampler::new(1);
             sampler.sample();
@@ -169,19 +169,19 @@ fn main() -> ExitCode {
             match serde_json::to_string_pretty(&sampler.sample()) {
                 Ok(json) => println!("{json}"),
                 Err(e) => {
-                    eprintln!("ronda-agent: {e}");
+                    eprintln!("temuku-agent: {e}");
                     return ExitCode::FAILURE;
                 }
             }
         }
         Some(_) => {
-            eprintln!("usage: ronda-agent [--once | --version]");
+            eprintln!("usage: temuku-agent [--once | --version]");
             return ExitCode::from(2);
         }
         None => match Config::from_env() {
             Ok(cfg) => run(cfg),
             Err(e) => {
-                eprintln!("ronda-agent: {e}");
+                eprintln!("temuku-agent: {e}");
                 return ExitCode::from(2);
             }
         },
@@ -195,15 +195,15 @@ mod tests {
 
     #[test]
     fn https_rule() {
-        for ok in ["https://ronda.example.com", "http://localhost:8090", "http://127.0.0.1:8090", "http://[::1]:8090"] {
+        for ok in ["https://temuku.example.com", "http://localhost:8090", "http://127.0.0.1:8090", "http://[::1]:8090"] {
             assert_eq!(check_hub(ok, false).as_deref(), Ok(ok));
         }
         assert_eq!(check_hub("https://r.example.com/", false).as_deref(), Ok("https://r.example.com"));
         for bad in [
             "",
-            "ronda.example.com",
+            "temuku.example.com",
             "ftp://localhost",
-            "http://ronda.example.com",
+            "http://temuku.example.com",
             "http://127.0.0.1.example.com",
             "http://127.0.0.1@example.com",
             "http://localhost.example.com",
