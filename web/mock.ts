@@ -1,5 +1,6 @@
 // Fake hub for UI work: `bun mock.ts`, then `bun run dev`, or open http://127.0.0.1:8099 for the built app.
 // PORT changes the port; then start the dev server with HUB=http://127.0.0.1:PORT.
+// MANY=1 adds nine servers, EMPTY=1 has none.
 // Start with SETUP=1 to see the first run. Any setup code works. Login: password "mock-password", code 123456 once TOTP is on.
 import { join, normalize } from 'node:path'
 import type { DiskItem, Group, Report, ServerDetail, ServerSummary, Settings } from './src/types'
@@ -39,6 +40,10 @@ let servers = [
   summary('srv_c', 'backup-sg', { status: 'offline', last_seen: now() - 5400, alerts: ['offline'], cpu_pct: 3 }),
 ]
 if (process.env.EMPTY) servers = []
+if (process.env.MANY) {
+  const names = ['api-eu-west', 'api-us-east', 'db-primary', 'db-replica', 'build-runner-with-a-really-long-name-01', 'mail', 'cache', 'staging', 'git']
+  servers.push(...names.map((name, i) => summary(`srv_m${i}`, name, { cpu_pct: 8 + i * 7, mem_used: (2 + i * 0.6) * GB, disk_used: (30 + i * 14) * GB })))
+}
 
 const report = (s: ServerSummary): Report => ({
   v: 1, agent_version: s.agent_version!, hostname: s.name, os: 'Ubuntu 24.04.3 LTS', arch: 'x86_64', kernel: '6.8.0-71-generic', uptime_secs: 3456789, cores: 4, interval_secs: 10,
@@ -47,14 +52,14 @@ const report = (s: ServerSummary): Report => ({
   net_rx_bps: 2e5, net_tx_bps: 9e4, groups, procs: ['postgres', 'node', 'dockerd', 'traefik', 'ronda-agent'].map((name, i) => ({ pid: 1200 + i * 317, name, cpu_pct: 9 / (i + 1), mem_bytes: (800 * MB) / (i + 1) })),
 })
 const spans: Record<string, number> = { '1h': 3600, '24h': 86400, '7d': 604800, '30d': 2592000 }
-function history(range: string, group: boolean) {
+function history(range: string, group: boolean, seed: number) {
   const span = spans[range] ?? 86400
   const step = span / 360
   return Array.from({ length: 361 }, (_, i) => now() - span + i * step)
     .filter((_, i) => i < 200 || i > 225) // downtime
     .map((t, i) => {
-      const w = Math.sin(i / 25) + Math.sin(i / 7) / 3
-      return group ? { t, cpu: 8 + 4 * w, mem_bytes: (900 + 120 * w) * MB } : { t, cpu: 30 + 18 * w, mem: 58 + 6 * w, disk: 80 + i / 45, rx: (3 + 2 * w) * 1e5, tx: (1.5 + w) * 8e4 }
+      const w = Math.sin(i / (25 + seed * 3) + seed) + Math.sin(i / 7 + seed) / 3
+      return group ? { t, cpu: 8 + 4 * w, mem_bytes: (900 + 120 * w) * MB } : { t, cpu: 26 + seed * 5 + 18 * w, mem: 40 + seed * 4 + 6 * w, disk: 88 - seed * 6 + i / 90, rx: (3 + 2 * w) * 1e5, tx: (1.5 + w) * 8e4 }
     })
 }
 
@@ -112,7 +117,7 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
   const [, id, sub] = url.pathname.match(/^\/api\/servers\/([^/]+)\/?(\w*)$/) ?? []
   const s = servers.find((x) => x.id === id)
   if (!s) return fail(404, 'not_found', 'This server does not exist. It may have been deleted.')
-  if (sub === 'history') return Response.json(s.status === 'pending' ? [] : history(url.searchParams.get('range')!, url.searchParams.has('group')))
+  if (sub === 'history') return Response.json(s.status === 'pending' ? [] : history(url.searchParams.get('range')!, url.searchParams.has('group'), servers.indexOf(s)))
   if (sub === 'rotate') return Response.json(enrolled(s))
   if (req.method === 'PATCH') return Response.json(Object.assign(s, body))
   if (req.method === 'DELETE') return (servers = servers.filter((x) => x !== s)), none()

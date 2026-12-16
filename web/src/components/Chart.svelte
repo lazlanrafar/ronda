@@ -1,8 +1,7 @@
 <script lang="ts" generics="T extends { t: number }">
-  import uPlot from 'uplot'
-  import 'uplot/dist/uPlot.min.css'
-  import { axisTime, dateTime } from '../format'
+  import { dateTime } from '../format'
   import { withGaps } from '../usage'
+  import Plot from './Plot.svelte'
 
   type Props = {
     title: string
@@ -19,13 +18,13 @@
     /** The main chart: taller, with a headline number and a row of totals. */
     big?: boolean
   }
-  let { title, points, from, to, series, format, max, limit, binary = false, sync, big = false }: Props = $props()
+  let { title, points, from, to, series, format, max, limit, binary, sync, big = false }: Props = $props()
 
   const rows = $derived(withGaps(points) as T[])
   const columns = $derived(series.map((s) => rows.map((p) => (p[s.key] as number | undefined) ?? null)))
   let hover = $state<number | null>(null)
   const at = $derived(hover !== null && hover < rows.length ? hover : rows.length - 1)
-  const height = $derived(big ? 280 : 130)
+  const lines = $derived(series.map((s) => (s.quiet ? { color: '--c-muted-ink', dash: [4, 3] } : { color: '--c-primary', fill: true })))
   const stats = $derived(
     !big
       ? []
@@ -51,85 +50,6 @@
       })
       .join('; '),
   )
-
-  function draw(el: HTMLElement) {
-    const css = (name: string) => () => getComputedStyle(el).getPropertyValue(name)
-    const grid = { stroke: css('--c-line'), width: 1, dash: [3, 3] }
-    const axis = { stroke: css('--c-muted-ink'), grid, ticks: { show: false }, font: '10px "Geist Mono", monospace' }
-    const plot = new uPlot(
-      {
-        width: el.clientWidth || 300,
-        height,
-        legend: { show: false },
-        cursor: { y: false, drag: { x: false, y: false }, sync: { key: sync } },
-        scales: {
-          x: { range: () => [from, to] },
-          y: { range: (_u, _min, top) => [0, max ?? Math.max((top ?? 0) * 1.1, binary ? 1024 : 1)] },
-        },
-        axes: [
-          {
-            ...axis,
-            grid: { show: false },
-            space: 64,
-            size: 24,
-            values: (_u, splits) => {
-              const labels = splits.map((t) => axisTime(t, to - from))
-              return labels.map((l, i) => (l === labels[i - 1] ? '' : l))
-            },
-          },
-          {
-            ...axis,
-            space: 32,
-            size: binary ? 70 : 44,
-            values: (_u, splits) => splits.map((v) => format(v)),
-            ...(binary && { incrs: Array.from({ length: 50 }, (_, i) => 2 ** i) }),
-          },
-        ],
-        series: [
-          {},
-          ...series.map((s) => ({
-            stroke: css(s.quiet ? '--c-muted-ink' : '--c-primary'),
-            fill: s.quiet ? undefined : css('--c-muted'),
-            width: 1.5,
-            dash: s.quiet ? [4, 3] : undefined,
-            points: { show: false },
-          })),
-        ],
-        hooks: {
-          setCursor: [(u) => (hover = u.cursor.left! < 0 ? null : (u.cursor.idx ?? null))],
-          draw: [
-            (u) => {
-              if (limit === undefined) return
-              const y = Math.round(u.valToPos(limit, 'y', true))
-              u.ctx.save()
-              u.ctx.strokeStyle = css('--c-ink')()
-              u.ctx.setLineDash([2, 4])
-              u.ctx.beginPath()
-              u.ctx.moveTo(u.bbox.left, y)
-              u.ctx.lineTo(u.bbox.left + u.bbox.width, y)
-              u.ctx.stroke()
-              u.ctx.restore()
-            },
-          ],
-        },
-      },
-      [[], ...series.map(() => [])],
-      el,
-    )
-    $effect(() => plot.setData([rows.map((p) => p.t), ...columns] as uPlot.AlignedData))
-
-    const resize = new ResizeObserver(() => plot.setSize({ width: el.clientWidth, height }))
-    resize.observe(el)
-    const dark = matchMedia('(prefers-color-scheme: dark)')
-    const repaint = () => plot.redraw()
-    document.fonts.load('10px "Geist Mono"').then(repaint, () => {})
-    dark.addEventListener('change', repaint)
-    return () => {
-      dark.removeEventListener('change', repaint)
-      resize.disconnect()
-      plot.destroy()
-    }
-  }
 </script>
 
 {#snippet legend()}
@@ -180,5 +100,5 @@
       </span>
     </figcaption>
   {/if}
-  <div role="img" aria-label="{title}: {summary}" {@attach draw}></div>
+  <Plot label="{title}: {summary}" times={rows.map((p) => p.t)} {columns} {lines} {from} {to} {format} {max} {limit} {binary} {sync} {big} mark={big ? 'value' : undefined} bind:hover />
 </figure>

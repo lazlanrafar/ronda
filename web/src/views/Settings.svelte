@@ -30,8 +30,6 @@
   }
 </script>
 
-<svelte:head><title>Settings, Ronda</title></svelte:head>
-
 <div class="grid max-w-3xl gap-4">
   {#if error}<p role="alert" class="alert">{error}</p>{/if}
   {#if saved}
@@ -49,7 +47,7 @@
           />
         </label>
         {#if saved.telegram_token_set}
-          <label class="flex items-center gap-2"><input type="checkbox" class="accent-primary size-4" bind:checked={clearToken} /> Remove the saved token</label>
+          <label class="flex min-h-10 items-center gap-2"><input type="checkbox" class="accent-primary size-4" bind:checked={clearToken} /> Remove the saved token</label>
         {/if}
         <label class="grid gap-1">
           <span>Telegram chat id</span>

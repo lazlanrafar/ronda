@@ -14,6 +14,7 @@ export const rate = (n: number) => `${bytes(n)}/s`
 
 /** Small shares keep one decimal, so a quiet app does not read as 0%. */
 export function pct(n: number): string {
+  if (n > 0 && n < 0.05) return '<0.1%'
   return `${n > 0 && n < 9.95 ? n.toFixed(1) : Math.round(n)}%`
 }
 

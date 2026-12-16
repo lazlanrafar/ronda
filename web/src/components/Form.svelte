@@ -33,7 +33,7 @@
   }
 </script>
 
-<form class="grid gap-3" {onsubmit}>
+<form class="grid content-start gap-3" {onsubmit}>
   {@render children?.()}
   {#if error}<p role="alert" class="alert">{error}</p>{/if}
   <div class="flex flex-wrap items-center gap-3">

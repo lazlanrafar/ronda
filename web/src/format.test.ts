@@ -14,6 +14,7 @@ test('bytes', () => {
 test('percent', () => {
   expect(pct(0)).toBe('0%')
   expect(pct(0.42)).toBe('0.4%')
+  expect(pct(0.04)).toBe('<0.1%')
   expect(pct(9.97)).toBe('10%')
   expect(usedLeft(2, 3)).toEqual({ used: 67, left: 33 })
   expect(usedLeft(120)).toEqual({ used: 100, left: 0 })

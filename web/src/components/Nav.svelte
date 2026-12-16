@@ -1,42 +1,40 @@
 <script lang="ts">
+  import { serverHref, type Page } from '../nav'
   import { route } from '../router.svelte'
   import { store } from '../store.svelte'
-  import Icon from './Icon.svelte'
-  import StatusMark from './StatusMark.svelte'
+  import type { ServerSummary } from '../types'
+  import Icon, { type IconName } from './Icon.svelte'
 
-  let { logout }: { logout: () => void } = $props()
+  let { current, logout }: { current: ServerSummary | undefined; logout: () => void } = $props()
+
+  const pages: [Page, string, IconName][] = [
+    ['overview', 'Overview', 'chart'],
+    ['apps', 'Apps and processes', 'coolify'],
+    ['storage', 'Storage', 'disk'],
+    ['settings', 'Server settings', 'settings'],
+  ]
   const path = $derived(route.current.path)
-  const servers = $derived(store.servers?.toSorted((a, b) => a.name.localeCompare(b.name)) ?? [])
-  const item = 'flex min-h-8 items-center gap-2 rounded-md px-2 text-sm hover:bg-muted aria-[current=page]:bg-muted aria-[current=page]:font-medium'
-  const current = (href: string) => (path === href ? 'page' : undefined)
+  const item = 'flex min-h-10 items-center gap-2.5 rounded-md px-2 text-sm hover:bg-muted lg:min-h-9 aria-[current=page]:bg-muted aria-[current=page]:font-medium'
 </script>
 
-<div class="flex h-full flex-col font-sans">
-  <a href="/" class="flex h-14 shrink-0 items-center gap-2.5 px-3">
-    <span class="bg-bg grid size-8 place-items-center rounded-lg border"><Icon name="chart" /></span>
-    <span class="grid text-xs"><span class="font-semibold">Ronda</span><span class="text-muted-ink">VPS monitor</span></span>
-  </a>
-  <nav class="grid min-h-0 flex-1 content-start gap-1 overflow-y-auto p-2" aria-label="Main">
-    <p class="text-muted-ink px-2 py-2 text-xs font-medium">Overview</p>
-    <a href="/" class={item} aria-current={current('/')}><Icon name="server" />Servers</a>
-    <a href="/settings" class={item} aria-current={current('/settings')}><Icon name="settings" />Settings</a>
-    {#if servers.length}
-      <p class="text-muted-ink mt-4 px-2 py-2 text-xs font-medium">Servers</p>
-      {#each servers as s (s.id)}
-        <a href="/servers/{s.id}" class={item} aria-current={current(`/servers/${s.id}`)}>
-          <span class="grid size-4 shrink-0 place-items-center"><StatusMark status={s.status} /></span>
-          <span class="min-w-0 flex-1 truncate" title={s.name}>{s.name}</span>
-          {#if s.status === 'online' && s.alerts.length}
-            <span class="text-bad text-xs">alert</span>
-          {:else}
-            <span class={s.status === 'online' ? 'sr-only' : 'text-muted-ink text-xs'}>{s.status}</span>
-          {/if}
-        </a>
-      {/each}
-    {/if}
-  </nav>
-  <div class="flex items-center justify-between gap-2 border-t p-2">
-    <button class={item} onclick={logout}><Icon name="logout" />Log out</button>
-    <span class="text-muted-ink px-2 text-xs">{store.me?.version}</span>
-  </div>
+{#snippet link(href: string, label: string, icon: IconName)}
+  <a {href} class={item} aria-current={path === href ? 'page' : undefined}><Icon name={icon} />{label}</a>
+{/snippet}
+
+<nav class="grid min-h-0 flex-1 content-start gap-0.5 overflow-y-auto p-2 font-sans" aria-label={current ? 'Server' : 'All servers'}>
+  {#if current}
+    <p class="text-muted-ink px-2 py-2 text-xs font-medium">This server</p>
+    {#each pages as [page, label, icon] (page)}{@render link(serverHref(current.id, page), label, icon)}{/each}
+  {:else}
+    <p class="text-muted-ink px-2 py-2 text-xs font-medium">All servers</p>
+    {@render link('/', 'Servers', 'server')}
+  {/if}
+</nav>
+<div class="grid gap-0.5 border-t p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] font-sans">
+  {@render link('/settings', 'Hub settings', 'settings')}
+  <button class={item} onclick={logout}><Icon name="logout" />Log out</button>
+  <p class="mt-1.5 flex items-center gap-2 border-t px-2 pt-2.5 pb-1 text-xs">
+    <Icon name="chart" /><span class="font-semibold">Ronda</span><span class="text-muted-ink">VPS monitor</span>
+    <span class="text-muted-ink ml-auto">{store.me?.version}</span>
+  </p>
 </div>

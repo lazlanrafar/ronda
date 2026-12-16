@@ -47,7 +47,7 @@
   </label>
 {/snippet}
 
-<Card id="settings" icon="settings" title="Settings of this server" note="Name, alert limits, token.">
+<Card icon="settings" title="Settings of this server" note="Name, alert limits, token.">
   <div class="grid gap-x-8 gap-y-6 lg:grid-cols-2">
     <Form run={() => save({ name: name.trim() })} action="Rename" done="Saved." disabled={!name.trim() || name.trim() === server.name}>
       <label class="grid gap-1">
@@ -57,7 +57,7 @@
     </Form>
 
     <Form run={() => save({ thresholds: limits })} action="Save limits" done="Saved.">
-      <fieldset class="grid grid-cols-2 gap-3">
+      <fieldset class="grid grid-cols-2 items-end gap-3">
         <legend class="text-muted-ink mb-2">Alert when a value stays at or over its limit.</legend>
         {@render limit('CPU %', 'cpu', 1, 100)}
         {@render limit('RAM %', 'mem', 1, 100)}

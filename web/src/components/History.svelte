@@ -1,3 +1,7 @@
+<script module lang="ts">
+  export type Metric = 'cpu' | 'mem' | 'disk' | 'net'
+</script>
+
 <script lang="ts">
   import { pct, rate } from '../format'
   import { pollHistory } from '../history.svelte'
@@ -5,7 +9,6 @@
   import Chart from './Chart.svelte'
   import RangePicker from './RangePicker.svelte'
 
-  type Metric = 'cpu' | 'mem' | 'disk' | 'net'
   let { id, thresholds, metric }: { id: string; thresholds: Thresholds; metric: Metric } = $props()
   // svelte-ignore state_referenced_locally
   const history = pollHistory<Point>(id)

@@ -1,25 +1,28 @@
 <script lang="ts">
   import { bytes } from '../format'
+  import { serverHref } from '../nav'
   import type { ServerSummary } from '../types'
   import Icon from './Icon.svelte'
-  import Meters from './Meters.svelte'
+  import Rings from './Rings.svelte'
+  import Sparkline from './Sparkline.svelte'
   import Status from './Status.svelte'
 
-  let { server: s }: { server: ServerSummary } = $props()
+  let { server: s, cpu }: { server: ServerSummary; cpu: (number | null)[] | undefined } = $props()
 </script>
 
-<li class="bg-card hover:border-field relative grid content-start gap-5 border p-4 sm:p-6">
+<li class="bg-card hover:border-field relative flex min-w-0 flex-col gap-5 border p-4 sm:p-6">
   <div class="flex items-start gap-3">
     <span class="bg-tile text-muted-ink grid size-[34px] shrink-0 place-items-center border"><Icon name="server" /></span>
     <div class="grid min-w-0 gap-1.5">
       <h2 class="break-words">
         <!-- The link covers the whole card. -->
-        <a href="/servers/{s.id}" class="after:absolute after:inset-0">{s.name}</a>
+        <a href={serverHref(s.id)} class="after:absolute after:inset-0">{s.name}</a>
       </h2>
       <Status server={s} />
     </div>
   </div>
-  <Meters server={s} />
+  <Rings server={s} />
+  {#if cpu}<Sparkline values={cpu} />{/if}
   {#if s.top}
     <div class="bg-tile mt-auto flex items-center gap-3 border px-3 py-2 {s.status === 'offline' ? 'opacity-60' : ''}">
       <span class="bg-primary h-8 w-1.5 shrink-0" aria-hidden="true"></span>
@@ -30,6 +33,6 @@
       <span class="text-xs whitespace-nowrap">{bytes(s.top.mem_bytes)} RAM</span>
     </div>
   {:else if s.status === 'pending'}
-    <p class="text-muted-ink text-xs">Lost the install command? Open the server and rotate its token.</p>
+    <p class="text-muted-ink text-xs">Lost the install command? Open the server settings and rotate the token.</p>
   {/if}
 </li>

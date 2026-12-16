@@ -6,6 +6,8 @@ export const store = $state({
   servers: null as ServerSummary[] | null,
   error: '',
   live: true,
+  /** The "Add server" dialog. Both the home page and the switcher open it. */
+  adding: false,
   now: Date.now() / 1000,
 })
 

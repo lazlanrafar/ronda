@@ -1,0 +1,65 @@
+import { expect, test } from 'bun:test'
+import { byTrouble, highest, openAlerts, serverRoute, switchHref } from './nav'
+import type { DiskItem, ServerSummary } from './types'
+import { bucket, chartStart, spread, storage, topApps } from './usage'
+
+const server = (id: string, over: Partial<ServerSummary> = {}): ServerSummary => ({
+  id, name: id, status: 'online', last_seen: 1, created_at: 1, agent_version: '1', outdated: false,
+  cpu_pct: 10, mem_used: 50, mem_total: 100, disk_used: 30, disk_total: 100, top: null, alerts: [],
+  thresholds: { cpu: 90, mem: 90, disk: 85, offline_secs: 120 }, ...over,
+})
+
+test('server routes', () => {
+  expect(serverRoute('/servers/7')).toEqual({ id: '7', page: 'overview' })
+  expect(serverRoute('/servers/a%20b/storage/')).toEqual({ id: 'a b', page: 'storage' })
+  expect(serverRoute('/servers/7/nope')).toBeNull()
+  expect(serverRoute('/servers/%')).toBeNull()
+  expect(serverRoute('/settings')).toBeNull()
+})
+
+test('switching keeps the page and its query, but not the open container', () => {
+  expect(switchHref('2', '/servers/1/apps', new URLSearchParams('sort=cpu&group=web&range=7d'))).toBe('/servers/2/apps?sort=cpu&range=7d')
+  expect(switchHref('2', '/servers/1', new URLSearchParams())).toBe('/servers/2')
+  expect(switchHref('2', '/', new URLSearchParams('meter=mem'))).toBe('/servers/2')
+})
+
+test('trouble comes first, then the name', () => {
+  const list = [server('c'), server('b'), server('z', { alerts: ['disk'] }), server('y', { status: 'offline' })]
+  expect(byTrouble(list).map((s) => s.id)).toEqual(['y', 'z', 'b', 'c'])
+})
+
+test('highest meter and alerts', () => {
+  expect(highest(server('a'))).toEqual({ label: 'RAM', used: 50 })
+  expect(highest(server('a', { cpu_pct: null, mem_used: null, disk_used: null }))).toBeNull()
+  expect(openAlerts([server('a'), server('b', { disk_used: 90, alerts: ['disk'] }), server('c', { status: 'offline', alerts: ['offline'] })]).map((a) => a.text)).toEqual([
+    'SSD 90% used, limit 85%',
+    'Offline',
+  ])
+})
+
+test('storage shows what the scan missed, and never less than it found', () => {
+  const item = (kind: DiskItem['kind'], bytes: number, unused = false): DiskItem => ({ kind, name: 'x', bytes, unused })
+  const disk = { mount: '/', fs: 'ext4', total: 100, used: 50 }
+  const s = storage([disk], [item('log', 5), item('image', 10, true), item('image', 20)])
+  expect(s.parts.map((p) => [p.kind, p.bytes, p.unused])).toEqual([['image', 30, 10], ['log', 5, 0]])
+  expect([s.rest, s.whole]).toEqual([15, 50])
+  expect(storage([disk], [item('image', 80)])).toMatchObject({ rest: 0, whole: 80 })
+})
+
+test('top apps count one Coolify app once', () => {
+  const g = (kind: 'coolify' | 'service', name: string, mem_bytes: number, app?: string) => ({ kind, name, mem_bytes, cpu_pct: 1, project: 'p', app })
+  expect(topApps([g('coolify', 'a1', 4, 'api'), g('coolify', 'a2', 4, 'api'), g('service', 'ssh', 5)], 2).map((r) => [r.label, r.mem])).toEqual([['api', 8], ['ssh', 5]])
+})
+
+test('a young server gets a short chart', () => {
+  expect(chartStart(0, 86400, undefined)).toBe(0)
+  expect(chartStart(0, 86400, 200)).toBe(0)
+  expect(chartStart(0, 86400, 80000)).toBe(80000)
+  expect(chartStart(0, 86400, 86390)).toBe(85800)
+})
+
+test('buckets keep holes, labels keep apart', () => {
+  expect(bucket([{ t: 0, v: 2 }, { t: 5, v: 4 }, { t: 25, v: 9 }, { t: 99, v: 1 }], 'v', 0, 10, 3)).toEqual([3, null, 9])
+  expect(spread([50, 52, 10], 10, 0, 60)).toEqual([50, 60, 10])
+  expect(spread([58, 59], 10, 0, 60)).toEqual([50, 60])
+})

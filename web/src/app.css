@@ -9,7 +9,7 @@
 }
 
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --c-bg: #ffffff;
   --c-card: #ffffff;
   --c-tile: #fcfcfc;
@@ -24,25 +24,33 @@
   --c-ok: #007a55;
   --c-warn: #a04600;
   --c-bad: #d0000a;
+  --c-s2: #1d4ed8;
+  --c-s3: #7e22ce;
+  --c-s4: #0f766e;
+  --c-glow: rgb(23 23 23 / 0.16);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --c-bg: #0a0a0a;
-    --c-card: #171717;
-    --c-tile: #1a1a1a;
-    --c-muted: #262626;
-    --c-muted-ink: #a1a1a1;
-    --c-line: rgb(255 255 255 / 0.1);
-    --c-field: rgb(255 255 255 / 0.38);
-    --c-ink: #fafafa;
-    --c-primary: #e5e5e5;
-    --c-on-primary: #171717;
-    --c-sidebar: #171717;
-    --c-ok: #2fd19b;
-    --c-warn: #fbbf24;
-    --c-bad: #ff6467;
-  }
+/* theme.js sets data-theme before the first paint, from the saved choice or the system. */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --c-bg: #0a0a0a;
+  --c-card: #171717;
+  --c-tile: #1a1a1a;
+  --c-muted: #262626;
+  --c-muted-ink: #a1a1a1;
+  --c-line: rgb(255 255 255 / 0.1);
+  --c-field: rgb(255 255 255 / 0.38);
+  --c-ink: #fafafa;
+  --c-primary: #e5e5e5;
+  --c-on-primary: #171717;
+  --c-sidebar: #171717;
+  --c-ok: #2fd19b;
+  --c-warn: #fbbf24;
+  --c-bad: #ff6467;
+  --c-s2: #7cabff;
+  --c-s3: #c99bff;
+  --c-s4: #4fd1c5;
+  --c-glow: rgb(229 229 229 / 0.2);
 }
 
 @theme inline {
@@ -92,11 +100,23 @@
   dialog::backdrop {
     background: rgb(0 0 0 / 0.5);
   }
+  /* The page behind an open dialog or drawer does not scroll. */
+  html:has(dialog[open]) {
+    overflow: hidden;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      transition: none !important;
+      animation: none !important;
+    }
+  }
 }
 
 @layer components {
   .btn {
-    @apply bg-card hover:bg-muted inline-flex min-h-9 items-center justify-center gap-2 border px-4 text-xs font-semibold whitespace-nowrap disabled:opacity-50;
+    @apply bg-card hover:bg-muted inline-flex min-h-10 items-center justify-center gap-2 border px-4 text-xs font-semibold whitespace-nowrap disabled:opacity-50;
   }
   .btn-primary {
     @apply bg-primary text-on-primary border-primary;
@@ -113,7 +133,7 @@
     border-color: var(--c-bad);
   }
   .input {
-    @apply bg-bg border-field placeholder:text-muted-ink min-h-9 w-full border px-3 text-[13px] disabled:opacity-50;
+    @apply bg-bg border-field placeholder:text-muted-ink min-h-10 w-full border px-3 text-[13px] disabled:opacity-50;
     /* 16px stops iOS from zooming into the field. */
     @media (pointer: coarse) {
       font-size: 16px;
@@ -127,6 +147,39 @@
   }
   .small-caps {
     @apply text-muted-ink text-[10px] font-medium tracking-wider uppercase;
+  }
+  .hatch {
+    background-image: repeating-linear-gradient(135deg, var(--c-line) 0 1px, transparent 1px 7px);
+  }
+  .drawer {
+    transition: translate 0.2s ease-out;
+    @starting-style {
+      translate: -100% 0;
+    }
+  }
+  /* Keeps content clear of notches and rounded screen corners. */
+  .safe-x {
+    padding-left: max(1rem, env(safe-area-inset-left));
+    padding-right: max(1rem, env(safe-area-inset-right));
+    @media (width >= 64rem) {
+      padding-inline: 1.5rem;
+    }
+  }
+  .safe-top {
+    padding-top: env(safe-area-inset-top);
+  }
+  .safe-bottom {
+    padding-bottom: max(1.5rem, env(safe-area-inset-bottom));
+  }
+  .menu-item {
+    @apply flex min-h-10 w-full items-center gap-2.5 rounded-md px-2 text-left text-sm;
+    &:hover,
+    &:focus-visible {
+      background: var(--c-muted);
+    }
+    &:focus-visible {
+      outline-offset: -2px;
+    }
   }
   .alert {
     color: var(--c-bad);

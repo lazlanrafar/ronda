@@ -3,7 +3,6 @@ import type { ServerSummary } from './types'
 
 export type Tone = '' | 'warn' | 'bad'
 export const TONE_TEXT: Record<Tone, string> = { '': '', warn: 'text-warn', bad: 'text-bad' }
-export const TONE_FILL: Record<Tone, string> = { '': 'bg-primary', warn: 'bg-warn', bad: 'bg-bad' }
 
 /** CPU, RAM and SSD of one server, ready to show. `share` is null before the first report. */
 export function meters(s: ServerSummary) {
