@@ -166,6 +166,30 @@ async fn failed_logins_are_limited() {
 }
 
 #[tokio::test]
+async fn strangers_cannot_lock_out_a_known_browser() {
+    let mut hub = Hub::fresh();
+    let res = hub.call("POST", "/api/setup", json!({ "setup_code": hub.app.setup_code, "password": PASSWORD })).await;
+    let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().strip_prefix("ronda_device=")).unwrap();
+    let device = format!("ronda_device={}", device.split(';').next().unwrap());
+    let right = json!({ "password": PASSWORD });
+    let wrong = json!({ "password": "wrong" });
+
+    hub.cookie = format!("{device}0"); // a forged signature counts as a stranger
+    for _ in 0..10 {
+        assert_eq!(hub.call("POST", "/api/login", wrong.clone()).await.status(), 401);
+    }
+    assert_eq!(hub.call("POST", "/api/login", right.clone()).await.status(), 429);
+
+    hub.cookie = device.clone();
+    assert_eq!(hub.call("GET", "/api/servers", Value::Null).await.status(), 401, "the device cookie is not a session");
+    assert_eq!(hub.call("POST", "/api/login", right.clone()).await.status(), 204);
+    for _ in 0..10 {
+        assert_eq!(hub.call("POST", "/api/login", wrong.clone()).await.status(), 401);
+    }
+    assert_eq!(hub.call("POST", "/api/login", right).await.status(), 429, "a known browser has a limit too");
+}
+
+#[tokio::test]
 async fn totp() {
     let hub = Hub::ready().await;
     let secret = hub.json("POST", "/api/totp/start", Value::Null).await["secret"].as_str().unwrap().to_owned();

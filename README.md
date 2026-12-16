@@ -29,6 +29,8 @@ Remove it with `curl -fsSL https://your-hub/install.sh | sudo sh -s -- --uninsta
 - The agent runs as root, because Docker access and folder sizes need it. Its systemd unit blocks direct writes to the file system, but access to the Docker socket still equals root. The agent only sends read requests to it.
 - Each server has its own token, which you can rotate. Processes are reported by name, never with arguments.
 - Protect the hub with TOTP, under Settings.
+- Failed logins are limited. A browser that logged in before keeps its own limit, so an attack does not lock you out of it. From a new browser, restart the hub to clear the limit.
+- Forgot the password? Run `ronda-hub reset-password` in the hub and type a new one. This also turns TOTP off.
 
 If the hub's server goes down, so do its alerts. Set a ping URL from a service such as Healthchecks.io under Settings to hear about that.
 

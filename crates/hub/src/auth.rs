@@ -5,7 +5,7 @@ use axum::{
     extract::{ConnectInfo, Request, State},
     http::{header, request::Parts, HeaderMap, StatusCode},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::{AppendHeaders, IntoResponse, Response},
     Json,
 };
 use hmac::{Hmac, Mac};
@@ -19,6 +19,7 @@ use std::{
 };
 
 const SESSION_SECS: i64 = 30 * crate::db::DAY;
+const DEVICE_SECS: i64 = 365 * crate::db::DAY;
 pub const MIN_PASSWORD: usize = 10;
 
 pub fn random_hex(bytes: usize) -> String {
@@ -45,41 +46,71 @@ pub fn hash_password(password: &str) -> Result<String, ApiError> {
 // ---- attempt limiter
 
 const WINDOW: i64 = 15 * 60;
+/// Per address, or per browser that logged in before.
 const PER_IP: u32 = 10;
 const GLOBAL: u32 = 100;
 
-/// Counts failed attempts in fixed windows. The global cap also bounds the size of the map.
+/// Whose failures are counted. A browser that logged in before has its own count, so strangers cannot
+/// lock the admin out, not even from behind a shared address such as a CDN edge.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Who {
+    Ip(IpAddr),
+    Device(String),
+}
+
+/// Counts failed attempts in fixed windows. The global cap covers unknown browsers only and also
+/// bounds the size of the map. Restarting the hub clears the counts.
 #[derive(Default)]
 pub struct Limiter {
     window: i64,
     total: u32,
-    per_ip: HashMap<IpAddr, u32>,
+    failed: HashMap<Who, u32>,
 }
 
 impl Limiter {
     /// Counts the attempt before it runs, so parallel guesses cannot pass the limit.
-    fn take(&mut self, ip: IpAddr, now: i64) -> Result<(), ApiError> {
+    fn take(&mut self, who: &Who, now: i64) -> Result<(), ApiError> {
         if self.window != now / WINDOW {
             *self = Limiter { window: now / WINDOW, ..Default::default() };
         }
-        if self.total >= GLOBAL || self.per_ip.get(&ip).is_some_and(|n| *n >= PER_IP) {
+        let unknown = matches!(who, Who::Ip(_));
+        if (unknown && self.total >= GLOBAL) || self.failed.get(who).is_some_and(|n| *n >= PER_IP) {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_attempts",
                 "Too many failed attempts. Wait 15 minutes, then try again.",
             ));
         }
-        self.total += 1;
-        *self.per_ip.entry(ip).or_default() += 1;
+        self.total += u32::from(unknown);
+        *self.failed.entry(who.clone()).or_default() += 1;
         Ok(())
     }
 
-    fn refund(&mut self, ip: IpAddr) {
-        self.total = self.total.saturating_sub(1);
-        if let Some(n) = self.per_ip.get_mut(&ip) {
+    fn refund(&mut self, who: &Who) {
+        if matches!(who, Who::Ip(_)) {
+            self.total = self.total.saturating_sub(1);
+        }
+        if let Some(n) = self.failed.get_mut(who) {
             *n = n.saturating_sub(1);
         }
     }
+}
+
+/// Signed with the stored password hash, so it needs no table and a password reset voids it.
+fn sign_device(password_hash: &str, id: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(password_hash.as_bytes()).expect("HMAC takes any key length");
+    mac.update(b"ronda device ");
+    mac.update(id.as_bytes());
+    let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{id}.{sig}")
+}
+
+/// The id in the request's device cookie, when this hub signed it. It opens nothing by itself.
+async fn known_device(app: &Shared, headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(value) = cookie(headers, "ronda_device=").map(str::to_owned) else { return Ok(None) };
+    let Some(admin) = app.blocking(|app| admin(&app.conn())).await? else { return Ok(None) };
+    let id = value.split('.').next().unwrap_or_default();
+    Ok((sha256(&sign_device(&admin.password_hash, id)) == sha256(&value)).then(|| id.to_owned()))
 }
 
 /// The address attempts are counted under. X-Forwarded-For is read only when the direct peer has a
@@ -114,12 +145,15 @@ async fn attempt<T: Send + 'static>(
     f: impl FnOnce(&App) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    let ip = client_ip(peer, &parts.headers);
-    crate::lock(&app.limiter).take(ip, now())?;
+    let who = match known_device(app, &parts.headers).await? {
+        Some(id) => Who::Device(id),
+        None => Who::Ip(client_ip(peer, &parts.headers)),
+    };
+    crate::lock(&app.limiter).take(&who, now())?;
     let _one = app.hashing.acquire().await.map_err(|e| ApiError::internal("hashing queue", e))?;
     let result = app.blocking(f).await;
     if !matches!(&result, Err(e) if e.counts_as_failed_attempt()) {
-        crate::lock(&app.limiter).refund(ip);
+        crate::lock(&app.limiter).refund(&who);
     }
     result
 }
@@ -190,23 +224,28 @@ fn new_session(conn: &Connection) -> Result<String, ApiError> {
     Ok(token)
 }
 
-fn session_token(headers: &HeaderMap) -> Option<&str> {
+fn cookie<'a>(headers: &'a HeaderMap, name_and_equals: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix("ronda_session="))
+        .find_map(|c| c.trim().strip_prefix(name_and_equals))
 }
 
-fn session_cookie(app: &App, token: &str, max_age: i64) -> [(header::HeaderName, String); 1] {
+fn set_cookie(app: &App, name: &str, value: &str, max_age: i64) -> (header::HeaderName, String) {
     let secure = if app.config.public_url.starts_with("https://") { "; Secure" } else { "" };
-    [(header::SET_COOKIE, format!("ronda_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"))]
+    (header::SET_COOKIE, format!("{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"))
+}
+
+fn logged_in(app: &App, token: &str, device: &str) -> impl IntoResponse {
+    let cookies = [set_cookie(app, "ronda_session", token, SESSION_SECS), set_cookie(app, "ronda_device", device, DEVICE_SECS)];
+    (StatusCode::NO_CONTENT, AppendHeaders(cookies))
 }
 
 /// The hash of the request's session token, when that session is valid.
 pub async fn session(app: &Shared, headers: &HeaderMap) -> Result<Option<[u8; 32]>, ApiError> {
-    let Some(hash) = session_token(headers).map(sha256) else { return Ok(None) };
+    let Some(hash) = cookie(headers, "ronda_session=").map(sha256) else { return Ok(None) };
     Ok(session_valid(app, hash).await?.then_some(hash))
 }
 
@@ -256,7 +295,7 @@ pub struct Setup {
 
 pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Setup>) -> Result<impl IntoResponse, ApiError> {
     let done = || ApiError::conflict("already_set_up", "Ronda is already set up. Log in instead.");
-    let token = attempt(&app, &parts, move |app| {
+    let (token, device) = attempt(&app, &parts, move |app| {
         if admin(&app.conn())?.is_some() {
             return Err(done());
         }
@@ -264,14 +303,15 @@ pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Set
             return Err(ApiError::unauthorized("invalid_setup_code", "The setup code is wrong. Copy it from the hub log."));
         }
         let hash = hash_password(&body.password)?;
+        let device = sign_device(&hash, &random_hex(16));
         let conn = app.conn();
         if conn.execute("INSERT OR IGNORE INTO admin (id, password_hash) VALUES (1, ?)", [hash])? == 0 {
             return Err(done());
         }
-        new_session(&conn)
+        Ok((new_session(&conn)?, device))
     })
     .await?;
-    Ok((StatusCode::NO_CONTENT, session_cookie(&app, &token, SESSION_SECS)))
+    Ok(logged_in(&app, &token, &device))
 }
 
 #[derive(Deserialize)]
@@ -281,7 +321,7 @@ pub struct Login {
 }
 
 pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Login>) -> Result<impl IntoResponse, ApiError> {
-    let token = attempt(&app, &parts, move |app| {
+    let (token, device) = attempt(&app, &parts, move |app| {
         let admin = require_admin(app)?;
         check_password(&admin, &body.password)?;
         let conn = app.conn();
@@ -291,10 +331,10 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Log
             };
             use_code(&conn, secret, &code)?;
         }
-        new_session(&conn)
+        Ok((new_session(&conn)?, sign_device(&admin.password_hash, &random_hex(16))))
     })
     .await?;
-    Ok((StatusCode::NO_CONTENT, session_cookie(&app, &token, SESSION_SECS)))
+    Ok(logged_in(&app, &token, &device))
 }
 
 /// Checks a code and marks its step as used, under the one database lock.
@@ -314,7 +354,7 @@ pub async fn logout(State(app): State<Shared>, req: Request) -> Result<impl Into
         Ok(())
     })
     .await?;
-    Ok((StatusCode::NO_CONTENT, session_cookie(&app, "", 0)))
+    Ok((StatusCode::NO_CONTENT, [set_cookie(&app, "ronda_session", "", 0)]))
 }
 
 pub async fn totp_start(State(app): State<Shared>) -> Result<Json<serde_json::Value>, ApiError> {

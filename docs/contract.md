@@ -47,6 +47,7 @@ Any other path serves the web app (`index.html` for unknown paths outside `/api`
 
 - Samples: machine totals every 10 s, groups every 60 s, both kept 24 h; hourly averages kept 30 d.
 - Default thresholds: cpu 90 (for 10 minutes), mem 90 (for 2 minutes), disk 85, offline_secs 120. One Telegram message when an alert opens and one when it resolves; the message names the largest user.
+- Failed logins: 10 in 15 minutes per address, 100 in total. A browser that logged in before (cookie `ronda_device`, one year, void after a password reset) is counted on its own, so strangers cannot lock the admin out. Restarting the hub clears the counts.
 - Hub environment: `RONDA_LISTEN` (0.0.0.0:8090), `RONDA_DATA_DIR` (./data), `RONDA_PUBLIC_URL` (required for the install command), `RONDA_AGENT_DIR`.
 - Agent environment (`/etc/ronda/agent.env`, mode 0600): `RONDA_HUB`, `RONDA_TOKEN`, `RONDA_INTERVAL` (10), `RONDA_DISK_SCAN_HOURS` (6).
 - https is required for `RONDA_HUB` unless the host is loopback or `RONDA_ALLOW_HTTP=1`.
