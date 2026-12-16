@@ -30,7 +30,7 @@ const items = [
   d('build_cache', 'build cache', 24.8, true), d('log', '/var/log/journal', 3.9), d('container', 'api-k8s0c4w', 0.3), d('folder', '/data/coolify/backups', 18.4), d('folder', '/home', 2.2),
 ]
 const summary = (id: string, name: string, over: Partial<ServerSummary>): ServerSummary => ({
-  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '0.2.0', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
+  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '0.2.1', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
   disk_used: 74 * GB, disk_total: 193 * GB, top: { name: 'Shop / api', cpu_pct: 12.4, mem_bytes: 1420 * MB }, alerts: [], apps_down: [], disk_full_days: null, muted_until: null, thresholds: { ...thresholds }, ...over,
 })
 const empty = { cpu_pct: null, mem_used: null, mem_total: null, disk_used: null, disk_total: null, top: null, agent_version: null, last_seen: null }
@@ -109,7 +109,7 @@ const enrolled = (server: ServerSummary) => ({ server, install_command: `curl -f
 async function apiRoute(req: Request, url: URL): Promise<Response> {
   const key = `${req.method} ${url.pathname.slice(4)}`
   const body = await req.json().catch(() => ({}))
-  if (key === 'GET /me') return Response.json({ setup_required: setup, authenticated: loggedIn, totp_enabled: totp, version: '0.2.0' })
+  if (key === 'GET /me') return Response.json({ setup_required: setup, authenticated: loggedIn, totp_enabled: totp, version: '0.2.1' })
   if (key === 'POST /setup') return (setup = false), (loggedIn = true), none()
   if (key === 'POST /login') {
     if (body.password !== 'mock-password') return fail(401, 'bad_password', 'The password is wrong. Try again.')
