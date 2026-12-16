@@ -23,7 +23,7 @@
   {#if enrolled}
     <div class="grid gap-4">
       <Command command={enrolled.install_command} />
-      <div role="status" class="flex items-center gap-3 border-t border-dashed pt-4">
+      <div role="status" class="flex items-center gap-3 border-t pt-4">
         {#if connected}
           <StatusMark status="online" />
           <span class="font-medium">Connected. The first report arrived.</span>

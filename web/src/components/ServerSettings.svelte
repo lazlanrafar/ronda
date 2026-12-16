@@ -68,7 +68,7 @@
       </fieldset>
     </Form>
   </div>
-  <div class="mt-6 flex flex-wrap gap-3 border-t border-dashed pt-5">
+  <div class="mt-6 flex flex-wrap gap-3 border-t pt-5">
     <button class="btn" onclick={() => (dialog = 'rotate')}>Rotate token</button>
     <button class="btn btn-danger" onclick={() => (dialog = 'delete')}>Delete server</button>
   </div>

@@ -79,7 +79,7 @@
     <span class="mt-0.5 {e.resolved_at === null ? 'text-bad' : 'text-muted-ink'}"><Icon name={icon} /></span>
     <div class="grid min-w-0 flex-1 gap-1">
       <p class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-        <span class="text-[13px] font-semibold">{label}</span>
+        <span class="text-[13px] font-medium">{label}</span>
         {#if !server}
           {#if known.has(e.server_id)}<a class="link min-w-0 truncate" title={e.server_name} href={serverHref(e.server_id)}>{e.server_name}</a>{:else}<span class="truncate">{e.server_name}</span>{/if}
         {/if}
@@ -88,7 +88,7 @@
       <p class="text-muted-ink break-words">{shortMessage(e)}</p>
     </div>
     <p class="shrink-0 text-right">
-      <time class="block font-semibold" datetime={new Date(e.opened_at * 1000).toISOString()} title={dateTime(e.opened_at)}>{e.resolved_at === null ? when(e.opened_at, store.now) : when(e.opened_at, e.opened_at)}</time>
+      <time class="block font-medium" datetime={new Date(e.opened_at * 1000).toISOString()} title={dateTime(e.opened_at)}>{e.resolved_at === null ? when(e.opened_at, store.now) : when(e.opened_at, e.opened_at)}</time>
       <span class={e.resolved_at === null ? 'text-bad' : 'text-muted-ink'}>{e.resolved_at === null ? 'open ' : ''}{duration((e.resolved_at ?? store.now) - e.opened_at)}</span>
     </p>
   </li>

@@ -98,7 +98,7 @@
         <li class="flex flex-wrap items-center gap-x-4 gap-y-2.5 border-b py-3.5 last:border-0">
           <div class="min-w-0 flex-1 basis-64">
             <div class="flex flex-wrap items-center gap-2">
-              <h3 class="font-semibold break-all">{u.username}</h3>
+              <h3 class="font-medium break-all">{u.username}</h3>
               {#if u.id === store.me?.user?.id}<span class="text-muted-ink text-xs">you</span>{/if}
               <Badge>{u.role === 'admin' ? 'Admin' : 'Viewer'}</Badge>
               {#if u.status === 'invited'}<Badge tone="warn">Invited</Badge>{/if}

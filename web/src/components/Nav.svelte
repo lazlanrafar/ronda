@@ -12,15 +12,17 @@
     ['overview', 'Overview', 'chart'],
     ['apps', 'Apps and processes', 'coolify'],
     ['storage', 'Storage', 'disk'],
+    ['deploy', 'Deploy', 'deploy'],
     ['alerts', 'Alerts', 'bell'],
     ['settings', 'Server settings', 'settings'],
   ]
   const path = $derived(route.current.path)
-  const item = 'flex min-h-10 items-center gap-2.5 rounded-md px-2 text-sm hover:bg-muted lg:min-h-9 aria-[current=page]:bg-muted aria-[current=page]:font-medium'
+  const item = 'flex min-h-10 items-center gap-2.5 rounded-md px-3 text-sm text-muted-ink hover:bg-muted hover:text-ink lg:min-h-9 aria-[current=page]:bg-muted aria-[current=page]:text-ink aria-[current=page]:[&>svg]:text-primary'
 </script>
 
 {#snippet link(href: string, label: string, icon: IconName)}
-  <a {href} class={item} aria-current={path === href ? 'page' : undefined}><Icon name={icon} />{label}</a>
+  <!-- The page of one app belongs to Deploy. -->
+  <a {href} class={item} aria-current={path === href || (icon === 'deploy' && path.startsWith(`${href}/`)) ? 'page' : undefined}><Icon name={icon} />{label}</a>
 {/snippet}
 
 {#snippet choice(href: string, label: string, icon: IconName)}
@@ -53,7 +55,7 @@
       panelClass="inset-x-0 bottom-full mb-1.5 lg:right-auto lg:bottom-0 lg:left-full lg:mb-0 lg:ml-3 lg:w-56"
     >
       {#snippet button()}
-        <span class="bg-primary text-on-primary grid size-8 shrink-0 place-items-center rounded-md text-sm font-semibold uppercase">{username[0]}</span>
+        <span class="bg-primary text-on-primary grid size-8 shrink-0 place-items-center rounded-md text-sm font-medium uppercase">{username[0]}</span>
         <span class="min-w-0 flex-1">
           <span class="block truncate text-sm font-medium" title={username}>{username}</span>
           <span class="text-muted-ink block text-xs">{role === 'admin' ? 'Admin' : 'Viewer'}</span>
@@ -71,7 +73,7 @@
     </Menu>
   {/if}
   <p class="mt-1.5 flex items-center gap-2 border-t px-2 pt-2.5 pb-1 text-xs">
-    <Icon name="chart" /><span class="font-semibold">Temuku</span><span class="text-muted-ink">VPS monitor</span>
+    <Icon name="chart" /><span class="font-medium">Temuku</span><span class="text-muted-ink">VPS monitor</span>
     <span class="text-muted-ink ml-auto">{store.me?.version}</span>
   </p>
 </div>

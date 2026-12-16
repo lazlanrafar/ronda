@@ -1,5 +1,5 @@
 import { api, message, setUnauthorizedHandler } from './api'
-import type { Live, Me, ServerSummary } from './types'
+import type { DeployApp, Live, Me, ServerSummary } from './types'
 
 export const store = $state({
   me: null as Me | null,
@@ -8,6 +8,8 @@ export const store = $state({
   live: true,
   /** The "Add server" dialog. Both the home page and the switcher open it. */
   adding: false,
+  /** Counts the streams that opened. Whatever follows `deploy` events loads again then: it may have missed some. */
+  opened: 0,
   now: Date.now() / 1000,
 })
 
@@ -79,6 +81,15 @@ export function dropServer(id: string) {
   store.servers = store.servers?.filter((s) => s.id !== id) ?? null
 }
 
+export type DeployEvent = { server_id: string; app: DeployApp }
+const onDeploy = new Set<(e: DeployEvent) => void>()
+
+/** Calls back on every deploy event until the returned function is called. */
+export function watchDeploys(fn: (e: DeployEvent) => void): () => void {
+  onDeploy.add(fn)
+  return () => onDeploy.delete(fn)
+}
+
 let watched = ''
 let reconnect = () => {}
 
@@ -106,6 +117,7 @@ export function follow(): () => void {
       // The hub also ends the stream when the role or the access of the user changed.
       if (!store.live) refresh()
       store.live = true
+      store.opened++
     }
     es.onerror = () => {
       store.live = false
@@ -116,6 +128,7 @@ export function follow(): () => void {
     }
     es.addEventListener('server', (e) => putServer(JSON.parse(e.data)))
     es.addEventListener('live', (e) => putLive(JSON.parse(e.data)))
+    es.addEventListener('deploy', (e) => onDeploy.forEach((fn) => fn(JSON.parse(e.data))))
   }
   const stop = () => {
     clearTimeout(retry)

@@ -1,7 +1,6 @@
 <script lang="ts">
   import type { Component } from 'svelte'
   import { api, message } from './api'
-  import AddServer from './components/AddServer.svelte'
   import Bell from './components/Bell.svelte'
   import Badge from './components/Badge.svelte'
   import Icon from './components/Icon.svelte'
@@ -37,7 +36,7 @@
     : page ? page[0]
     : path === '/alerts' ? 'Alerts'
     : at && store.servers && !current ? 'Server not found'
-    : at ? { overview: 'Overview', apps: 'Apps and processes', storage: 'Storage', alerts: 'Alerts', settings: 'Server settings' }[at.page]
+    : at ? { overview: 'Overview', apps: 'Apps and processes', storage: 'Storage', deploy: 'Deploy', alerts: 'Alerts', settings: 'Server settings' }[at.page]
     : 'Page not found',
   )
   const trouble = $derived(store.servers?.filter(inTrouble).length)
@@ -88,7 +87,7 @@
 {:else if !authenticated}
   <Lazy load={() => import('./views/Login.svelte')} />
 {:else}
-  <aside class="bg-sidebar safe-top fixed inset-y-0 left-0 z-20 hidden w-64 flex-col border-r lg:flex">
+  <aside class="bg-sidebar safe-top fixed inset-y-0 left-0 z-20 hidden w-60 flex-col lg:flex">
     <div class="border-b p-2"><Switcher {current} /></div>
     <Nav {current} {logout} />
   </aside>
@@ -96,18 +95,18 @@
   <dialog bind:this={drawer} class="drawer bg-sidebar text-ink safe-top m-0 h-dvh max-h-none w-72 max-w-[85vw] border-r" aria-label="Menu" onclick={(e) => e.target === drawer && drawer.close()}>
     <div class="flex h-full flex-col">
       <div class="flex h-14 shrink-0 items-center gap-2 border-b pr-2 pl-4 font-sans">
-        <span class="min-w-0 flex-1 truncate text-sm font-semibold" title={current?.name}>{current?.name ?? 'All servers'}</span>
+        <span class="min-w-0 flex-1 truncate text-sm font-medium" title={current?.name}>{current?.name ?? 'All servers'}</span>
         <button class="hover:bg-muted grid size-10 place-items-center rounded-md" aria-label="Close menu" onclick={() => drawer?.close()}><Icon name="close" /></button>
       </div>
       <Nav {current} {logout} />
     </div>
   </dialog>
-  <div class="lg:pl-64">
-    <header class="bg-bg safe-x safe-top sticky top-0 z-10 border-b">
+  <div class="lg:pl-60">
+    <header class="bg-bg safe-x safe-top sticky top-0 z-10 max-lg:border-b">
       <div class="flex h-14 items-center gap-1 lg:gap-2">
         <button class="hover:bg-muted -ml-2 grid size-10 shrink-0 place-items-center rounded-md lg:hidden" aria-label="Open menu" onclick={() => drawer?.showModal()}><Icon name="menu" /></button>
         <div class="mr-auto min-w-0 sm:w-64 lg:hidden"><Switcher {current} /></div>
-        <h1 class="mr-auto hidden min-w-0 truncate font-sans text-sm font-medium lg:block">{title}</h1>
+        <span class="mr-auto hidden lg:block"></span>
         <span class="mx-1 shrink-0" title={store.live ? 'Live' : 'Reconnecting'}>
           <Badge tone={store.live ? 'ok' : 'warn'}>
             <span class="size-2 rounded-full {store.live ? 'bg-ok' : 'border-warn border'}" aria-hidden="true"></span>
@@ -118,10 +117,11 @@
         <Theme />
       </div>
     </header>
-    <main tabindex="-1" class="safe-x safe-bottom mx-auto max-w-[110rem] pt-4 lg:pt-6">
-      <div class="mb-4 font-sans lg:hidden">
-        <h1 class="text-lg font-medium">{title}</h1>
-        {#if current}<p class="text-muted-ink text-xs break-words">{current.name}</p>{/if}
+    <main tabindex="-1" class="safe-x safe-bottom pt-4 lg:mr-2 lg:mb-2 lg:min-h-[calc(100dvh-4rem)] lg:rounded-xl lg:border lg:pt-10">
+      <div class="mx-auto max-w-6xl">
+      <div class="mb-5 lg:mb-8">
+        <h1 class="text-xl lg:text-[28px]/9 lg:tracking-[-0.01em]">{title}</h1>
+        {#if current}<p class="text-muted-ink text-sm break-words lg:hidden">{current.name}</p>{/if}
       </div>
       {#if !store.live || store.error}
         <p role="status" class="text-warn border-warn mb-4 border px-3 py-2 text-xs">
@@ -137,11 +137,14 @@
       {:else if page}
         {#key path}<Lazy load={page[1]} />{/key}
       {:else if at}
-        {#key at.id}<Server id={at.id} page={at.page} />{/key}
+        {#key at.id}<Server id={at.id} page={at.page} app={at.app} />{/key}
       {:else}
         <NotFound title="Page not found" note="Nothing lives at this address." />
       {/if}
+      </div>
     </main>
   </div>
-  {#if store.adding && isAdmin()}<AddServer onclose={() => (store.adding = false)} />{/if}
+  {#if store.adding && isAdmin()}
+    <Lazy load={() => import('./components/AddServer.svelte')}>{#snippet children(AddServer)}<AddServer onclose={() => (store.adding = false)} />{/snippet}</Lazy>
+  {/if}
 {/if}

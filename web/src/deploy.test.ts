@@ -1,0 +1,73 @@
+import { expect, test } from 'bun:test'
+import { allowed, changes, DEFAULTS, fromDraft, merge, steps, toDraft, tooBig, withEvent, workflow } from './deploy'
+import { parseEnv } from './dotenv'
+import type { Deploy, DeployApp } from './types'
+
+const env = (text: string) => Object.fromEntries(parseEnv(text).values)
+
+test('.env: plain values, comments and quotes', () => {
+  expect(env('\uFEFF# note\r\nA=1\r\n\r\nexport B = two words  # why\nC=\nD=#fff\nE=a=b&c#d\n')).toEqual({ A: '1', B: 'two words', C: '', D: '#fff', E: 'a=b&c#d' })
+  expect(env(`A='keep \\n $X # all'\nB="line\\nnext \\"q\\" \\$5 \\d" # note\nC=\`it's "fine"\`\nD=""`)).toEqual({ A: 'keep \\n $X # all', B: 'line\nnext "q" $5 \\d', C: `it's "fine"`, D: '' })
+  expect(env("KEY='-----BEGIN-----\nab=cd\n# not a comment\n-----END-----'\nNEXT=1")).toEqual({ KEY: '-----BEGIN-----\nab=cd\n# not a comment\n-----END-----', NEXT: '1' })
+  expect(env("IT=it's fine\n__proto__=x")).toEqual(Object.fromEntries([['IT', "it's fine"], ['__proto__', 'x']]))
+})
+
+test('.env: problems name the line and never its text', () => {
+  const p = parseEnv('A=1\ns3cret\n1A=s3cret\nB="s3cret\nC=2\nD="x" s3cret')
+  expect(p.problems.map((x) => x.line)).toEqual([2, 3, 4])
+  const q = parseEnv('A="s3cret\nB=2')
+  expect([q.problems.map((x) => x.line), [...q.values]]).toEqual([[1], [['B', '2']]])
+  expect(JSON.stringify([p.problems, q.problems])).not.toContain('s3cret')
+})
+
+test('.env: repeated names and references', () => {
+  const p = parseEnv('A=1\nA=2\nA=3\nURL=http://${HOST}/x\nPASS=a$b')
+  expect([p.values.get('A'), p.repeated, p.references]).toEqual(['3', ['A'], ['URL']])
+})
+
+const deploy = (id: string, created_at: number, over: Partial<Deploy> = {}): Deploy => ({
+  id, kind: 'deploy', tag: id, digest: null, status: 'succeeded', step: null, message: '', warnings: [], by: 'x', created_at, started_at: created_at, finished_at: created_at + 9, can_roll_back: true, ...over,
+})
+const app = (current: Deploy | null, latest: Deploy | null): DeployApp => ({ id: 'a', server_id: 's', name: 'shop', image: 'i', domains: [], status: 'running', current, latest, config: null })
+
+test('steps only while a version is going out', () => {
+  expect(steps(deploy('1', 1, { status: 'running', step: 'checking' })).map((s) => s.state)).toEqual(['done', 'done', 'now', 'next', 'next'])
+  expect(steps(deploy('1', 1, { status: 'running', step: null })).every((s) => s.state === 'next')).toBe(true)
+  expect(steps(deploy('1', 1, { status: 'running', kind: 'restart' }))).toEqual([])
+  expect(steps(deploy('1', 1, { step: 'draining' }))).toEqual([])
+})
+
+test('an event updates the list and adds what is new', () => {
+  const list = [deploy('3', 30, { status: 'running' }), deploy('2', 20)]
+  expect(merge(list, app(deploy('1', 10), deploy('3', 30, { status: 'failed' }))).map((d) => d.id + d.status)).toEqual(['3failed', '2succeeded'])
+  expect(merge(list, app(null, deploy('4', 40))).map((d) => d.id)).toEqual(['4', '3', '2'])
+  expect(merge([], app(null, deploy('4', 40))).map((d) => d.id)).toEqual(['4'])
+  const config = { ...DEFAULTS, env_keys: [], file_paths: [], pending: true, token: null }
+  expect(withEvent({ ...app(null, null), config }, app(null, null)).config).toBe(config)
+})
+
+test('settings survive the form, and only changes are sent', () => {
+  const before = { ...DEFAULTS, port: 3000, domains: ['a.example.com'], milli_cpus: 1500, volumes: [{ name: 'data', path: '/data' }] }
+  const draft = toDraft(before)
+  expect(changes(before, fromDraft(draft))).toEqual({})
+  expect(changes(before, fromDraft({ ...draft, domains: 'https://A.example.com/x, b.example.com\n', cpus: null, health_path: ' /health ', volumes: [...draft.volumes, { name: '', path: '' }] }))).toEqual({
+    domains: ['a.example.com', 'b.example.com'], milli_cpus: null, health_path: '/health',
+  })
+  draft.volumes[0]!.path = '/else'
+  expect(before.volumes[0]!.path).toBe('/data')
+})
+
+test('the image list compares whole parts', () => {
+  expect(allowed('ghcr.io/acme/shop', ['ghcr.io/acme/*']) && allowed('ghcr.io/acme/shop', ['x', 'ghcr.io/acme/shop'])).toBe(true)
+  for (const entry of ['ghcr.io/acme-evil/*', 'ghcr.io/acme', 'ghcr.io/*', '*', '']) expect(allowed('ghcr.io/acme/shop', [entry])).toBe(false)
+  expect(allowed('ghcr.io/acme/shop', [])).toBe(false)
+})
+
+test('the workflow keeps the GitHub and shell variables', () => {
+  const text = workflow('https://hub.example.com')
+  for (const part of ['${{ secrets.TEMUKU_TOKEN }}', 'TEMUKU_HUB: https://hub.example.com\n', '{\\"tag\\":\\"$TAG\\"}', `'"\\(.status): \\(.message)"'`]) expect(text).toContain(part)
+})
+
+test('the size limit counts bytes', () => {
+  expect([tooBig({ a: 'x'.repeat(60_000) }), tooBig({ a: 'é'.repeat(40_000) })]).toEqual([false, true])
+})

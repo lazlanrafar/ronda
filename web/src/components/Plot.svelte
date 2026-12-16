@@ -38,7 +38,7 @@
     const narrow = () => el.clientWidth < 480
     const named = () => mark === 'name' && el.clientWidth >= 640
     const size = () => ({ width: el.clientWidth || 300, height: !big ? 130 : narrow() ? 220 : 300 })
-    const font = (px: number, weight = 400) => `${weight} ${px}px "Geist Mono", monospace`
+    const font = (px: number, weight = 400) => `${weight} ${px}px Geist, sans-serif`
     const axis = { stroke: () => css('--c-muted-ink'), ticks: { show: false }, font: font(10) }
 
     function drawLimit(u: uPlot) {

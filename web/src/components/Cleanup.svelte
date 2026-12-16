@@ -28,7 +28,7 @@
           <div class="flex items-center gap-2.5">
             <span class="text-muted-ink"><Icon name={s.kind} /></span>
             <h3 class="min-w-0 flex-1 font-medium">{s.title}</h3>
-            <span class="font-semibold">up to {bytes(s.bytes)}</span>
+            <span class="font-medium">up to {bytes(s.bytes)}</span>
           </div>
           {#if s.kind === 'volume'}
             <p class="border-bad text-bad flex gap-2.5 border p-3 text-xs"><Icon name="alert" /><span><strong>Warning.</strong> {NOTES.volume}</span></p>

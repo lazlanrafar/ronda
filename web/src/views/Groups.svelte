@@ -58,7 +58,7 @@
         {@const members = names(g.user_ids, users.map((u) => ({ id: u.id, name: u.username })))}
         <li class="flex flex-wrap items-center gap-x-4 gap-y-2.5 border-b py-3.5 last:border-0">
           <div class="min-w-0 flex-1 basis-56">
-            <h3 class="font-semibold break-words">{g.name}</h3>
+            <h3 class="font-medium break-words">{g.name}</h3>
             <p class="text-muted-ink text-xs break-words">Servers: {inside.join(', ') || 'none yet'}</p>
             <p class="text-muted-ink text-xs break-words">Users: {members.join(', ') || 'none yet'}</p>
           </div>

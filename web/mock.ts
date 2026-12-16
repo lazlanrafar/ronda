@@ -3,8 +3,10 @@
 // MANY=1 adds nine servers, EMPTY=1 has none.
 // SETUP=1 shows the first run, LOGIN=1 starts logged out, ROLE=viewer starts as a viewer.
 // Login: "admin", "viewer" or "empty" (a viewer without servers), password "mock-password", code 123456 once two-step login is on.
+// Deploys: see mock-deploy.ts.
 // Unused links: /welcome#mock-link (invitation) and /welcome#mock-reset (password reset).
 import { join, normalize } from 'node:path'
+import { deployMock } from './mock-deploy'
 import { visible } from './src/access'
 import type { AlertEvent, AlertKind, DiskItem, Group, Growth, Report, ServerDetail, ServerGroup, ServerSummary, Settings, User, WatchedApp } from './src/types'
 
@@ -131,6 +133,13 @@ setInterval(() => {
   }
 }, 1000)
 
+const deploys = deployMock({
+  emit: (server, event, data) => sees(server) && listeners.forEach((_, c) => c.enqueue(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)),
+  admin: () => me()?.role === 'admin',
+  user: () => me()?.username ?? '',
+  sees,
+})
+
 const fail = (status: number, code: string, message: string) => Response.json({ error: { code, message } }, { status })
 const none = () => new Response(null, { status: 204 })
 /** Ends the event streams, as the hub does when somebody's access changes. */
@@ -227,6 +236,8 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
     if (u.totp_enabled && body.code !== '123456') return fail(401, 'bad_code', 'The code is wrong or expired. Try the next one.')
     return (meId = u.id), none()
   }
+  const fromCi = await deploys.ci(req, url, body)
+  if (fromCi) return fromCi
   const own = me()
   if (!own) return fail(401, 'unauthorized', 'Your session ended. Log in again.')
   if (key === 'POST /logout') return (meId = null), kick(), none()
@@ -247,6 +258,8 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
     if (body.code !== '123456') return fail(401, 'bad_code', 'The code is wrong or expired. Try the next one.')
     return (own.totp_enabled = key.endsWith('enable')), none()
   }
+  const deployed = await deploys.route(req, url, body)
+  if (deployed) return deployed
   // As in the hub: what is not listed here is for admins.
   if (own.role !== 'admin' && !/^GET \/(alerts|events|servers(\/[^/]+(\/(history|apps|growth))?)?)$/.test(key)) return fail(403, 'admin_only', 'Only an admin can do this.')
   const answer = usersRoute(req, url, body)

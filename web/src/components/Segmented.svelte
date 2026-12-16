@@ -1,13 +1,13 @@
 <script lang="ts" generics="K extends string">
-  let { label, options, value, onpick }: { label: string; options: Record<K, string>; value: K; onpick: (key: K) => void } = $props()
+  let { label, options, value, onpick, line = false }: { label: string; options: Record<K, string>; value: K; onpick: (key: K) => void; line?: boolean } = $props()
 </script>
 
-<div role="group" aria-label={label} class="bg-muted flex w-fit gap-0.5 p-0.5">
+<div role="group" aria-label={label} class={line ? 'flex gap-6 overflow-x-auto border-b' : 'flex w-fit max-w-full flex-wrap gap-0.5 border p-0.5'}>
   {#each Object.entries(options) as [key, text] (key)}
     {@const on = value === key}
     <button
       type="button"
-      class="min-h-10 min-w-11 px-3 text-xs lg:min-h-8 {on ? 'bg-card font-semibold shadow-xs' : 'text-muted-ink hover:text-ink'}"
+      class="text-sm whitespace-nowrap {line ? 'min-h-11 border-b' : 'min-h-10 min-w-11 rounded-md px-3 lg:min-h-7'} {on ? (line ? 'border-ink' : 'bg-muted') : 'text-muted-ink hover:text-ink border-transparent'}"
       aria-pressed={on}
       onclick={() => onpick(key as K)}>{text}</button
     >

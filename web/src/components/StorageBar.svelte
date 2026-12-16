@@ -17,18 +17,18 @@
   <span class="block size-full {shade ? 'bg-primary' : 'hatch'}" style:opacity={shade || 1}></span>
 {/snippet}
 
-<div class="flex h-7 gap-px" aria-hidden="true">
+<div class="flex h-7 gap-px overflow-hidden rounded-md" aria-hidden="true">
   {#each parts as p (p.key)}
-    <span class="border-field block min-w-[3px] border" style:flex="{p.bytes} 1 0" title="{p.label}, {bytes(p.bytes)}">{@render fill(p.shade)}</span>
+    <span class="border-field block min-w-[3px] rounded-none border" style:flex="{p.bytes} 1 0" title="{p.label}, {bytes(p.bytes)}">{@render fill(p.shade)}</span>
   {/each}
 </div>
 <ul class="mt-4 grid gap-2 {compact ? 'sm:grid-cols-2' : 'grid-cols-[repeat(auto-fill,minmax(min(100%,11rem),1fr))]'}">
   {#each parts as p (p.key)}
     <li class="bg-tile flex min-w-0 items-center gap-3 border px-3 py-2">
-      <span class="border-field h-8 w-2 shrink-0 border" aria-hidden="true">{@render fill(p.shade)}</span>
+      <span class="border-field h-8 w-2 shrink-0 rounded-none border" aria-hidden="true">{@render fill(p.shade)}</span>
       <span class="grid min-w-0 flex-1">
         <span class="text-muted-ink truncate text-[11px]" title={p.label}>{p.label}</span>
-        <span class="flex items-baseline justify-between gap-2"><span class="text-sm font-semibold">{bytes(p.bytes)}</span><span class="text-muted-ink text-xs">{pct(share(p.bytes))}</span></span>
+        <span class="flex items-baseline justify-between gap-2"><span class="text-sm font-medium">{bytes(p.bytes)}</span><span class="text-muted-ink text-xs">{pct(share(p.bytes))}</span></span>
       </span>
     </li>
   {/each}

@@ -42,7 +42,7 @@
         times={fleet.times} {columns} {lines} from={fleet.from} to={fleet.to} format={pct} {max} sync="fleet" big mark="name" {focus} bind:hover
       />
     {/key}
-    <p class="text-muted-ink mt-4 border-t border-dashed pt-3 text-xs">{hover === null ? 'Latest value' : dateTime(fleet.times[hover] ?? 0)}</p>
+    <p class="text-muted-ink mt-4 border-t pt-3 text-xs">{hover === null ? 'Latest value' : dateTime(fleet.times[hover] ?? 0)}</p>
     <ul class="mt-1 grid grid-cols-[repeat(auto-fill,minmax(min(100%,13rem),1fr))] gap-x-6">
       {#each servers as s, i (s.id)}
         {@const v = value(i)}
@@ -54,7 +54,7 @@
           >
             <svg class="h-2 w-7 shrink-0" viewBox="0 0 28 8" aria-hidden="true"><path d="M0 4h28" stroke="var({style(i).color})" stroke-width="2" stroke-dasharray={style(i).dash.join(' ')} /></svg>
             <span class="min-w-0 flex-1 truncate" title={s.name}>{s.name}</span>
-            <span class="font-semibold">{v == null ? 'no data' : pct(v)}</span>
+            <span class="font-medium">{v == null ? 'no data' : pct(v)}</span>
           </a>
         </li>
       {/each}

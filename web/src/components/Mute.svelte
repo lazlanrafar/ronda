@@ -22,7 +22,7 @@
 </script>
 
 <div class="grid gap-3">
-  <p role="status" class={muted ? 'text-warn font-semibold' : ''}>{muted || 'Not muted. Messages go out.'}</p>
+  <p role="status" class={muted ? 'text-warn font-medium' : ''}>{muted || 'Not muted. Messages go out.'}</p>
   <div class="flex flex-wrap gap-2" role="group" aria-label="Mute {who}">
     {#each MUTES as [minutes, label] (minutes)}
       <button type="button" class="btn" disabled={busy} aria-label="Mute {who} for {label}" onclick={() => set(minutes)}>{label}</button>

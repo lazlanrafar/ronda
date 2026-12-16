@@ -73,7 +73,7 @@
           <span class="text-muted-ink text-xs">The hub calls this URL while it runs. An outside service such as Healthchecks.io then tells you when the hub itself is down.</span>
         </label>
       </Form>
-      <div class="mt-5 grid gap-4 border-t border-dashed pt-5">
+      <div class="mt-5 grid gap-4 border-t pt-5">
         <p class="text-muted-ink text-xs">{changed ? 'Save first. A test uses the saved settings.' : 'A test sends one message with the saved settings.'}</p>
         <Form run={() => api('POST', '/settings/test-telegram')} action="Test Telegram" done="Sent. Check Telegram." disabled={changed || !saved.telegram_token_set || !saved.telegram_chat_id} />
         <Form run={() => api('POST', '/settings/test-webhook')} action="Test webhook" done="Sent. Check the other side." disabled={changed || !saved.webhook_set} />

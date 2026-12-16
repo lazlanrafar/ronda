@@ -54,7 +54,7 @@
         <li class="flex items-center gap-3 border-b py-2.5 text-xs last:border-0">
           <span class="text-bad"><Icon name={a.kind} /></span>
           <span class="min-w-0 flex-1">
-            <span class="block truncate text-[13px] font-semibold" title={a.label}>{a.label}</span>
+            <span class="block truncate text-[13px] font-medium" title={a.label}>{a.label}</span>
             {#if a.down_since}
               <span class="text-bad">Down since {when(a.down_since, store.now)}, {duration(store.now - a.down_since)}</span>
             {:else}

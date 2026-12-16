@@ -22,7 +22,7 @@
   {#snippet button()}
     <Icon name={muted ? 'mute' : 'bell'} />
     {#if alerts.length}
-      <span class="bg-bad text-bg absolute -top-0.5 right-0 grid h-4 min-w-4 place-items-center rounded-full px-1 font-sans text-[10px] font-semibold lg:-top-1 lg:-right-1">{alerts.length}</span>
+      <span class="bg-bad text-bg absolute -top-0.5 right-0 grid h-4 min-w-4 place-items-center rounded-full px-1 font-sans text-[10px] font-medium lg:-top-1 lg:-right-1">{alerts.length}</span>
     {/if}
   {/snippet}
   {#each alerts as a, i (i)}

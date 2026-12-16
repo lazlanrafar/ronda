@@ -31,7 +31,7 @@
   {#if h.error}<p role="alert" class="alert">{h.error}</p>{/if}
   {#if h.points?.length}
     {#key metric}{@render chart(metric, true)}{/key}
-    <div class="mt-5 grid gap-x-8 gap-y-6 border-t border-dashed pt-5 lg:grid-cols-3">
+    <div class="mt-5 grid gap-x-8 gap-y-6 border-t pt-5 lg:grid-cols-3">
       {#each others as m (m)}{@render chart(m, false)}{/each}
     </div>
   {:else if h.points}

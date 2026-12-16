@@ -56,7 +56,7 @@
   {#if limit !== undefined}<span class="text-muted-ink text-xs"><span class="border-ink mr-1.5 inline-block w-4 border-t border-dotted align-middle"></span>{limit}% limit</span>{/if}
   {#each series as s (s.key)}
     {#if s.label}
-      <span class="text-muted-ink text-xs"><span class="mr-1.5 inline-block w-4 border-t-2 align-middle {s.quiet ? 'border-muted-ink border-dashed' : 'border-primary'}"></span>{s.label}</span>
+      <span class="text-muted-ink text-xs"><span class="mr-1.5 inline-block w-4 border-t-2 align-middle {s.quiet ? 'border-muted-ink' : 'border-primary'}"></span>{s.label}</span>
     {/if}
   {/each}
 {/snippet}
@@ -80,11 +80,11 @@
         <div class="flex gap-x-4">{@render legend()}</div>
       </div>
     </figcaption>
-    <dl class="my-5 grid grid-cols-2 gap-4 border-t border-dashed pt-4 sm:grid-cols-4">
+    <dl class="my-5 grid grid-cols-2 gap-4 border-t pt-4 sm:grid-cols-4">
       {#each stats as { label, value } (label)}
         <div>
           <dt class="text-muted-ink text-xs">{label}</dt>
-          <dd class="mt-1 text-base font-semibold">{format(value)}</dd>
+          <dd class="mt-1 text-base font-medium">{format(value)}</dd>
         </div>
       {/each}
     </dl>
@@ -95,7 +95,7 @@
         <span class="flex gap-x-3">{@render legend()}</span>
       </span>
       <span class="flex flex-wrap items-baseline justify-between gap-x-3" aria-hidden="true">
-        <span class="flex flex-wrap gap-x-2 font-semibold">{@render values('/ ')}</span>
+        <span class="flex flex-wrap gap-x-2 font-medium">{@render values('/ ')}</span>
         {#if rows[at]}<span class="text-muted-ink text-xs">{dateTime(rows[at].t)}</span>{/if}
       </span>
     </figcaption>

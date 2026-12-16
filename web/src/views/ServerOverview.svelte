@@ -35,11 +35,11 @@
   <a {href} class="btn" aria-label={label}>Open<Icon name="right" /></a>
 {/snippet}
 
-<dl class="grid grid-cols-2 gap-x-8 gap-y-3 border-y border-dashed py-4 sm:flex sm:flex-wrap {dim}">
+<dl class="grid grid-cols-2 gap-x-8 gap-y-3 border-y py-4 sm:flex sm:flex-wrap {dim}">
   {#each facts as [label, value] (label)}
     <div class="min-w-0">
       <dt class="text-muted-ink text-xs">{label}</dt>
-      <dd class="mt-0.5 text-xs font-semibold break-words">{value}</dd>
+      <dd class="mt-0.5 text-xs font-medium break-words">{value}</dd>
     </div>
   {/each}
 </dl>
@@ -56,7 +56,7 @@
         <Ring value={m.share?.used ?? null} limit={m.limit} tone={m.tone} class="size-24 text-base" />
       </span>
       <span class="grid w-full gap-0.5 px-2 pb-3">
-        <span class="font-semibold">{m.label}</span>
+        <span class="font-medium">{m.label}</span>
         <span>{m.share ? `${m.share.left}% left` : 'No data'}</span>
         <span class="text-muted-ink">{m.size || `${report.cores} ${report.cores === 1 ? 'core' : 'cores'}`}</span>
         {#if m.key === 'disk'}<Forecast {server} />{/if}
@@ -71,9 +71,9 @@
     onclick={() => pick('net')}
   >
     <span class="grid h-36 w-full place-items-center border-b">
-      <span class="grid gap-1 text-sm font-semibold"><span>{rate(report.net_rx_bps)} in</span><span>{rate(report.net_tx_bps)} out</span></span>
+      <span class="grid gap-1 text-sm font-medium"><span>{rate(report.net_rx_bps)} in</span><span>{rate(report.net_tx_bps)} out</span></span>
     </span>
-    <span class="grid w-full gap-0.5 px-2 pb-3"><span class="font-semibold">Network</span><span class="text-muted-ink">{report.interval_secs > 1 ? `average of ${report.interval_secs} seconds` : 'every second'}</span></span>
+    <span class="grid w-full gap-0.5 px-2 pb-3"><span class="font-medium">Network</span><span class="text-muted-ink">{report.interval_secs > 1 ? `average of ${report.interval_secs} seconds` : 'every second'}</span></span>
   </button>
 </div>
 
@@ -87,7 +87,7 @@
         <li class="flex items-start gap-3 border-b py-2.5 text-xs last:border-0">
           <span class="text-muted-ink mt-0.5"><Icon name={a.kind} /></span>
           <span class="min-w-0 flex-1"><span class="block truncate pb-1.5" title={a.label}>{a.label}</span><Bar value={apps[0]!.mem ? (a.mem / apps[0]!.mem) * 100 : 0} /></span>
-          <span class="w-20 text-right"><span class="font-semibold">{bytes(a.mem)}</span><span class="text-muted-ink block">{pct(a.cpu)} CPU</span></span>
+          <span class="w-20 text-right"><span class="font-medium">{bytes(a.mem)}</span><span class="text-muted-ink block">{pct(a.cpu)} CPU</span></span>
         </li>
       {:else}
         <li class="text-muted-ink">The agent has not reported containers or services yet.</li>

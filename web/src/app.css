@@ -1,6 +1,12 @@
 @import 'tailwindcss';
 
-/* Geist Mono, SIL Open Font License, see public/geist-mono-OFL.txt. Latin subset only. */
+/* Geist and Geist Mono, SIL Open Font License, see geist-OFL.txt and geist-mono-OFL.txt in public. Latin subset only. */
+@font-face {
+  font-family: 'Geist';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('@fontsource-variable/geist/files/geist-latin-wght-normal.woff2') format('woff2');
+}
 @font-face {
   font-family: 'Geist Mono';
   font-weight: 100 900;
@@ -10,51 +16,53 @@
 
 :root {
   color-scheme: light;
-  --c-bg: #ffffff;
+  --c-bg: #f9f8fc;
   --c-card: #ffffff;
-  --c-tile: #fcfcfc;
-  --c-muted: #f5f5f5;
-  --c-muted-ink: #6b6b6b;
-  --c-line: #e5e5e5;
-  --c-field: #949494;
-  --c-ink: #0a0a0a;
-  --c-primary: #171717;
-  --c-on-primary: #fafafa;
-  --c-sidebar: #fafafa;
-  --c-ok: #007a55;
-  --c-warn: #a04600;
-  --c-bad: #d0000a;
-  --c-s2: #1d4ed8;
-  --c-s3: #7e22ce;
-  --c-s4: #0f766e;
-  --c-glow: rgb(23 23 23 / 0.16);
+  --c-tile: #f6f5fa;
+  --c-muted: #efedf5;
+  --c-muted-ink: #5f5c6d;
+  --c-line: #e4e2ec;
+  --c-field: #918ea0;
+  --c-ink: #13111c;
+  --c-primary: #7c35c2;
+  --c-action: #7c35c2;
+  --c-on-primary: #ffffff;
+  --c-sidebar: #f9f8fc;
+  --c-ok: #1f7a50;
+  --c-warn: #9a5500;
+  --c-bad: #c9303c;
+  --c-s2: #2463c9;
+  --c-s3: #a8327e;
+  --c-s4: #0b766d;
+  --c-glow: rgb(116 68 208 / 0.2);
 }
 
 /* theme.js sets data-theme before the first paint, from the saved choice or the system. */
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --c-bg: #0a0a0a;
-  --c-card: #171717;
-  --c-tile: #1a1a1a;
-  --c-muted: #262626;
-  --c-muted-ink: #a1a1a1;
-  --c-line: rgb(255 255 255 / 0.1);
-  --c-field: rgb(255 255 255 / 0.38);
-  --c-ink: #fafafa;
-  --c-primary: #e5e5e5;
-  --c-on-primary: #171717;
-  --c-sidebar: #171717;
-  --c-ok: #2fd19b;
-  --c-warn: #fbbf24;
-  --c-bad: #ff6467;
-  --c-s2: #7cabff;
-  --c-s3: #c99bff;
-  --c-s4: #4fd1c5;
-  --c-glow: rgb(229 229 229 / 0.2);
+  --c-bg: #13111c;
+  --c-card: #181622;
+  --c-tile: #1f1d2b;
+  --c-muted: #252333;
+  --c-muted-ink: #a1a0ab;
+  --c-line: #33323e;
+  --c-field: #6f6d7d;
+  --c-ink: #f7f7f8;
+  --c-primary: #b98af0;
+  --c-action: #853bce;
+  --c-on-primary: #13111c;
+  --c-sidebar: #13111c;
+  --c-ok: #5fc299;
+  --c-warn: #e5ac5c;
+  --c-bad: #f2767f;
+  --c-s2: #75a2f0;
+  --c-s3: #e58ac0;
+  --c-s4: #56c7bb;
+  --c-glow: rgb(177 140 242 / 0.25);
 }
 
 @theme inline {
-  --font-sans: system-ui, sans-serif;
+  --font-sans: 'Geist', system-ui, sans-serif;
   --font-mono: 'Geist Mono', ui-monospace, monospace;
   --color-bg: var(--c-bg);
   --color-card: var(--c-card);
@@ -67,6 +75,7 @@
   --color-primary: var(--c-primary);
   --color-on-primary: var(--c-on-primary);
   --color-sidebar: var(--c-sidebar);
+  --color-s2: var(--c-s2);
   --color-ok: var(--c-ok);
   --color-warn: var(--c-warn);
   --color-bad: var(--c-bad);
@@ -74,7 +83,7 @@
 
 @layer base {
   body {
-    @apply bg-bg text-ink font-mono text-[13px];
+    @apply bg-bg text-ink font-sans text-sm;
     font-variant-numeric: tabular-nums;
   }
   * {
@@ -89,6 +98,12 @@
   }
   h2 {
     @apply text-sm font-medium;
+  }
+  code,
+  pre,
+  kbd,
+  textarea {
+    @apply font-mono;
   }
   button,
   summary {
@@ -115,14 +130,38 @@
 }
 
 @layer components {
+  /* Every framed box has the same corner. */
+  .border {
+    border-radius: 8px;
+  }
+  /* A list inside a card: rows from edge to edge. */
+  .rows {
+    margin-inline: -1.25rem;
+    &:first-child {
+      margin-top: -0.5rem;
+    }
+    &:last-child {
+      margin-bottom: -0.75rem;
+    }
+    &:not(:first-child) {
+      border-top-width: 1px;
+    }
+    > li {
+      padding-inline: 1.25rem;
+    }
+    > li + li {
+      border-top-width: 1px;
+    }
+  }
   .btn {
-    @apply bg-card hover:bg-muted inline-flex min-h-10 items-center justify-center gap-2 border px-4 text-xs font-semibold whitespace-nowrap disabled:opacity-50;
+    @apply bg-card hover:bg-muted inline-flex min-h-10 items-center justify-center gap-2 rounded-md border px-3 text-sm font-medium whitespace-nowrap disabled:opacity-50 lg:min-h-8;
   }
   .btn-primary {
-    @apply bg-primary text-on-primary border-primary;
+    background: var(--c-action);
+    border-color: transparent;
+    color: #fff;
     &:hover {
-      background: var(--c-primary);
-      opacity: 0.88;
+      background: color-mix(in srgb, var(--c-action) 85%, #fff);
     }
     &:disabled {
       opacity: 0.5;
@@ -133,7 +172,7 @@
     border-color: var(--c-bad);
   }
   .input {
-    @apply bg-bg border-field placeholder:text-muted-ink min-h-10 w-full border px-3 text-[13px] disabled:opacity-50;
+    @apply bg-bg border-field placeholder:text-muted-ink min-h-10 w-full rounded-md border px-3 text-sm disabled:opacity-50;
     /* The border alone shows the focus. High contrast mode still draws the transparent outline. */
     &:focus-visible {
       border-color: var(--c-ink);
@@ -145,13 +184,13 @@
     }
   }
   .link {
-    @apply underline underline-offset-4;
+    @apply text-primary underline-offset-4 hover:underline;
   }
   .num {
     @apply text-right whitespace-nowrap;
   }
   .small-caps {
-    @apply text-muted-ink text-[10px] font-medium tracking-wider uppercase;
+    @apply text-muted-ink text-xs font-medium;
   }
   .hatch {
     background-image: repeating-linear-gradient(135deg, var(--c-line) 0 1px, transparent 1px 7px);

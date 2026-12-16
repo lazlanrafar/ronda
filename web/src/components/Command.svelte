@@ -1,7 +1,7 @@
 <script lang="ts">
   import { copy } from '../copy'
 
-  let { command }: { command: string } = $props()
+  let { command, of = 'this server' }: { command: string; of?: string } = $props()
   let field: HTMLTextAreaElement
   let note = $state('')
 </script>
@@ -15,5 +15,5 @@
     <button type="button" class="btn btn-primary" onclick={async () => (note = await copy(field))}>Copy command</button>
     <span role="status" class="text-muted-ink">{note}</span>
   </div>
-  <p class="text-muted-ink">The command holds the token of this server. It is shown once, so copy it now.</p>
+  <p class="text-muted-ink">The command holds the token of {of}. It is shown once, so copy it now.</p>
 </div>

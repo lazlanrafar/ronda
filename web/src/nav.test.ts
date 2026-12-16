@@ -15,11 +15,16 @@ test('server routes', () => {
   expect(serverRoute('/servers/7/nope')).toBeNull()
   expect(serverRoute('/servers/%')).toBeNull()
   expect(serverRoute('/settings')).toBeNull()
+  expect(serverRoute('/servers/7/deploy')).toEqual({ id: '7', page: 'deploy' })
+  expect(serverRoute('/servers/7/deploy/app_1')).toEqual({ id: '7', page: 'deploy', app: 'app_1' })
+  expect(serverRoute('/servers/7/apps/app_1')).toBeNull()
+  expect(serverRoute('/servers/7/deploy/app_1/x')).toBeNull()
 })
 
 test('switching keeps the page and its query, but not the open container', () => {
   expect(switchHref('2', '/servers/1/apps', new URLSearchParams('sort=cpu&group=web&range=7d'))).toBe('/servers/2/apps?sort=cpu&range=7d')
   expect(switchHref('2', '/servers/1', new URLSearchParams())).toBe('/servers/2')
+  expect(switchHref('2', '/servers/1/deploy/app_1', new URLSearchParams('tab=logs'))).toBe('/servers/2/deploy')
   expect(switchHref('2', '/', new URLSearchParams('meter=mem'))).toBe('/servers/2')
 })
 

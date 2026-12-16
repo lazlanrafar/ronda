@@ -49,9 +49,9 @@
       {@const over = p.used >= limit}
       <li class="grid gap-1.5">
         <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <span class="min-w-0 flex-1 basis-40 truncate font-semibold" title={d.mount}>{d.mount} <span class="text-muted-ink font-normal">{d.fs}</span></span>
+          <span class="min-w-0 flex-1 basis-40 truncate font-medium" title={d.mount}>{d.mount} <span class="text-muted-ink font-normal">{d.fs}</span></span>
           <span class="text-muted-ink">{bytes(d.used)} of {bytes(d.total)}</span>
-          <span><span class="font-semibold {over ? 'text-warn' : ''}">{p.used}% used</span> <span class="text-muted-ink">{p.left}% left</span></span>
+          <span><span class="font-medium {over ? 'text-warn' : ''}">{p.used}% used</span> <span class="text-muted-ink">{p.left}% left</span></span>
         </div>
         <Bar value={p.used} {limit} fill={over ? 'bg-warn' : undefined} />
         {#if over}<p class="text-warn">Reached the {limit}% limit</p>{/if}
@@ -74,7 +74,7 @@
         <h2 class="truncate">{part.label}</h2>
         <span class="text-muted-ink block text-xs">{part.items.length} {part.items.length === 1 ? 'entry' : 'entries'}{part.unused ? `, ${bytes(part.unused)} unused` : ''}</span>
       </span>
-      <span class="text-right text-sm font-semibold">{bytes(part.bytes)}<span class="text-muted-ink block text-xs font-normal">{pct(share(part.bytes))}</span></span>
+      <span class="text-right text-sm font-medium">{bytes(part.bytes)}<span class="text-muted-ink block text-xs font-normal">{pct(share(part.bytes))}</span></span>
       <span class="text-muted-ink transition-transform group-open:rotate-180"><Icon name="down" /></span>
     </summary>
     <ul class="border-t px-4 pb-2 text-xs sm:px-6">
@@ -82,7 +82,7 @@
         <li class="flex items-start gap-3 border-b py-2.5 last:border-0">
           <span class="min-w-0 flex-1"><span class="block truncate pb-1.5" title={item.name}>{item.name}</span><Bar value={part.items[0]!.bytes ? (item.bytes / part.items[0]!.bytes) * 100 : 0} /></span>
           {#if item.unused}<Badge>unused</Badge>{/if}
-          <span class="w-16 shrink-0 text-right"><span class="font-semibold">{bytes(item.bytes)}</span><span class="text-muted-ink block">{pct(share(item.bytes))}</span></span>
+          <span class="w-16 shrink-0 text-right"><span class="font-medium">{bytes(item.bytes)}</span><span class="text-muted-ink block">{pct(share(item.bytes))}</span></span>
         </li>
       {/each}
       {#if shown.length < part.items.length}

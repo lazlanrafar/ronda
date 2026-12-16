@@ -57,7 +57,7 @@
         <tbody>
           <tr><th scope="rowgroup" colspan={watch.size ? 4 : 3} class="small-caps pt-6 pb-1.5 text-left">{title}</th></tr>
           {#each shown as r, i (i)}
-            {@const strong = r.kind === 'project' ? 'font-semibold' : ''}
+            {@const strong = r.kind === 'project' ? 'font-medium' : ''}
             <tr class="border-b align-top">
               <td class="py-2 {r.depth === 1 ? 'pl-3 sm:pl-6' : r.depth === 2 ? 'pl-6 sm:pl-12' : ''}">
                 <span class="flex min-w-0 items-start gap-2.5">

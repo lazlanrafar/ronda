@@ -14,5 +14,5 @@
     <!-- The limit. -->
     <path d="M50 1v12" class="stroke-ink" stroke-width="2" transform="rotate({limit * 3.6} 50 50)" />
   </svg>
-  <span class="text-center leading-tight font-semibold {TONE_TEXT[tone]}">{value === null ? '?' : `${value}%`}<span class="text-muted-ink block text-[10px] font-normal">used</span></span>
+  <span class="text-center leading-tight font-medium {TONE_TEXT[tone]}">{value === null ? '?' : `${value}%`}<span class="text-muted-ink block text-[10px] font-normal">used</span></span>
 </span>

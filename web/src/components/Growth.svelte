@@ -61,7 +61,7 @@
                   <span class="text-muted-ink"><Icon name={i.kind === 'folder' ? 'project' : i.kind} /></span>
                   <span class="min-w-0 flex-1 truncate" title={i.name}>{i.name}</span>
                   {#if i.added}<Badge>new</Badge>{:else if i.bytes === 0}<Badge>gone</Badge>{/if}
-                  <span class="w-20 shrink-0 text-right"><span class="font-semibold">{i.change > 0 ? '+' : '-'}{bytes(Math.abs(i.change))}</span><span class="text-muted-ink block">now {bytes(i.bytes)}</span></span>
+                  <span class="w-20 shrink-0 text-right"><span class="font-medium">{i.change > 0 ? '+' : '-'}{bytes(Math.abs(i.change))}</span><span class="text-muted-ink block">now {bytes(i.bytes)}</span></span>
                 </li>
               {/each}
             </ul>

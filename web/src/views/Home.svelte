@@ -39,7 +39,7 @@
     {@render highest('mem', 'Highest RAM')}
   </div>
   <Fleet fleet={history.current} />
-  <div class="my-5 flex items-center justify-between gap-3 border-y border-dashed py-3">
+  <div class="my-5 flex items-center justify-between gap-3 py-1">
     <p class="text-muted-ink text-xs">Servers with trouble come first.</p>
     {#if isAdmin()}<button class="btn btn-primary" onclick={() => (store.adding = true)}><Icon name="plus" />Add server</button>{/if}
   </div>

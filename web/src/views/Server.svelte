@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api, message } from '../api'
   import Card from '../components/Card.svelte'
-  import ServerSettings from '../components/ServerSettings.svelte'
+  import Lazy from '../components/Lazy.svelte'
   import Status from '../components/Status.svelte'
   import { serverHref, type Page } from '../nav'
   import { isAdmin, liveReport, store } from '../store.svelte'
@@ -10,9 +10,8 @@
   import NotFound from './NotFound.svelte'
   import ServerApps from './ServerApps.svelte'
   import ServerOverview from './ServerOverview.svelte'
-  import ServerStorage from './ServerStorage.svelte'
 
-  let { id, page }: { id: string; page: Page } = $props()
+  let { id, page, app }: { id: string; page: Page; app?: string } = $props()
   let detail = $state.raw<ServerDetail | null>(null)
   let error = $state('')
 
@@ -42,7 +41,11 @@
     <Status {server} />
     {#if error}<p role="alert" class="alert">{error}</p>{/if}
     {#if page === 'settings'}
-      <ServerSettings {server} />
+      <Lazy load={() => import('../components/ServerSettings.svelte')}>{#snippet children(Settings)}<Settings {server} />{/snippet}</Lazy>
+    {:else if page === 'deploy' && app}
+      {#key app}<Lazy load={() => import('./DeployApp.svelte')}>{#snippet children(App)}<App {server} id={app} />{/snippet}</Lazy>{/key}
+    {:else if page === 'deploy'}
+      <Lazy load={() => import('./Deploy.svelte')}>{#snippet children(Deploy)}<Deploy {server} />{/snippet}</Lazy>
     {:else if page === 'alerts'}
       <Alerts server={id} />
     {:else if detail && report}
@@ -52,7 +55,9 @@
       {:else if page === 'apps'}
         <ServerApps {server} {report} />
       {:else}
-        <ServerStorage {server} disks={report.disks} usage={detail.disk_usage} />
+        <Lazy load={() => import('./ServerStorage.svelte')}>
+          {#snippet children(Storage)}<Storage {server} disks={report.disks} usage={detail!.disk_usage} />{/snippet}
+        </Lazy>
       {/if}
     {:else if detail}
       <Card icon="server" title="No report yet" note="{isAdmin() ? 'Run the install command on the VPS. ' : ''}This page updates by itself.">

@@ -2,15 +2,16 @@ import { forecast } from './alerts'
 import { meters } from './meters'
 import type { ServerSummary } from './types'
 
-const PAGES = ['overview', 'apps', 'storage', 'alerts', 'settings'] as const
+const PAGES = ['overview', 'apps', 'storage', 'deploy', 'alerts', 'settings'] as const
 export type Page = (typeof PAGES)[number]
 
-export function serverRoute(path: string): { id: string; page: Page } | null {
-  const [, id, sub = 'overview'] = path.match(/^\/servers\/([^/]+)(?:\/([a-z]+))?\/?$/) ?? []
+/** `app` is set on the page of one deployed app, /servers/ID/deploy/APP. */
+export function serverRoute(path: string): { id: string; page: Page; app?: string } | null {
+  const [, id, sub = 'overview', app] = path.match(/^\/servers\/([^/]+)(?:\/([a-z]+)(?:\/([^/]+))?)?\/?$/) ?? []
   const page = PAGES.find((p) => p === sub)
-  if (!id || !page) return null
+  if (!id || !page || (app && page !== 'deploy')) return null
   try {
-    return { id: decodeURIComponent(id), page }
+    return { id: decodeURIComponent(id), page, ...(app && { app: decodeURIComponent(app) }) }
   } catch {
     return null
   }
@@ -19,12 +20,15 @@ export function serverRoute(path: string): { id: string; page: Page } | null {
 export const serverHref = (id: string, page: Page = 'overview') =>
   `/servers/${encodeURIComponent(id)}${page === 'overview' ? '' : `/${page}`}`
 
-/** The same page of another server. The open container is dropped: its name means nothing over there. */
+export const appHref = (server: string, app: string) => `${serverHref(server, 'deploy')}/${encodeURIComponent(app)}`
+
+/** The same page of another server. The open container or app is dropped: it means nothing over there. */
 export function switchHref(id: string, path: string, query: URLSearchParams): string {
   const at = serverRoute(path)
   if (!at) return serverHref(id)
   const kept = new URLSearchParams(query)
   kept.delete('group')
+  kept.delete('tab')
   return serverHref(id, at.page) + (kept.size ? `?${kept}` : '')
 }
 

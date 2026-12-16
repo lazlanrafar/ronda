@@ -1,0 +1,130 @@
+# Deployer contract
+
+`temuku-deployer` runs prebuilt container images on one server. It is optional and separate from the agent, which stays read only. Messages: `crates/proto/src/deploy.rs`. Browser types: `web/src/types.ts`.
+
+## Rules that must hold
+
+1. The hub never sends a command, a Docker option or a Compose file. It sends typed fields, and the deployer checks each one again with `temuku_proto::deploy::check`.
+2. No shell and no docker command anywhere in the deployer. It calls the Docker API on its socket.
+3. What may run is decided on the server: `TEMUKU_IMAGES` in `/etc/temuku/deployer.env`. The hub reads the list, it cannot change it. An empty list refuses everything.
+4. The running version is never touched before the new image is on the disk and its digest is known.
+5. "Unknown" never means "remove". When Docker or Traefik cannot be asked, nothing is stopped or deleted.
+6. Only containers, volumes, images and route files that the deployer made and labelled are ever changed.
+7. A deploy belongs to the deployer. Losing the hub in the middle does not change how it ends.
+8. The result is stored before anything else happens with it. A failing message or cleanup never turns a good deploy into a failed one.
+9. Env values, files, tokens and registry logins never reach a log, an error, a message or a read of the API.
+
+## Server
+
+`/etc/temuku/deployer.env`, mode 0600:
+
+| Setting | Meaning |
+|---|---|
+| `TEMUKU_HUB`, `TEMUKU_TOKEN`, `TEMUKU_ALLOW_HTTP` | as for the agent, with a token of its own (`tmr_...`) |
+| `TEMUKU_IMAGES` | comma list, `ghcr.io/acme/shop` or `ghcr.io/acme/*` |
+| `TEMUKU_ROUTES` | the folder Traefik watches. Found by the installer |
+| `TEMUKU_NETWORK` | the Docker network shared with Traefik |
+| `TEMUKU_CERT_RESOLVER`, `TEMUKU_WILDCARD_RESOLVER` | resolvers of that Traefik. Without the second one wildcard domains are refused |
+| `TEMUKU_ENTRYPOINTS` | `http,https` |
+| `TEMUKU_PROXY` | `http://127.0.0.1:80,https://127.0.0.1:443`, where the switch is confirmed |
+
+State is in `/var/lib/temuku-deployer` (0700): `apps/NAME/state.json` with the current step and the last result, `apps/NAME/files/JOB/`. Registry logins are read from `/root/.docker/config.json`; `docker login` on the server is the only way to add one.
+
+The installer uses the Traefik that is there (a Coolify proxy is recognised). Only when ports 80 and 443 are free and no Traefik runs, it starts its own.
+
+## A deploy
+
+One job per app at a time, under `flock`. At most two pulls at once per server. Every step has a deadline and is written to `state.json` before it starts.
+
+1. **Pulling.** Ask the registry for the digest of the tag, and from here on use the digest only. Pull it, unless it is on the disk already: a rollback works without the registry and on a full disk. Refuse to pull when less than 1 GB or 5% of the disk is free. Same digest and same spec as the running version: done, nothing changes.
+2. **Starting.** Container `temuku-NAME-JOB` on the shared network, alias `NAME`, labels `temuku.app`, `temuku.job`, `temuku.managed=true`, `traefik.enable=false`. With a volume or `single` (also when only the running version has it), the old container gets `restart=no` and is stopped first, but kept. It loses its name 0.3 s before that, so that no request arrives while it stops. Refused for a new app when somebody else on that network already uses the name.
+3. **Checking.** From the deployer to the address of the container. With `health_path`: status 200 to 399, no redirects followed, `Host` is the first domain, every 500 ms with a 5 s timeout, two successes in a row, until `health_secs` (60). Without it: the image's own health check if it has one, else the port accepts connections and the container stays up for 5 s without a restart. A worker without a port: own health check, else up for 10 s.
+4. **Switching.** Write the route file, confirm through Traefik on every entrypoint, every 100 ms for at most 15 s. Not confirmed: put the old file back, wait until no entrypoint uses the new one, fail. One switch at a time on a server, so that two apps cannot take one domain.
+5. The result is stored and sent. Then **draining**: wait `drain_secs` (10), `restart=no`, SIGTERM, `stop_secs` (30), SIGKILL, remove. A new job for the app waits for this. The job is over by then, so the hub hears nothing about it.
+6. **Cleanup.** Keep the images of the current and the 4 previous good deploys of this app, by digest, from our own record. Older ones are removed unless a container uses them.
+
+Any failure before step 4 removes the new container, and starts the old one again when it was stopped. The message says which version is active. The end of its log stays in `apps/NAME/failed.log` on the server, because it can hold secrets.
+
+After a crash or reboot the deployer reads `state.json` and the route file first. The container in the route file stays. An unfinished job before the switch is undone; after it, it is finished. While Docker or Traefik does not answer, the deployer asks again and leaves both versions alone.
+
+## Container
+
+Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all capabilities dropped but CHOWN, DAC_OVERRIDE, FOWNER, KILL, NET_BIND_SERVICE, SETGID and SETUID, at most 2048 processes, json-file logs of 3 times 10 MB, restart policy `unless-stopped`. Taken from the hub: image, env, port, memory, CPU, volumes, files.
+
+- Volumes are named `temuku-APP-NAME`, created with the local driver and no options. One of that name that we did not make is refused, because it could hide a host folder.
+- Files are written by the deployer and mounted read only. No other host path can be mounted.
+- Never sent: ports, privileged, devices, host namespaces, `VolumesFrom`, security options, runtimes, sysctls, commands.
+
+## Route file
+
+`TEMUKU_ROUTES/temuku-NAME.yml`, one per app, one server URL with the container name, never an address. An app that stops first has the fixed name `temuku-NAME-live`, which goes to the new container after its check: Traefik keeps asking for the name a request started with, so a name per version would lose every request it holds. JSON is valid YAML, so it is written with `serde_json`; every value passed `check`, none can hold `{{`.
+
+- Written and synced in a temporary file beside the watched folder, then renamed. Beside it, because any event in the watched folder starts a reload.
+- A permanent `temuku.yml` makes sure that the configuration never becomes empty: Traefik ignores that, and the last route would stay.
+- Proof: a router for the domain and `/.well-known/temuku/JOB` with the service `noop@internal` answers 418 only when the new file is live.
+- Retry of failed connections, 3 attempts. For apps that stop first 30 attempts over about 20 seconds, which turns the gap into waiting, and no connection to the container is reused, because Traefik does not retry on those. A longer gap still loses requests.
+- http redirects to https. The certificate resolver is set only when the proof of the domain was once seen through its public name (which also works behind a proxy like Cloudflare), so that a missing DNS record does not use up the limit of Let's Encrypt.
+- A domain that another container or file already serves is refused, with its name.
+- A broken file of somebody else blocks every change in Traefik. Traefik does not say which one, so when a switch is not confirmed the message names the files of others that changed last.
+
+## Connection
+
+`GET /api/deployer/live`, a WebSocket with `Authorization: Bearer tmr_...`, opened by the deployer over TLS. Refused with an `Origin` header. One per server: a new one ends the old one, and so does a new token. Pings every 20 s, silence of 60 s ends it, retry from 2 s to 60 s with spread.
+
+- First message `hello`. Another protocol number: the hub answers by closing, and shows that the deployer needs an update.
+- `run` with a job id that is finished returns the stored result. One that runs goes on.
+- Logs: at most 4 streams, 500 lines back, 64 KB a second, the rest is dropped and counted. They never hold up a job. A stream shows the newest container of the app, also one that is not healthy yet, and ends with it.
+
+## Hub
+
+Deploys: `queued`, `running`, `succeeded`, `failed`, `superseded`. A finished one never changes its status. One runs, one waits, a newer one replaces the waiting one. Waiting longer than 15 minutes for a deployer, or running longer than 30, ends in `failed`. The hub starts with what the database says and asks the deployer; a restart of the hub fails nothing.
+
+Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to their row, with the key in `temuku.key` beside the database (or `TEMUKU_KEY_FILE`). The key is made once, when the first value is stored. If values exist and the key does not, the hub says so and never makes a new one. A backup needs both files. Each deploy stores its own encrypted spec, so a rollback brings back env, domains and settings too. The last 20 are kept.
+
+| Method and path | Body | Result |
+|---|---|---|
+| `POST /api/servers/{id}/deployer` (admin) | | `{install_command}`, a new token, the old one stops |
+| `DELETE /api/servers/{id}/deployer` (admin) | | 204; 409 `has_apps` |
+| `GET /api/servers/{id}/deploy` | | `DeployOverview` |
+| `GET /api/servers/{id}/deploy/activity?before=` (admin) | | `Activity[]`, who changed what |
+| `POST /api/servers/{id}/deploy/apps` (admin) | `NewApp` | `DeployApp`; 409 `name_taken`, `domain_taken` |
+| `GET /api/deploy/apps/{id}` | | `DeployApp`; `config` is null for a viewer |
+| `PATCH /api/deploy/apps/{id}` (admin) | `Partial<AppConfig>` without env and files | `DeployApp`, used from the next deploy |
+| `PUT /api/deploy/apps/{id}/env` (admin) | `{set: {KEY: value}, remove: [KEY]}` | `DeployApp`. Values never come back |
+| `PUT /api/deploy/apps/{id}/files` (admin) | `{set: [{path, content}], remove: [path]}` | `DeployApp` |
+| `DELETE /api/deploy/apps/{id}` (admin) | `{name}`, typed again | 204 once the deployer removed it. Volumes stay |
+| `GET /api/deploy/apps/{id}/deploys?before=` | | `Deploy[]`, newest first |
+| `POST /api/deploy/apps/{id}/deploys` (admin) | `{tag}` or `{rollback_to: id}` | 202 `Deploy` |
+| `POST /api/deploy/apps/{id}/action` (admin) | `{action: "restart" \| "stop" \| "start"}` | 202 `Deploy` with that kind |
+| `POST /api/deploy/apps/{id}/token` (admin) | `{days}`, 1 to 365 | `{token, expires_at}`, shown once, the old one stops |
+| `DELETE /api/deploy/apps/{id}/token` (admin) | | 204 |
+| `GET /api/deploy/apps/{id}/logs` (admin) | | SSE: `log` with `string[]`, `end` with a reason |
+| `POST /api/ci/deploy` (`Bearer tmd_...`) | `{tag}` | 202 `CiDeploy`. The same tag while it waits or runs returns that deploy |
+| `GET /api/ci/deploy/{id}?wait=50` (`Bearer tmd_...`) | | `CiDeploy`, as soon as it is finished or after `wait` seconds |
+| `GET /install-deployer.sh`, `GET /download/temuku-deployer-linux-{amd64,arm64}[.sha256]` | | as for the agent |
+
+The event stream gets `deploy` with `{server_id, app: DeployApp}` (`config` null) on every change, only for those who see the server.
+
+A deploy token belongs to one app, can only deploy it and read its own deploys, is stored as a hash, expires, and shows when it was last used. Telegram and the webhook get one message per finished deploy and per change of env, files, domains, token or deployer, with the user or `GitHub Actions` (event `deploy`). Never a value.
+
+```ts
+type DeployOverview = { deployer: { connected: boolean; version: string | null; outdated: boolean; last_seen: number | null; images: string[] } | null
+  apps: DeployApp[] }
+type DeployApp = { id: string; server_id: string; name: string; image: string; domains: string[]
+  status: 'new' | 'running' | 'failing' | 'stopped' | 'unknown'
+  current: Deploy | null   // the good deploy that serves now
+  latest: Deploy | null    // may be waiting, running or failed
+  config: AppConfig | null }
+type AppConfig = { port: number | null; domains: string[]; blocked_paths: string[]; health_path: string | null; health_secs: number
+  single: boolean; drain_secs: number; stop_secs: number; memory_mb: number | null; milli_cpus: number | null
+  volumes: { name: string; path: string }[]; env_keys: string[]; file_paths: string[]
+  pending: boolean         // changed since the current deploy
+  token: { expires_at: number; last_used: number | null } | null }
+type NewApp = { name: string; image: string } & Partial<Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token'>>
+type Deploy = { id: string; kind: 'deploy' | 'rollback' | 'restart' | 'stop' | 'start' | 'remove'; tag: string; digest: string | null
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'superseded'; step: 'pulling' | 'starting' | 'checking' | 'switching' | 'draining' | null
+  message: string; warnings: string[]; by: string; created_at: number; started_at: number | null; finished_at: number | null
+  can_roll_back: boolean }
+type Activity = { id: string; at: number; by: string; app: string | null; what: string }
+type CiDeploy = { id: string; status: Deploy['status']; finished: boolean; message: string }
+```

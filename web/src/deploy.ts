@@ -1,0 +1,120 @@
+import type { AppConfig, AppSettings, Deploy, DeployApp } from './types'
+
+type Look = [text: string, tone: '' | 'ok' | 'warn' | 'bad']
+
+export const APP_STATUS: Record<DeployApp['status'], Look> = {
+  new: ['Not deployed yet', ''],
+  running: ['Running', 'ok'],
+  failing: ['Failing', 'bad'],
+  stopped: ['Stopped', 'warn'],
+  unknown: ['Unknown', 'warn'],
+}
+export const DEPLOY_STATUS: Record<Deploy['status'], Look> = {
+  queued: ['Waiting', ''],
+  running: ['Running', ''],
+  succeeded: ['Done', 'ok'],
+  failed: ['Failed', 'bad'],
+  superseded: ['Replaced by a newer one', ''],
+}
+export const KINDS: Record<Deploy['kind'], string> = { deploy: 'Deploy', rollback: 'Roll back to', restart: 'Restart', stop: 'Stop', start: 'Start', remove: 'Remove' }
+const STEPS: [Deploy['step'], string][] = [
+  ['pulling', 'Get the image'],
+  ['starting', 'Start the new version'],
+  ['checking', 'Check its health'],
+  ['switching', 'Move visitors over'],
+  ['draining', 'Stop the old version'],
+]
+
+export const isVersion = (d: Deploy) => d.kind === 'deploy' || d.kind === 'rollback'
+export const isBusy = (d: Deploy | null) => d?.status === 'queued' || d?.status === 'running'
+
+/** The steps of a running deploy. Empty for everything else: a restart has none. */
+export function steps(d: Deploy): { label: string; state: 'done' | 'now' | 'next' }[] {
+  if (d.status !== 'running' || !isVersion(d)) return []
+  const at = STEPS.findIndex(([key]) => key === d.step)
+  return STEPS.map(([, label], i) => ({ label, state: i < at ? 'done' : i === at ? 'now' : 'next' }))
+}
+
+/** The list with the newest news about this app, newest first. */
+export function merge(list: Deploy[], app: DeployApp): Deploy[] {
+  const all = new Map(list.map((d) => [d.id, d]))
+  for (const d of [app.current, app.latest]) {
+    // An old deploy that serves but is not in the list yet comes with "Show older".
+    if (d && (all.has(d.id) || !list.length || d.created_at >= list[0]!.created_at)) all.set(d.id, d)
+  }
+  return [...all.values()].sort((a, b) => b.created_at - a.created_at)
+}
+
+/** An event names everything but the config, which only admins may see. So the known one stays. */
+export const withEvent = (known: DeployApp | null | undefined, app: DeployApp): DeployApp => ({ ...app, config: app.config ?? known?.config ?? null })
+
+/** The settings as form fields. Lists are one entry per line. An empty number field holds null. */
+export type Draft = Pick<AppSettings, 'port' | 'single' | 'memory_mb' | 'volumes'> & {
+  domains: string; blocked_paths: string; health_path: string; cpus: number | null
+  health_secs: number | null; drain_secs: number | null; stop_secs: number | null
+}
+
+export const DEFAULTS: AppSettings = {
+  port: null, domains: [], blocked_paths: [], health_path: null, health_secs: 60, single: false, drain_secs: 10, stop_secs: 30, memory_mb: null, milli_cpus: null, volumes: [],
+}
+
+export function settingsOf(c: AppConfig): AppSettings {
+  const { env_keys: _, file_paths: __, pending: ___, token: ____, ...settings } = c
+  return settings
+}
+
+export const toDraft = ({ milli_cpus, ...c }: AppSettings): Draft => ({
+  ...c,
+  domains: c.domains.join('\n'),
+  blocked_paths: c.blocked_paths.join('\n'),
+  health_path: c.health_path ?? '',
+  cpus: milli_cpus === null ? null : milli_cpus / 1000,
+  volumes: c.volumes.map((v) => ({ ...v })),
+})
+
+const words = (text: string) => [...new Set(text.split(/[\s,]+/).filter(Boolean))]
+
+export const fromDraft = ({ cpus, ...d }: Draft): AppSettings => ({
+  ...d,
+  // People copy addresses from the browser.
+  domains: [...new Set(words(d.domains.toLowerCase()).map((x) => x.replace(/^https?:\/\//, '').replace(/\/.*$/, '')))],
+  blocked_paths: words(d.blocked_paths),
+  health_path: d.health_path.trim() || null,
+  health_secs: d.health_secs ?? DEFAULTS.health_secs,
+  drain_secs: d.drain_secs ?? DEFAULTS.drain_secs,
+  stop_secs: d.stop_secs ?? DEFAULTS.stop_secs,
+  milli_cpus: cpus === null ? null : Math.round(cpus * 1000),
+  volumes: d.volumes.map((v) => ({ name: v.name.trim(), path: v.path.trim() })).filter((v) => v.name || v.path),
+})
+
+/** Only what differs, so that saving one field never undoes what another admin changed. */
+export const changes = (before: AppSettings, after: AppSettings): Partial<AppSettings> =>
+  Object.fromEntries(Object.entries(after).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(before[key as keyof AppSettings])))
+
+/** Says early what the deployer would refuse. Same rule as `check::allowed` in crates/proto. */
+export const allowed = (image: string, list: string[]) =>
+  list.some((entry) => (entry.endsWith('/*') ? entry.slice(0, -2).includes('/') && image.startsWith(entry.slice(0, -1)) : image === entry))
+
+/** One step for a GitHub Actions job. It ends with an error when the deploy does not succeed. */
+export const workflow = (hub: string) => `- name: Deploy with Temuku
+  env:
+    TEMUKU_TOKEN: \${{ secrets.TEMUKU_TOKEN }}
+    TEMUKU_HUB: ${hub}
+    TAG: \${{ github.sha }}
+  run: |
+    ask() {
+      curl -sS --fail-with-body --retry 5 --retry-connrefused --max-time 70 -H "Authorization: Bearer $TEMUKU_TOKEN" "$@" ||
+        { echo "Temuku did not take the request." >&2; return 1; }
+    }
+    reply=$(ask -H 'Content-Type: application/json' -d "{\\"tag\\":\\"$TAG\\"}" "$TEMUKU_HUB/api/ci/deploy") || { echo "$reply"; exit 1; }
+    id=$(jq -r .id <<< "$reply")
+    for _ in $(seq 60); do
+      reply=$(ask "$TEMUKU_HUB/api/ci/deploy/$id?wait=50") || { echo "$reply"; exit 1; }
+      if [ "$(jq -r .finished <<< "$reply")" = true ]; then break; fi
+    done
+    jq -r '"\\(.status): \\(.message)"' <<< "$reply"
+    [ "$(jq -r .status <<< "$reply")" = succeeded ]
+`
+
+/** The hub takes at most 64 KB at once. */
+export const tooBig = (body: unknown) => new Blob([JSON.stringify(body)]).size > 64 * 1024
