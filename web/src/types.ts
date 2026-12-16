@@ -26,6 +26,7 @@ export type Report = {
 }
 export type Thresholds = { cpu: number; mem: number; disk: number; offline_secs: number }
 export type Status = 'pending' | 'online' | 'offline'
+export type AlertKind = 'cpu' | 'mem' | 'disk' | 'disk_soon' | 'offline' | 'app'
 export type ServerSummary = {
   id: string; name: string; status: Status; last_seen: number | null; created_at: number
   agent_version: string | null; outdated: boolean
@@ -33,7 +34,10 @@ export type ServerSummary = {
   mem_used: number | null; mem_total: number | null
   disk_used: number | null; disk_total: number | null // the fullest disk
   top: { name: string; cpu_pct: number; mem_bytes: number } | null // largest memory user
-  alerts: ('cpu' | 'mem' | 'disk' | 'offline')[]
+  alerts: AlertKind[] // open now, muted or not
+  apps_down: string[] // labels of watched apps that are down
+  disk_full_days: number | null // at the recent pace; null when not growing or too little history
+  muted_until: number | null // this server's own mute, or the hub's when that ends later
   thresholds: Thresholds
 }
 export type ServerDetail = { server: ServerSummary; report: Report | null; disk_usage: DiskUsage | null }
@@ -42,5 +46,25 @@ export type Range = '1h' | '24h' | '7d' | '30d'
 export type Point = { t: number; cpu: number; mem: number; disk: number; rx: number; tx: number }
 export type GroupPoint = { t: number; cpu: number; mem_bytes: number }
 export type Me = { setup_required: boolean; authenticated: boolean; totp_enabled: boolean; version: string }
-export type Settings = { telegram_token_set: boolean; telegram_chat_id: string; ping_url: string }
+export type Settings = {
+  telegram_token_set: boolean; telegram_chat_id: string; ping_url: string
+  webhook_set: boolean // the address holds a secret, so it is never sent back
+  muted_until: number | null // every server
+}
+export type AlertEvent = {
+  id: number; server_id: string; server_name: string; kind: AlertKind
+  subject: string | null // the app, for kind 'app'
+  message: string // as sent, for example "web-1: disk 87% used (limit 85%). Largest: ..."
+  opened_at: number; resolved_at: number | null
+  muted: boolean // nobody was told when it opened
+}
+export type AlertPage = { items: AlertEvent[]; next: number | null } // pass next as before=
+export type WatchedApp = {
+  key: string; kind: Group['kind']; label: string // "project / app", or the container or unit name
+  running: boolean; watched: boolean; last_seen: number; down_since: number | null
+}
+export type Growth = {
+  since: number | null // the scan compared with; null when there is no older one yet
+  items: { kind: DiskItem['kind']; name: string; bytes: number; change: number; added: boolean }[] // largest change first, shrinking ones last
+}
 export type ApiError = { error: { code: string; message: string } }
