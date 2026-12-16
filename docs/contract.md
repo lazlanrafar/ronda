@@ -1,0 +1,52 @@
+# Contract between agent, hub and web
+
+Types: `crates/proto/src/lib.rs` (agent report) and `web/src/types.ts` (browser API). JSON, unix seconds, bytes.
+Success returns the type directly. Failure returns `{"error":{"code","message"}}` with a fitting status; messages are plain English and say what to do.
+
+## Agent to hub
+
+`POST /api/agent/report`, `Authorization: Bearer rnd_...`, `Content-Encoding: gzip`, body `Report`.
+Returns 204; 401 for an unknown or revoked token (the agent keeps retrying slowly); 413 above 1 MB compressed or 8 MB inflated.
+The response carries no instructions. The agent never acts on hub output.
+
+## Public
+
+| Method and path | Result |
+|---|---|
+| `GET /healthz` | `ok` |
+| `GET /install.sh` | the agent installer (`install/agent.sh`, embedded in the hub) |
+| `GET /download/ronda-agent-linux-{amd64,arm64}` and the same plus `.sha256` | from `RONDA_AGENT_DIR`, else redirect to the GitHub release of the hub's version |
+
+## Browser (cookie `ronda_session`, HttpOnly, SameSite=Strict, Secure when the public URL is https)
+
+| Method and path | Body | Result |
+|---|---|---|
+| `GET /api/me` (no login) | | `Me` |
+| `POST /api/setup` (once) | `{setup_code, password}` | 204 and a session; the code is printed in the hub log |
+| `POST /api/login` | `{password, code?}` | 204; 401 `totp_required` when the password is right and a code is missing |
+| `POST /api/logout` | | 204 |
+| `POST /api/totp/start` | | `{secret, otpauth_url}` |
+| `POST /api/totp/enable` | `{code}` | 204 |
+| `POST /api/totp/disable` | `{password, code}` | 204 |
+| `GET /api/servers` | | `ServerSummary[]` |
+| `POST /api/servers` | `{name}` | `Enrolled` (the token is shown once, inside the command) |
+| `GET /api/servers/{id}` | | `ServerDetail` |
+| `PATCH /api/servers/{id}` | `{name?, thresholds?}` | `ServerSummary` |
+| `DELETE /api/servers/{id}` | | 204 |
+| `POST /api/servers/{id}/rotate` | | `Enrolled`; the old token stops working |
+| `GET /api/servers/{id}/history?range=24h` | | `Point[]` |
+| `GET /api/servers/{id}/history?range=24h&group=NAME` | | `GroupPoint[]` |
+| `GET /api/settings` | | `Settings` |
+| `PUT /api/settings` | `{telegram_token?, telegram_chat_id, ping_url}`; an omitted token is kept, an empty one clears it | `Settings` |
+| `POST /api/settings/test-telegram` | | 204 |
+| `GET /api/events` | | SSE, event `server`, data `ServerSummary` on every report and status change |
+
+Any other path serves the web app (`index.html` for unknown paths outside `/api`).
+
+## Rules
+
+- Samples: machine totals every 10 s, groups every 60 s, both kept 24 h; hourly averages kept 30 d.
+- Default thresholds: cpu 90 (for 10 minutes), mem 90 (for 2 minutes), disk 85, offline_secs 120. One Telegram message when an alert opens and one when it resolves; the message names the largest user.
+- Hub environment: `RONDA_LISTEN` (0.0.0.0:8090), `RONDA_DATA_DIR` (./data), `RONDA_PUBLIC_URL` (required for the install command), `RONDA_AGENT_DIR`.
+- Agent environment (`/etc/ronda/agent.env`, mode 0600): `RONDA_HUB`, `RONDA_TOKEN`, `RONDA_INTERVAL` (10), `RONDA_DISK_SCAN_HOURS` (6).
+- https is required for `RONDA_HUB` unless the host is loopback or `RONDA_ALLOW_HTTP=1`.
