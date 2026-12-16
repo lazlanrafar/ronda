@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "ronda-agent"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "libc",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "ronda-hub"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "axum",
@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "ronda-proto"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
