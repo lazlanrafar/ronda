@@ -2,6 +2,7 @@
   import { bytes } from '../format'
   import { serverHref } from '../nav'
   import type { ServerSummary } from '../types'
+  import Forecast from './Forecast.svelte'
   import Icon from './Icon.svelte'
   import Rings from './Rings.svelte'
   import Sparkline from './Sparkline.svelte'
@@ -22,6 +23,7 @@
     </div>
   </div>
   <Rings server={s} />
+  <Forecast server={s} prefix="SSD" />
   {#if cpu}<Sparkline values={cpu} />{/if}
   {#if s.top}
     <div class="bg-tile mt-auto flex items-center gap-3 border px-3 py-2 {s.status === 'offline' ? 'opacity-60' : ''}">

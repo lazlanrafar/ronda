@@ -11,6 +11,7 @@
     ['overview', 'Overview', 'chart'],
     ['apps', 'Apps and processes', 'coolify'],
     ['storage', 'Storage', 'disk'],
+    ['alerts', 'Alerts', 'bell'],
     ['settings', 'Server settings', 'settings'],
   ]
   const path = $derived(route.current.path)
@@ -28,6 +29,7 @@
   {:else}
     <p class="text-muted-ink px-2 py-2 text-xs font-medium">All servers</p>
     {@render link('/', 'Servers', 'server')}
+    {@render link('/alerts', 'Alerts', 'bell')}
   {/if}
 </nav>
 <div class="grid gap-0.5 border-t p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] font-sans">

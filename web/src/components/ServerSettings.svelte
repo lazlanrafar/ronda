@@ -2,12 +2,13 @@
   import { untrack } from 'svelte'
   import { api } from '../api'
   import { go } from '../router.svelte'
-  import { dropServer, putServer } from '../store.svelte'
+  import { dropServer, muteServer, putServer } from '../store.svelte'
   import type { Enrolled, ServerSummary } from '../types'
   import Card from './Card.svelte'
   import Command from './Command.svelte'
   import Form from './Form.svelte'
   import Modal from './Modal.svelte'
+  import Mute from './Mute.svelte'
 
   let { server }: { server: ServerSummary } = $props()
 
@@ -70,6 +71,11 @@
     <button class="btn" onclick={() => (dialog = 'rotate')}>Rotate token</button>
     <button class="btn btn-danger" onclick={() => (dialog = 'delete')}>Delete server</button>
   </div>
+</Card>
+
+<Card icon="mute" title="Mute this server" note="Holds its messages back, for example during an update. The alert log goes on.">
+  <Mute until={server.muted_until} who={server.name} run={(minutes) => muteServer(server.id, minutes)} />
+  {#if server.muted_until}<p class="text-muted-ink mt-3 text-xs">A mute for every server ends only in the <a class="link" href="/settings">hub settings</a>.</p>{/if}
 </Card>
 
 {#if dialog === 'rotate'}

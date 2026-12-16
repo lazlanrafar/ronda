@@ -1,23 +1,35 @@
 <script lang="ts">
+  import { forecast } from '../alerts'
   import Badge from '../components/Badge.svelte'
   import Bar from '../components/Bar.svelte'
   import Card from '../components/Card.svelte'
+  import Cleanup from '../components/Cleanup.svelte'
+  import Forecast from '../components/Forecast.svelte'
+  import Growth from '../components/Growth.svelte'
   import Icon from '../components/Icon.svelte'
   import StorageBar from '../components/StorageBar.svelte'
   import { ago, bytes, pct, usedLeft } from '../format'
   import { store } from '../store.svelte'
-  import type { Disk, DiskUsage } from '../types'
+  import type { Disk, DiskUsage, ServerSummary } from '../types'
   import { storage } from '../usage'
 
-  let { disks, usage, limit }: { disks: Disk[]; usage: DiskUsage | null; limit: number } = $props()
+  let { server, disks, usage }: { server: ServerSummary; disks: Disk[]; usage: DiskUsage | null } = $props()
 
   const FEW = 20
+  const limit = $derived(server.thresholds.disk)
+  // A forecast needs three days of hourly averages.
+  const young = $derived(store.now - server.created_at < 3 * 86400)
   const data = $derived(storage(disks, usage?.items ?? []))
   const share = (n: number) => (data.whole ? (n / data.whole) * 100 : 0)
   let all = $state<Record<string, boolean>>({})
 </script>
 
 <Card icon="disk" title="What fills the SSD" note={usage ? `${bytes(data.used)} in use. Scanned ${ago(usage.scanned_at, store.now)}. Read only, Ronda never deletes.` : 'The first scan has not arrived yet.'}>
+  {#if forecast(server)}
+    <p class="mb-4"><Forecast {server} prefix="SSD" /></p>
+  {:else if young}
+    <p class="text-muted-ink mb-4 text-xs">A forecast of when the SSD is full needs 3 days of history.</p>
+  {/if}
   {#if usage}
     <StorageBar {data} />
     {#if data.found > data.used}
@@ -47,6 +59,9 @@
     {/each}
   </ul>
 </Card>
+
+<Growth id={server.id} scanned={usage?.scanned_at} />
+<Cleanup items={usage?.items ?? []} />
 
 {#each data.parts as part, i (part.kind)}
   {@const shown = all[part.kind] ? part.items : part.items.slice(0, FEW)}

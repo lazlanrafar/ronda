@@ -2,31 +2,51 @@
   import { api, message } from '../api'
   import Card from '../components/Card.svelte'
   import Form from '../components/Form.svelte'
+  import Mute from '../components/Mute.svelte'
+  import SecretField from '../components/SecretField.svelte'
   import Totp from '../components/Totp.svelte'
+  import { loadServers } from '../store.svelte'
   import type { Settings } from '../types'
 
   let saved = $state.raw<Settings | null>(null)
   let error = $state('')
   let token = $state('')
   let clearToken = $state(false)
+  let webhook = $state('')
+  let clearWebhook = $state(false)
   let chatId = $state('')
   let pingUrl = $state('')
-  const changed = $derived(!!token || clearToken || chatId.trim() !== saved?.telegram_chat_id || pingUrl.trim() !== saved?.ping_url)
+  const changed = $derived(
+    !!token || clearToken || !!webhook || clearWebhook || chatId.trim() !== saved?.telegram_chat_id || pingUrl.trim() !== saved?.ping_url,
+  )
 
   function show(s: Settings) {
     saved = s
     chatId = s.telegram_chat_id
     pingUrl = s.ping_url
-    token = ''
-    clearToken = false
+    token = webhook = ''
+    clearToken = clearWebhook = false
   }
 
   api<Settings>('GET', '/settings').then(show, (e) => (error = message(e)))
 
+  // JSON leaves out undefined, and the hub keeps a secret that is left out.
+  const secret = (value: string, clear: boolean) => (clear ? '' : value.trim() || undefined)
+
   async function save() {
-    const body = { telegram_chat_id: chatId.trim(), ping_url: pingUrl.trim() }
-    const telegram_token = clearToken ? '' : token.trim()
-    show(await api<Settings>('PUT', '/settings', clearToken || telegram_token ? { ...body, telegram_token } : body))
+    show(
+      await api<Settings>('PUT', '/settings', {
+        telegram_chat_id: chatId.trim(),
+        ping_url: pingUrl.trim(),
+        telegram_token: secret(token, clearToken),
+        webhook_url: secret(webhook, clearWebhook),
+      }),
+    )
+  }
+
+  async function mute(minutes: number) {
+    saved = await api<Settings>('POST', '/mute', { minutes })
+    await loadServers()
   }
 </script>
 
@@ -35,35 +55,33 @@
   {#if saved}
     <Card icon="bell" title="Alerts" note="One message when an alert opens, one when it ends.">
       <Form run={save} action="Save" done="Saved." disabled={!changed}>
-        <label class="grid gap-1">
-          <span>Telegram bot token</span>
-          <input
-            class="input"
-            type="password"
-            bind:value={token}
-            disabled={clearToken}
-            autocomplete="off"
-            placeholder={saved.telegram_token_set ? 'A token is saved. Leave empty to keep it.' : 'From @BotFather'}
-          />
-        </label>
-        {#if saved.telegram_token_set}
-          <label class="flex min-h-10 items-center gap-2"><input type="checkbox" class="accent-primary size-4" bind:checked={clearToken} /> Remove the saved token</label>
-        {/if}
+        <SecretField label="Telegram bot token" set={saved.telegram_token_set} placeholder="From @BotFather" bind:value={token} bind:clear={clearToken} />
         <label class="grid gap-1">
           <span>Telegram chat id</span>
           <input class="input" bind:value={chatId} autocomplete="off" placeholder="-1001234567890" />
         </label>
+        <SecretField
+          label="Webhook address"
+          set={saved.webhook_set}
+          placeholder="https://"
+          note="Discord and Slack addresses work as they are. Any other address gets JSON."
+          bind:value={webhook}
+          bind:clear={clearWebhook}
+        />
         <label class="grid gap-1">
           <span>Ping URL</span>
           <input class="input" type="url" bind:value={pingUrl} autocomplete="off" placeholder="https://hc-ping.com/your-id" />
-          <span class="text-muted-ink">The hub calls this URL while it runs. An outside service such as Healthchecks.io then tells you when the hub itself is down.</span>
+          <span class="text-muted-ink text-xs">The hub calls this URL while it runs. An outside service such as Healthchecks.io then tells you when the hub itself is down.</span>
         </label>
       </Form>
-      <div class="mt-5 border-t border-dashed pt-5">
-        <Form run={() => api('POST', '/settings/test-telegram')} action="Send a test message" done="Sent. Check Telegram." disabled={changed || !saved.telegram_token_set || !saved.telegram_chat_id}>
-          <p class="text-muted-ink">{changed ? 'Save first. The test uses the saved settings.' : 'Sends one message with the saved bot token and chat id.'}</p>
-        </Form>
+      <div class="mt-5 grid gap-4 border-t border-dashed pt-5">
+        <p class="text-muted-ink text-xs">{changed ? 'Save first. A test uses the saved settings.' : 'A test sends one message with the saved settings.'}</p>
+        <Form run={() => api('POST', '/settings/test-telegram')} action="Test Telegram" done="Sent. Check Telegram." disabled={changed || !saved.telegram_token_set || !saved.telegram_chat_id} />
+        <Form run={() => api('POST', '/settings/test-webhook')} action="Test webhook" done="Sent. Check the other side." disabled={changed || !saved.webhook_set} />
       </div>
+    </Card>
+    <Card icon="mute" title="Mute every server" note="Holds all messages back, for example during maintenance. The alert log goes on.">
+      <Mute until={saved.muted_until} who="every server" run={mute} />
     </Card>
     <Totp />
   {:else if !error}

@@ -3,13 +3,15 @@ import type { Disk, DiskItem, Group, Range } from './types'
 export const RANGES: Record<Range, number> = { '1h': 3600, '24h': 86400, '7d': 7 * 86400, '30d': 30 * 86400 }
 
 export type Sort = 'mem' | 'cpu' | 'name'
-export type Row = { kind: Group['kind'] | 'project'; label: string; depth: 0 | 1 | 2; cpu: number; mem: number; group?: Group }
+export type Row = { kind: Group['kind'] | 'project'; label: string; depth: 0 | 1 | 2; cpu: number; mem: number; group?: Group; app?: string } // app: its name in the hub's watch list
 export type Section = { title: string; rows: Row[] }
 
 const order = (sort: Sort) => (a: Row, b: Row) =>
   sort === 'name' ? a.label.localeCompare(b.label) : b[sort] - a[sort] || a.label.localeCompare(b.label)
 
-const row = (g: Group, depth: Row['depth'], label = g.name): Row => ({ kind: g.kind, label, depth, cpu: g.cpu_pct, mem: g.mem_bytes, group: g })
+const row = (g: Group, depth: Row['depth'], label = g.name): Row => ({ kind: g.kind, label, depth, cpu: g.cpu_pct, mem: g.mem_bytes, group: g, app: appLabel(g) })
+
+const appLabel = (g: Group) => (g.kind === 'coolify' && g.project && g.app ? `${g.project} / ${g.app}` : g.name)
 
 const total = (label: string, depth: Row['depth'], groups: Group[]): Row => ({
   kind: depth === 0 ? 'project' : 'coolify',
@@ -31,7 +33,7 @@ export function usageSections(groups: Group[], sort: Sort): Section[] {
         .map(([app, parts]) =>
           parts.length === 1
             ? [row(parts[0]!, 1, app)]
-            : [total(app, 1, parts), ...parts.map((g) => row(g, 2)).sort(by)],
+            : [{ ...total(app, 1, parts), app: appLabel(parts[0]!) }, ...parts.map((g) => row(g, 2)).sort(by)],
         )
         .sort((a, b) => by(a[0]!, b[0]!))
       return [head, ...apps.flat()]

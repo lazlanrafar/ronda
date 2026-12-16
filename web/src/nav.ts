@@ -1,7 +1,8 @@
+import { forecast } from './alerts'
 import { meters } from './meters'
 import type { ServerSummary } from './types'
 
-const PAGES = ['overview', 'apps', 'storage', 'settings'] as const
+const PAGES = ['overview', 'apps', 'storage', 'alerts', 'settings'] as const
 export type Page = (typeof PAGES)[number]
 
 export function serverRoute(path: string): { id: string; page: Page } | null {
@@ -43,9 +44,13 @@ export function highest(s: ServerSummary): { label: string; used: number } | nul
 
 export function openAlerts(servers: ServerSummary[]): { id: string; name: string; text: string }[] {
   return byTrouble(servers).flatMap((s) =>
-    s.alerts.map((key) => {
-      const m = meters(s).find((m) => m.key === key)
-      return { id: s.id, name: s.name, text: m?.share ? `${m.label} ${m.share.used}% used, limit ${m.limit}%` : 'Offline' }
-    }),
+    [...new Set(s.alerts)]
+      .flatMap((kind) => {
+        if (kind === 'app') return s.apps_down.map((app) => `Down: ${app}`)
+        if (kind === 'disk_soon') return `SSD ${forecast(s)?.text.toLowerCase() ?? 'full soon'}`
+        const m = meters(s).find((m) => m.key === kind)
+        return m?.share ? `${m.label} ${m.share.used}% used, limit ${m.limit}%` : 'Offline'
+      })
+      .map((text) => ({ id: s.id, name: s.name, text })),
   )
 }

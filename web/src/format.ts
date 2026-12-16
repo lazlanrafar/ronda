@@ -41,3 +41,15 @@ const day = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' })
 const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' })
 export const dateTime = (t: number) => full.format(t * 1000)
 export const axisTime = (t: number, span: number) => (span > 86400 ? day : clock).format(t * 1000)
+
+const sameDay = (a: number, b: number) => new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString()
+
+/** Only the clock for today, the date too for any other day. */
+export const when = (t: number, now: number) => (sameDay(t, now) ? clock : full).format(t * 1000)
+
+export function dayLabel(t: number, now: number): string {
+  if (sameDay(t, now)) return 'Today'
+  const d = new Date(now * 1000)
+  d.setDate(d.getDate() - 1)
+  return sameDay(t, d.getTime() / 1000) ? 'Yesterday' : day.format(t * 1000)
+}

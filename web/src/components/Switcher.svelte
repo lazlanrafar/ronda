@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { mutedText } from '../alerts'
   import { byTrouble, highest, statusText, switchHref } from '../nav'
   import { route } from '../router.svelte'
   import { store } from '../store.svelte'
@@ -15,8 +16,9 @@
   const online = $derived(servers.filter((s) => s.status === 'online').length)
   const needle = $derived(filter.trim().toLowerCase())
   const shown = $derived(servers.filter((s) => s.name.toLowerCase().includes(needle)))
+  const mute = (s: ServerSummary) => mutedText(s.muted_until, store.now)
   const total = $derived(servers.length ? `${online} of ${servers.length} online` : 'none yet')
-  const status = $derived(current ? statusText(current) + (current.status === 'online' && current.alerts.length ? ', alert' : '') : total)
+  const status = $derived(current ? statusText(current) + (current.status === 'online' && current.alerts.length ? ', alert' : '') + (mute(current) && `, ${mute(current).toLowerCase()}`) : total)
 </script>
 
 <Menu
@@ -31,7 +33,7 @@
       <span class="truncate font-semibold" title={current?.name}>{current?.name ?? 'All servers'}</span>
       <span class="text-muted-ink flex min-w-0 items-center gap-1.5">
         <StatusMark status={current?.status ?? (!servers.length ? 'pending' : online === servers.length ? 'online' : online ? 'pending' : 'offline')} />
-        <span class="truncate">{status}</span>
+        <span class="truncate" title={status}>{status}</span>
       </span>
     </span>
     <span class="text-muted-ink"><Icon name="updown" /></span>
@@ -60,7 +62,7 @@
       role="menuitemradio"
       aria-checked={s.id === current?.id}
       tabindex="-1"
-      class="menu-item"
+      class="menu-item py-1"
       data-name={s.name}
     >
       <span class="grid size-4 shrink-0 place-items-center"><StatusMark status={s.status} /></span>
@@ -71,6 +73,7 @@
         {:else}
           <span class="sr-only">Online</span>
         {/if}
+        {#if mute(s)}<span class="text-warn text-xs">{mute(s)}</span>{/if}
       </span>
       {#if top && s.status !== 'offline'}<span class="text-muted-ink text-xs tabular-nums">{top.label} {top.used}%</span>{/if}
       <span class="w-4">{#if s.id === current?.id}<Icon name="check" />{/if}</span>

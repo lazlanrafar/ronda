@@ -5,7 +5,7 @@ import { bucket, chartStart, spread, storage, topApps } from './usage'
 
 const server = (id: string, over: Partial<ServerSummary> = {}): ServerSummary => ({
   id, name: id, status: 'online', last_seen: 1, created_at: 1, agent_version: '1', outdated: false,
-  cpu_pct: 10, mem_used: 50, mem_total: 100, disk_used: 30, disk_total: 100, top: null, alerts: [],
+  cpu_pct: 10, mem_used: 50, mem_total: 100, disk_used: 30, disk_total: 100, top: null, alerts: [], apps_down: [], disk_full_days: null, muted_until: null,
   thresholds: { cpu: 90, mem: 90, disk: 85, offline_secs: 120 }, ...over,
 })
 
@@ -34,6 +34,11 @@ test('highest meter and alerts', () => {
   expect(openAlerts([server('a'), server('b', { disk_used: 90, alerts: ['disk'] }), server('c', { status: 'offline', alerts: ['offline'] })]).map((a) => a.text)).toEqual([
     'SSD 90% used, limit 85%',
     'Offline',
+  ])
+  expect(openAlerts([server('a', { alerts: ['app', 'disk_soon'], apps_down: ['shop / api', 'blog / web'], disk_full_days: 5 })]).map((a) => a.text)).toEqual([
+    'Down: shop / api',
+    'Down: blog / web',
+    'SSD full in about 5 days',
   ])
 })
 

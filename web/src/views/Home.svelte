@@ -6,13 +6,13 @@
   import StatCard from '../components/StatCard.svelte'
   import { pollFleet } from '../history.svelte'
   import { meters } from '../meters'
-  import { byTrouble, inTrouble } from '../nav'
+  import { byTrouble, inTrouble, openAlerts } from '../nav'
   import { store } from '../store.svelte'
 
   const servers = $derived(store.servers && byTrouble(store.servers))
   const history = pollFleet(() => store.servers ?? [])
   const troubled = $derived(servers?.filter(inTrouble) ?? [])
-  const alerts = $derived(troubled.reduce((n, s) => n + s.alerts.length, 0))
+  const alerts = $derived(openAlerts(troubled).length)
   const online = $derived(servers?.filter((s) => s.status === 'online') ?? [])
   const away = $derived(servers?.filter((s) => s.status !== 'online').map((s) => s.name) ?? [])
 </script>

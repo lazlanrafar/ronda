@@ -1,14 +1,14 @@
 <script lang="ts">
   import { api, message } from '../api'
   import Card from '../components/Card.svelte'
-  import Processes from '../components/Processes.svelte'
   import ServerSettings from '../components/ServerSettings.svelte'
   import Status from '../components/Status.svelte'
-  import Usage from '../components/Usage.svelte'
   import { serverHref, type Page } from '../nav'
   import { store } from '../store.svelte'
   import type { ServerDetail } from '../types'
+  import Alerts from './Alerts.svelte'
   import NotFound from './NotFound.svelte'
+  import ServerApps from './ServerApps.svelte'
   import ServerOverview from './ServerOverview.svelte'
   import ServerStorage from './ServerStorage.svelte'
 
@@ -43,17 +43,16 @@
     {#if error}<p role="alert" class="alert">{error}</p>{/if}
     {#if page === 'settings'}
       <ServerSettings {server} />
+    {:else if page === 'alerts'}
+      <Alerts server={id} />
     {:else if detail && report}
       {#if server.status === 'offline'}<p class="text-muted-ink text-xs">The server is offline. The numbers come from its last report.</p>{/if}
       {#if page === 'overview'}
         <ServerOverview {server} {report} usage={detail.disk_usage} />
       {:else if page === 'apps'}
-        <div class="grid items-start gap-4 *:min-w-0 2xl:grid-cols-[3fr_2fr] {server.status === 'offline' ? 'opacity-60' : ''}">
-          <Usage {id} {report} />
-          <Processes procs={report.procs} />
-        </div>
+        <ServerApps {server} {report} />
       {:else}
-        <ServerStorage limit={server.thresholds.disk} disks={report.disks} usage={detail.disk_usage} />
+        <ServerStorage {server} disks={report.disks} usage={detail.disk_usage} />
       {/if}
     {:else if detail}
       <Card icon="server" title="No report yet" note="Run the install command on the VPS. This page updates by itself.">

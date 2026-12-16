@@ -43,6 +43,10 @@ export function putServer(s: ServerSummary) {
   else list[i] = s
 }
 
+export async function muteServer(id: string, minutes: number) {
+  putServer(await api<ServerSummary>('POST', `/servers/${encodeURIComponent(id)}/mute`, { minutes }))
+}
+
 export function dropServer(id: string) {
   store.servers = store.servers?.filter((s) => s.id !== id) ?? null
 }

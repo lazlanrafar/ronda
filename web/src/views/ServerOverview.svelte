@@ -1,6 +1,7 @@
 <script lang="ts">
   import Bar from '../components/Bar.svelte'
   import Card from '../components/Card.svelte'
+  import Forecast from '../components/Forecast.svelte'
   import History, { type Metric } from '../components/History.svelte'
   import Icon from '../components/Icon.svelte'
   import Ring from '../components/Ring.svelte'
@@ -58,6 +59,7 @@
         <span class="font-semibold">{m.label}</span>
         <span>{m.share ? `${m.share.left}% left` : 'No data'}</span>
         <span class="text-muted-ink">{m.size || `${report.cores} ${report.cores === 1 ? 'core' : 'cores'}`}</span>
+        {#if m.key === 'disk'}<Forecast {server} />{/if}
         {#if m.trouble}<span class={TONE_TEXT[m.tone]}>{m.trouble}</span>{/if}
       </span>
     </button>

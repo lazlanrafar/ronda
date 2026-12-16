@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api, message } from './api'
   import AddServer from './components/AddServer.svelte'
-  import Alerts from './components/Alerts.svelte'
+  import Bell from './components/Bell.svelte'
   import Badge from './components/Badge.svelte'
   import Icon from './components/Icon.svelte'
   import Nav from './components/Nav.svelte'
@@ -10,6 +10,7 @@
   import { inTrouble, serverRoute } from './nav'
   import { route } from './router.svelte'
   import { follow, loadMe, store } from './store.svelte'
+  import Alerts from './views/Alerts.svelte'
   import Home from './views/Home.svelte'
   import Login from './views/Login.svelte'
   import NotFound from './views/NotFound.svelte'
@@ -24,8 +25,9 @@
   const title = $derived(
     path === '/' ? 'Servers'
     : path === '/settings' ? 'Hub settings'
+    : path === '/alerts' ? 'Alerts'
     : at && store.servers && !current ? 'Server not found'
-    : at ? { overview: 'Overview', apps: 'Apps and processes', storage: 'Storage', settings: 'Server settings' }[at.page]
+    : at ? { overview: 'Overview', apps: 'Apps and processes', storage: 'Storage', alerts: 'Alerts', settings: 'Server settings' }[at.page]
     : 'Page not found',
   )
   const trouble = $derived(store.servers?.filter(inTrouble).length)
@@ -96,7 +98,7 @@
             <span class="max-sm:sr-only">{store.live ? 'Live' : 'Reconnecting'}</span>
           </Badge>
         </span>
-        <Alerts />
+        <Bell {current} />
         <Theme />
       </div>
     </header>
@@ -112,6 +114,8 @@
       {/if}
       {#if path === '/'}
         <Home />
+      {:else if path === '/alerts'}
+        <Alerts />
       {:else if path === '/settings'}
         <Settings />
       {:else if at}

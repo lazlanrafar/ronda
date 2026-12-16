@@ -24,4 +24,7 @@ export async function api<T = void>(method: string, path: string, body?: unknown
   throw new ApiFailure(failure?.error?.code ?? 'http', failure?.error?.message ?? `The hub answered with status ${res.status}.`)
 }
 
+/** The hub does not know this address, because it is older than this page. */
+export const absent = (e: unknown) => e instanceof ApiFailure && e.code === 'not_found'
+
 export const message = (e: unknown) => (e instanceof Error ? e.message : String(e))

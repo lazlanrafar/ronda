@@ -30,6 +30,9 @@
     build_cache: 'M13 3L5 13.5h6L10 21l9-11h-6.5z',
     log: 'M6 3h9l4 4v14H6zM10 11h5M10 15h5',
     logout: 'M14 4H5v16h9M10 12h10M16 8l4 4l-4 4',
+    watch: 'M2.5 12S6 5.5 12 5.5S21.5 12 21.5 12S18 18.5 12 18.5S2.5 12 2.5 12zM12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6',
+    unwatch: 'M2.5 12S6 5.5 12 5.5S21.5 12 21.5 12S18 18.5 12 18.5S2.5 12 2.5 12zM4 20L20 4',
+    mute: 'M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4M4 4l16 16',
     plus: 'M12 5v14M5 12h14',
   }
   export type IconName = keyof typeof PATHS
