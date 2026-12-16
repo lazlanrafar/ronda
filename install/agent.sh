@@ -12,7 +12,7 @@ UNIT=/etc/systemd/system/ronda-agent.service
 die() { echo "ronda: $*" >&2; exit 1; }
 
 main() {
-  hub= token= uninstall= allow_http=
+  hub='' token='' uninstall='' allow_http=''
   while [ $# -gt 0 ]; do
     case "$1" in
       --hub) [ $# -ge 2 ] || die "--hub needs a value"; hub=${2%/}; shift 2 ;;

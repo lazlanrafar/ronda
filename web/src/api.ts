@@ -1,0 +1,26 @@
+import type { ApiError } from './types'
+
+export class ApiFailure extends Error {
+  constructor(public code: string, message: string) {
+    super(message)
+  }
+}
+
+let onUnauthorized = () => {}
+export const setUnauthorizedHandler = (fn: () => void) => (onUnauthorized = fn)
+
+export async function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    method,
+    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }).catch(() => {
+    throw new ApiFailure('network', 'The hub does not answer. Check that it runs, then try again.')
+  })
+  if (res.ok) return res.status === 204 ? (undefined as T) : res.json()
+  if (res.status === 401 && path !== '/login' && path !== '/setup') onUnauthorized()
+  const failure: ApiError | null = await res.json().catch(() => null)
+  throw new ApiFailure(failure?.error?.code ?? 'http', failure?.error?.message ?? `The hub answered with status ${res.status}.`)
+}
+
+export const message = (e: unknown) => (e instanceof Error ? e.message : String(e))

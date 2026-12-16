@@ -1,0 +1,119 @@
+@import 'tailwindcss';
+
+:root {
+  color-scheme: light dark;
+  --c-bg: #f4f6f7;
+  --c-surface: #ffffff;
+  --c-line: #d9dfe2;
+  --c-field: #7f8c93;
+  --c-track: #e3e9eb;
+  --c-ink: #182024;
+  --c-muted: #56636a;
+  --c-accent: #0b6a88;
+  --c-on-accent: #ffffff;
+  --c-warn: #8f5800;
+  --c-bad: #b42318;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --c-bg: #12171a;
+    --c-surface: #1a2125;
+    --c-line: #2c363b;
+    --c-field: #6b7a82;
+    --c-track: #2a343a;
+    --c-ink: #e6ecee;
+    --c-muted: #9aa8af;
+    --c-accent: #5cb6d1;
+    --c-on-accent: #0d1a1f;
+    --c-warn: #e5ac45;
+    --c-bad: #ff8375;
+  }
+}
+
+@theme inline {
+  --color-bg: var(--c-bg);
+  --color-surface: var(--c-surface);
+  --color-line: var(--c-line);
+  --color-track: var(--c-track);
+  --color-ink: var(--c-ink);
+  --color-muted: var(--c-muted);
+  --color-accent: var(--c-accent);
+  --color-warn: var(--c-warn);
+  --color-bad: var(--c-bad);
+}
+
+@layer base {
+  body {
+    @apply bg-bg text-ink text-sm;
+    font-family: system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+  :focus-visible {
+    outline: 2px solid var(--c-accent);
+    outline-offset: 2px;
+  }
+  main:focus {
+    outline: none;
+  }
+  h1 {
+    @apply text-xl font-semibold;
+  }
+  h2 {
+    @apply text-base font-semibold;
+  }
+  h3 {
+    @apply font-semibold;
+  }
+  button,
+  summary {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: default;
+  }
+  dialog {
+    @apply bg-surface text-ink border-line m-auto w-[min(40rem,calc(100vw-1.5rem))] rounded-lg border p-5;
+  }
+  dialog::backdrop {
+    background: rgb(0 0 0 / 0.5);
+  }
+}
+
+@layer components {
+  .card {
+    @apply bg-surface border-line rounded-lg border p-4;
+  }
+  .btn {
+    @apply border-line bg-surface inline-flex min-h-9 items-center justify-center rounded-md border px-3 font-medium whitespace-nowrap;
+    &:hover:not(:disabled) {
+      border-color: var(--c-field);
+    }
+    &:disabled {
+      opacity: 0.55;
+    }
+  }
+  .btn-primary {
+    background: var(--c-accent);
+    border-color: var(--c-accent);
+    color: var(--c-on-accent);
+  }
+  .btn-danger {
+    color: var(--c-bad);
+    border-color: var(--c-bad);
+  }
+  .input {
+    @apply bg-surface min-h-9 w-full rounded-md border px-2.5;
+    border-color: var(--c-field);
+    /* 16px stops iOS from zooming into the field. */
+    @media (pointer: coarse) {
+      font-size: 16px;
+    }
+  }
+  .link {
+    @apply text-accent underline underline-offset-2;
+  }
+  .num {
+    @apply text-right whitespace-nowrap;
+  }
+}

@@ -1,0 +1,42 @@
+const UNITS = ['B', 'KB', 'MB', 'GB', 'TB']
+
+/** 1 KB is 1024 bytes, like `free -h` and `docker stats`. */
+export function bytes(n: number): string {
+  let i = 0
+  while (Math.round(n) >= 1024 && i < UNITS.length - 1) {
+    n /= 1024
+    i++
+  }
+  return `${i < 3 || n >= 100 ? Math.round(n) : n.toFixed(1)} ${UNITS[i]}`
+}
+
+export const rate = (n: number) => `${bytes(n)}/s`
+
+/** Small shares keep one decimal, so a quiet app does not read as 0%. */
+export function pct(n: number): string {
+  return `${n > 0 && n < 9.95 ? n.toFixed(1) : Math.round(n)}%`
+}
+
+/** Whole percents that always add up to 100. */
+export function usedLeft(used: number, total = 100): { used: number; left: number } {
+  const p = total > 0 ? Math.min(100, Math.max(0, Math.round((used / total) * 100))) : 0
+  return { used: p, left: 100 - p }
+}
+
+export function duration(secs: number): string {
+  const s = Math.max(0, Math.floor(secs))
+  if (s < 60) return `${s} s`
+  if (s < 3600) return `${Math.floor(s / 60)} min`
+  if (s < 86400) return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`
+  return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} h`
+}
+
+export function ago(t: number, now: number): string {
+  return now - t < 60 ? 'less than a minute ago' : `${duration(now - t)} ago`
+}
+
+const full = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+const day = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' })
+const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' })
+export const dateTime = (t: number) => full.format(t * 1000)
+export const axisTime = (t: number, span: number) => (span > 86400 ? day : clock).format(t * 1000)
