@@ -36,7 +36,7 @@ jobs:
     permissions: { contents: write, packages: write, id-token: write, attestations: write }
     steps:
       - uses: actions/download-artifact@v4
-        with: { path: dist, merge-multiple: true }
+        with: { pattern: "dist-*", path: dist, merge-multiple: true }
       - uses: actions/attest-build-provenance@v2
         with: { subject-path: "dist/*" }
       - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes -R "$GITHUB_REPOSITORY"
