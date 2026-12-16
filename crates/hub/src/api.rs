@@ -1,5 +1,5 @@
 //! Routes, errors and request rules. The contract is docs/contract.md.
-use crate::{auth, db, monitor, notify, now, App, Shared, VERSION};
+use crate::{alerts, apps, auth, db, disk, monitor, notify, App, Shared, VERSION};
 use axum::{
     body::to_bytes,
     extract::{FromRequest, Path, Query, Request, State},
@@ -149,6 +149,12 @@ pub fn router(app: Shared) -> Router {
         .route("/api/servers/{id}", patch(update_server).get(get_server).delete(delete_server))
         .route("/api/servers/{id}/rotate", post(rotate_token))
         .route("/api/servers/{id}/history", get(history))
+        .route("/api/servers/{id}/apps", get(list_apps).put(watch_app))
+        .route("/api/servers/{id}/growth", get(growth))
+        .route("/api/servers/{id}/mute", post(mute_server))
+        .route("/api/alerts", get(alert_log))
+        .route("/api/mute", post(mute_all))
+        .route("/api/settings/test-webhook", post(test_webhook))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/test-telegram", post(test_telegram))
         .route("/api/events", get(events))
@@ -238,7 +244,7 @@ async fn report(State(app): State<Shared>, req: Request) -> Result<StatusCode, A
         return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "gzip_required", "Send the report with Content-Encoding: gzip."));
     }
     let body = read_body(req, 1024 * 1024, "The report is larger than 1 MB.").await?;
-    app.blocking(move |app| monitor::ingest(app, &hash, monitor::inflate(&body)?, now())).await?;
+    app.blocking(move |app| monitor::ingest(app, &hash, monitor::inflate(&body)?, app.now())).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -277,12 +283,12 @@ fn enroll_command(app: &App) -> Result<(String, String), ApiError> {
 }
 
 async fn list_servers(State(app): State<Shared>) -> Result<Json<Vec<monitor::Summary>>, ApiError> {
-    app.blocking(|app| {
-        let conn = app.conn();
-        let servers = monitor::servers(&conn)?;
-        Ok(Json(servers.into_iter().map(|s| monitor::load_summary(&conn, s)).collect::<Result<_, _>>()?))
-    })
-    .await
+    app.blocking(|app| Ok(Json(summaries(app)?))).await
+}
+
+fn summaries(app: &App) -> Result<Vec<monitor::Summary>, ApiError> {
+    let conn = app.conn();
+    monitor::servers(&conn)?.into_iter().map(|s| monitor::load_summary(&conn, s, app.now())).collect()
 }
 
 #[derive(Deserialize)]
@@ -295,8 +301,8 @@ async fn create_server(State(app): State<Shared>, Body(body): Body<NewServer>) -
         let name = clean_name(&body.name)?;
         let (token, install_command) = enroll_command(app)?;
         let conn = app.conn();
-        conn.execute("INSERT INTO servers (name, token_hash, created_at) VALUES (?, ?, ?)", params![name, auth::sha256(&token), now()])?;
-        let server = monitor::load_summary(&conn, monitor::server(&conn, conn.last_insert_rowid())?)?;
+        conn.execute("INSERT INTO servers (name, token_hash, created_at) VALUES (?, ?, ?)", params![name, auth::sha256(&token), app.now()])?;
+        let server = monitor::load_summary(&conn, monitor::server(&conn, conn.last_insert_rowid())?, app.now())?;
         Ok(Json(Enrolled { server, install_command }))
     })
     .await
@@ -308,8 +314,8 @@ async fn get_server(State(app): State<Shared>, Path(id): Path<String>) -> Result
         let conn = app.conn();
         let server = monitor::server(&conn, id)?;
         let report = monitor::latest_report(&conn, id)?;
-        let disk_usage = monitor::latest_disk_usage(&conn, id)?;
-        let server = monitor::summary(&conn, server, report.as_ref())?;
+        let disk_usage = disk::latest(&conn, id)?;
+        let server = monitor::summary(&conn, server, report.as_ref(), app.now())?;
         Ok(Json(serde_json::json!({ "server": server, "report": report, "disk_usage": disk_usage })))
     })
     .await
@@ -344,7 +350,8 @@ async fn update_server(
             }
             server.thresholds = t;
             if let Some(report) = &report {
-                monitor::evaluate(&tx, &server, report, now(), 0.0)?;
+                alerts::evaluate(&tx, &server, report, app.now(), 0.0)?;
+                alerts::announce(&tx, app.now())?;
             }
         }
         let t = &server.thresholds;
@@ -352,7 +359,7 @@ async fn update_server(
             "UPDATE servers SET name = ?, cpu_limit = ?, mem_limit = ?, disk_limit = ?, offline_secs = ? WHERE id = ?",
             params![server.name, t.cpu, t.mem, t.disk, t.offline_secs, id],
         )?;
-        let summary = monitor::summary(&tx, server, report.as_ref())?;
+        let summary = monitor::summary(&tx, server, report.as_ref(), app.now())?;
         tx.commit()?;
         app.publish(&summary);
         Ok(Json(summary))
@@ -378,7 +385,7 @@ async fn rotate_token(State(app): State<Shared>, Path(id): Path<String>) -> Resu
         let conn = app.conn();
         let server = monitor::server(&conn, id)?;
         conn.execute("UPDATE servers SET token_hash = ? WHERE id = ?", params![auth::sha256(&token), id])?;
-        Ok(Json(Enrolled { server: monitor::load_summary(&conn, server)?, install_command }))
+        Ok(Json(Enrolled { server: monitor::load_summary(&conn, server, app.now())?, install_command }))
     })
     .await
 }
@@ -426,7 +433,7 @@ async fn history(
     app.blocking(move |app| {
         let conn = app.conn();
         monitor::server(&conn, id)?;
-        let from = now() - range;
+        let from = app.now() - range;
         let Some(group) = q.group else {
             let points: Vec<Point> = conn
                 .prepare_cached(&format!(
@@ -453,6 +460,128 @@ async fn history(
     .await
 }
 
+async fn list_apps(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Vec<apps::WatchedApp>>, ApiError> {
+    let id = parse_id(&id)?;
+    app.blocking(move |app| {
+        let conn = app.conn();
+        Ok(Json(apps::list(&conn, &monitor::server(&conn, id)?)?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct Watch {
+    key: String,
+    watched: bool,
+}
+
+async fn watch_app(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Body(body): Body<Watch>,
+) -> Result<Json<Vec<apps::WatchedApp>>, ApiError> {
+    let id = parse_id(&id)?;
+    app.blocking(move |app| {
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let server = monitor::server(&tx, id)?;
+        apps::watch(&tx, &server, &body.key, body.watched, app.now())?;
+        let list = apps::list(&tx, &server)?;
+        let summary = monitor::load_summary(&tx, server, app.now())?;
+        tx.commit()?;
+        app.publish(&summary);
+        Ok(Json(list))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct GrowthQuery {
+    days: Option<i64>,
+}
+
+async fn growth(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    query: Result<Query<GrowthQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<disk::Growth>, ApiError> {
+    let id = parse_id(&id)?;
+    let days = query.ok().map(|q| q.days.unwrap_or(7)).filter(|d| (1..=30).contains(d));
+    let days = days.ok_or_else(|| ApiError::bad("invalid_days", "Use 1 to 30 days."))?;
+    app.blocking(move |app| {
+        let conn = app.conn();
+        monitor::server(&conn, id)?;
+        Ok(Json(disk::growth(&conn, id, days)?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct AlertQuery {
+    server: Option<String>,
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn alert_log(
+    State(app): State<Shared>,
+    query: Result<Query<AlertQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<alerts::AlertPage>, ApiError> {
+    let Query(q) = query.map_err(|_| ApiError::bad("invalid_query", "Use whole numbers for before and limit."))?;
+    let server = q.server.as_deref().map(parse_id).transpose()?;
+    app.blocking(move |app| Ok(Json(alerts::page(&app.conn(), server, q.before, q.limit.unwrap_or(50).clamp(1, 200))?))).await
+}
+
+#[derive(Deserialize)]
+struct Mute {
+    minutes: i64,
+}
+
+impl Mute {
+    /// 0 when the mute ends.
+    fn until(&self, now: i64) -> Result<i64, ApiError> {
+        match self.minutes {
+            0 => Ok(0),
+            m @ 1..=10_080 => Ok(now + m * 60),
+            _ => Err(ApiError::bad("invalid_minutes", "Use 0 to 10080 minutes. 0 ends the mute.")),
+        }
+    }
+}
+
+async fn mute_server(State(app): State<Shared>, Path(id): Path<String>, Body(body): Body<Mute>) -> Result<Json<monitor::Summary>, ApiError> {
+    let id = parse_id(&id)?;
+    app.blocking(move |app| {
+        let now = app.now();
+        let until = body.until(now)?;
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE servers SET muted_until = ? WHERE id = ?", params![until, id])?;
+        let summary = monitor::load_summary(&tx, monitor::server(&tx, id)?, now)?;
+        alerts::announce(&tx, now)?;
+        tx.commit()?;
+        app.publish(&summary);
+        Ok(Json(summary))
+    })
+    .await
+}
+
+async fn mute_all(State(app): State<Shared>, Body(body): Body<Mute>) -> Result<Json<Settings>, ApiError> {
+    app.blocking(move |app| {
+        let now = app.now();
+        let until = body.until(now)?;
+        {
+            let mut conn = app.conn();
+            let tx = conn.transaction()?;
+            tx.execute("UPDATE settings SET muted_until = ?", [until])?;
+            alerts::announce(&tx, now)?;
+            tx.commit()?;
+        }
+        summaries(app)?.iter().for_each(|s| app.publish(s));
+        load_settings(app)
+    })
+    .await
+}
+
 // ---- settings
 
 #[derive(Serialize)]
@@ -460,11 +589,19 @@ struct Settings {
     telegram_token_set: bool,
     telegram_chat_id: String,
     ping_url: String,
+    webhook_set: bool,
+    muted_until: Option<i64>,
 }
 
 fn load_settings(app: &App) -> Result<Json<Settings>, ApiError> {
-    Ok(Json(app.conn().query_row("SELECT telegram_token <> '', telegram_chat_id, ping_url FROM settings", [], |r| {
-        Ok(Settings { telegram_token_set: r.get(0)?, telegram_chat_id: r.get(1)?, ping_url: r.get(2)? })
+    Ok(Json(app.conn().query_row("SELECT telegram_token <> '', telegram_chat_id, ping_url, webhook_url <> '', muted_until FROM settings", [], |r| {
+        Ok(Settings {
+            telegram_token_set: r.get(0)?,
+            telegram_chat_id: r.get(1)?,
+            ping_url: r.get(2)?,
+            webhook_set: r.get(3)?,
+            muted_until: Some(r.get(4)?).filter(|t| *t > app.now()),
+        })
     })?))
 }
 
@@ -475,6 +612,7 @@ async fn get_settings(State(app): State<Shared>) -> Result<Json<Settings>, ApiEr
 #[derive(Deserialize)]
 struct NewSettings {
     telegram_token: Option<String>,
+    webhook_url: Option<String>,
     telegram_chat_id: String,
     ping_url: String,
 }
@@ -491,14 +629,21 @@ async fn put_settings(State(app): State<Shared>, Body(body): Body<NewSettings>) 
         return Err(ApiError::bad("invalid_chat_id", "Use the numeric chat id or the @name of a channel."));
     }
     let ping_url = body.ping_url.trim().to_owned();
-    let url_ok = ping_url.parse::<Uri>().is_ok_and(|u| matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some_and(|h| !h.is_empty()));
-    if !ping_url.is_empty() && (ping_url.len() > 2048 || !url_ok) {
+    let url_ok = |url: &str| {
+        let http = |u: Uri| matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some_and(|h| !h.is_empty());
+        url.is_empty() || (url.len() <= 2048 && url.parse().is_ok_and(http))
+    };
+    if !url_ok(&ping_url) {
         return Err(ApiError::bad("invalid_ping_url", "Use a ping URL that starts with http:// or https://."));
+    }
+    let webhook_url = body.webhook_url.map(|u| u.trim().to_owned());
+    if webhook_url.as_deref().is_some_and(|u| !url_ok(u)) {
+        return Err(ApiError::bad("invalid_webhook_url", "Use a webhook URL that starts with http:// or https://."));
     }
     app.blocking(move |app| {
         app.conn().execute(
-            "UPDATE settings SET telegram_token = coalesce(?, telegram_token), telegram_chat_id = ?, ping_url = ?",
-            params![token, chat_id, ping_url],
+            "UPDATE settings SET telegram_token = coalesce(?, telegram_token), webhook_url = coalesce(?, webhook_url), telegram_chat_id = ?, ping_url = ?",
+            params![token, webhook_url, chat_id, ping_url],
         )?;
         load_settings(app)
     })
@@ -512,6 +657,21 @@ async fn test_telegram(State(app): State<Shared>) -> Result<StatusCode, ApiError
         };
         notify::send_telegram(&app.telegram_api, &token, &chat_id, "Ronda: this is a test message.")
             .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "telegram_failed", format!("{e}. Check the bot token and the chat id.")))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn test_webhook(State(app): State<Shared>) -> Result<StatusCode, ApiError> {
+    app.blocking(|app| {
+        let Some(url) = notify::webhook_url(app)? else {
+            return Err(ApiError::conflict("webhook_not_set", "Save a webhook URL first."));
+        };
+        let event = serde_json::json!({
+            "event": "test", "kind": null, "server": null, "subject": null, "message": "Ronda: this is a test message.", "at": app.now(),
+        });
+        notify::send_webhook(&url, &event)
+            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "webhook_failed", format!("{e}. Check the webhook URL.")))?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -539,11 +699,7 @@ async fn events(
                 // A slow browser missed updates: send the current state of every server instead.
                 Err(RecvError::Lagged(_)) => {
                     rx = rx.resubscribe();
-                    let all = app.blocking(|app| {
-                        let conn = app.conn();
-                        let servers = monitor::servers(&conn)?;
-                        servers.into_iter().map(|s| monitor::load_summary(&conn, s)).collect::<Result<Vec<_>, _>>()
-                    }).await.ok()?;
+                    let all = app.blocking(summaries).await.ok()?;
                     queue.extend(all.iter().filter_map(|s| serde_json::to_string(s).ok()).map(Arc::from));
                 }
                 Err(RecvError::Closed) => return None,

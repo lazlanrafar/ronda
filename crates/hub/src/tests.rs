@@ -1,5 +1,5 @@
 //! Drives the hub through its router, with the clock passed in where a rule needs time to go by.
-use crate::{api, auth, db, monitor, notify, now, App, Config, Shared};
+use crate::{alerts, api, apps, auth, db, monitor, notify, now, App, Config, Shared};
 use axum::{
     body::{to_bytes, Body},
     http::{Request, Response, StatusCode},
@@ -9,7 +9,7 @@ use ronda_proto::{Disk, DiskItem, DiskKind, DiskUsage, Group, GroupKind, Report}
 use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
 };
 use tower::ServiceExt;
 
@@ -80,13 +80,35 @@ impl Hub {
         self.send(req.body(body.into()).unwrap()).await
     }
 
+    /// Moves the clock, then reports through the router.
+    async fn at(&self, t: i64, token: &str, report: &Report) {
+        self.clock(t);
+        assert_eq!(self.report(token, pack(report)).await.status(), 204);
+    }
+
+    fn clock(&self, t: i64) {
+        self.app.clock.store(t, Ordering::Relaxed);
+    }
+
+    fn tick(&self, t: i64) {
+        self.clock(t);
+        alerts::tick(&self.app, t).unwrap();
+    }
+
+    /// What the log holds, oldest first.
+    async fn log(&self) -> Vec<Value> {
+        let mut items = self.json("GET", "/api/alerts", Value::Null).await["items"].as_array().unwrap().clone();
+        items.reverse();
+        items
+    }
+
     fn telegram(&self) {
         self.app.conn().execute("UPDATE settings SET telegram_token = '1:secret', telegram_chat_id = '5'", []).unwrap();
     }
 
     fn messages(&self) -> Vec<String> {
         let conn = self.app.conn();
-        let mut q = conn.prepare("SELECT text FROM outbox ORDER BY id").unwrap();
+        let mut q = conn.prepare("SELECT event ->> 'message' FROM outbox WHERE channel = 'telegram' ORDER BY id").unwrap();
         let rows = q.query_map([], |r| r.get(0)).unwrap();
         rows.collect::<Result<_, _>>().unwrap()
     }
@@ -225,6 +247,13 @@ async fn private_routes_need_a_session() {
         ("DELETE", "/api/servers/1"),
         ("POST", "/api/servers/1/rotate"),
         ("GET", "/api/servers/1/history?range=1h"),
+        ("GET", "/api/servers/1/apps"),
+        ("PUT", "/api/servers/1/apps"),
+        ("GET", "/api/servers/1/growth"),
+        ("POST", "/api/servers/1/mute"),
+        ("GET", "/api/alerts"),
+        ("POST", "/api/mute"),
+        ("POST", "/api/settings/test-webhook"),
         ("GET", "/api/settings"),
         ("PUT", "/api/settings"),
         ("POST", "/api/settings/test-telegram"),
@@ -343,17 +372,17 @@ async fn alerts_open_once_and_resolve() {
     at(600, sample(95.0, 50, 70));
     assert_eq!(
         hub.messages()[1..],
-        ["web-1: cpu 95% used for 10 minutes (limit 90%). Largest: web 40%", "web-1: disk is back to 70% (limit 85%)."]
+        ["web-1: disk is back to 70% (limit 85%).", "web-1: cpu 95% used for 10 minutes (limit 90%). Largest: web 40%"]
     );
     assert_eq!(hub.json("GET", "/api/servers", Value::Null).await[0]["alerts"], json!(["cpu"]));
 
     // A hub that restarts with the same data says nothing new, and gives agents time to come back.
     let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, listen: hub.app.config.listen };
     let restarted = App::new(config, t0 + 5000).unwrap();
-    monitor::check_offline(&restarted, t0 + 5119).unwrap();
+    alerts::tick(&restarted, t0 + 5119).unwrap();
     assert_eq!(hub.messages().len(), 3);
-    monitor::check_offline(&restarted, t0 + 5120).unwrap();
-    monitor::check_offline(&restarted, t0 + 5130).unwrap();
+    alerts::tick(&restarted, t0 + 5120).unwrap();
+    alerts::tick(&restarted, t0 + 5130).unwrap();
     assert_eq!(hub.messages()[3..], ["web-1: offline, no report for 75 minutes."]);
     assert_eq!(hub.json("GET", "/api/servers", Value::Null).await[0]["status"], "offline");
     at(5200, sample(95.0, 95, 10));
@@ -373,7 +402,7 @@ async fn settings_and_telegram() {
     let hub = Hub::ready().await;
     let put = |body: Value| hub.call("PUT", "/api/settings", body);
     let res = put(json!({ "telegram_token": "123:abc", "telegram_chat_id": "5", "ping_url": "" })).await;
-    assert_eq!(read(res).await, json!({ "telegram_token_set": true, "telegram_chat_id": "5", "ping_url": "" }));
+    assert_eq!(read(res).await, json!({ "telegram_token_set": true, "telegram_chat_id": "5", "ping_url": "", "webhook_set": false, "muted_until": null }));
     let kept = read(put(json!({ "telegram_chat_id": "6", "ping_url": "https://hc.test/x" })).await).await;
     assert_eq!(kept["telegram_token_set"], true);
     for url in ["file:///etc/passwd", "javascript:alert(1)", "hc.test/x"] {
@@ -401,8 +430,8 @@ async fn settings_and_telegram() {
     let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, listen: hub.app.config.listen };
     let mut app = App::new(config, 0).unwrap();
     Arc::get_mut(&mut app).unwrap().telegram_api = format!("http://{addr}");
-    app.conn().execute("INSERT INTO outbox (text, next_at) VALUES ('hello', 100)", []).unwrap();
-    let drain = |t| notify::drain_outbox(&app, t).unwrap();
+    app.conn().execute(r#"INSERT INTO outbox (event, next_at) VALUES ('{"message":"hello"}', 100)"#, []).unwrap();
+    let drain = |t| notify::drain_outbox(&app, "telegram", t).unwrap();
     drain(99);
     drain(100);
     drain(105);
@@ -431,4 +460,433 @@ async fn public_paths() {
     let url = format!("https://github.com/lazlanrafar/ronda/releases/download/v{}/ronda-agent-linux-arm64.sha256", crate::VERSION);
     assert_eq!((file.status(), file.headers()["location"].to_str().unwrap()), (StatusCode::FOUND, url.as_str()));
     assert_eq!(get("/download/..%2Fronda.db").await.status(), 404);
+}
+
+/// A report of a healthy server that runs these Coolify apps, beside one service.
+fn running(apps: &[&str]) -> Report {
+    let mut r = sample(1.0, 1, 1);
+    r.interval_secs = 10;
+    r.groups = vec![Group { kind: GroupKind::Service, name: "cron.service".into(), project: None, app: None, cpu_pct: 0.0, mem_bytes: 1 }];
+    r.groups.extend(apps.iter().map(|app| Group {
+        kind: GroupKind::Coolify,
+        name: format!("{app}-{}", auth::random_hex(4)),
+        project: Some("Shop".into()),
+        app: Some((*app).into()),
+        cpu_pct: 0.0,
+        mem_bytes: 1,
+    }));
+    r
+}
+
+/// Takes `n` requests and answers them with these statuses; returns what was sent.
+fn receiver(statuses: &'static [&'static str]) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/secret-path", server.local_addr().unwrap());
+    let seen = std::thread::spawn(move || {
+        let take = |status: &&str| {
+            let (mut s, _) = server.accept().unwrap();
+            let mut seen = String::new();
+            while !seen.ends_with('}') {
+                let mut buf = [0; 4096];
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "{seen}");
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            write!(s, "HTTP/1.1 {status}\r\ncontent-length: 0\r\nlocation: http://127.0.0.1:1/\r\nconnection: close\r\n\r\n").unwrap();
+            seen
+        };
+        statuses.iter().map(take).collect()
+    });
+    (url, seen)
+}
+
+#[tokio::test]
+async fn upgrades_a_v0_1_0_database() {
+    let dir = std::env::temp_dir().join(format!("ronda-test-{}", auth::random_hex(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let t0 = now();
+    let token = "rnd_old";
+    let old = rusqlite::Connection::open(dir.join("ronda.db")).unwrap();
+    old.execute_batch(db::MIGRATIONS[0]).unwrap();
+    let mut scan = sample(1.0, 1, 1);
+    scan.disk_usage = Some(DiskUsage { scanned_at: t0 - 100, items: vec![] });
+    old.execute_batch(&format!(
+        "PRAGMA user_version = 1;
+         INSERT INTO admin (id, password_hash) VALUES (1, '{}');
+         INSERT INTO sessions VALUES (x'{}', {});
+         UPDATE settings SET telegram_token = '1:secret', telegram_chat_id = '5', ping_url = 'https://hc.test/x';
+         INSERT INTO servers (name, token_hash, created_at, last_seen) VALUES ('web-1', x'{}', 1, {t0}), ('web-2', x'00', 1, {t0} - 900);
+         INSERT INTO samples VALUES (1, {t0}, 1, 2, 3, 4, 5);
+         INSERT INTO samples_hourly VALUES (1, {t0} / 3600 * 3600, 1, 2, 3, 4, 5);
+         INSERT INTO groups (server_id, name) VALUES (1, 'web');
+         INSERT INTO group_samples VALUES (1, {t0}, 1, 2);
+         INSERT INTO latest_report VALUES (1, '{}');
+         INSERT INTO latest_disk_usage VALUES (1, '{}');
+         INSERT INTO alerts VALUES (1, 'disk', {t0} - 50, 1), (1, 'cpu', {t0} - 595, 0), (2, 'offline', {t0} - 900, 1);
+         INSERT INTO outbox (text, next_at) VALUES ('web-2: \"offline\"', {t0});",
+        auth::hash_password(PASSWORD).unwrap_or_else(|e| panic!("{}", e.message)),
+        hex(&auth::sha256("session")),
+        t0 + 1000,
+        hex(&auth::sha256(token)),
+        serde_json::to_string(&sample(95.0, 50, 87)).unwrap(),
+        serde_json::to_string(&scan.disk_usage).unwrap(),
+    ))
+    .unwrap();
+    drop(old);
+
+    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir, public_url: "https://ronda.test".into(), agent_dir: None };
+    let hub = Hub { app: App::new(config, t0 - 1000).unwrap(), cookie: "ronda_session=session".into() };
+    let servers = hub.json("GET", "/api/servers", Value::Null).await;
+    assert_eq!((&servers[0]["alerts"], &servers[0]["status"]), (&json!(["disk"]), &json!("online")));
+    assert_eq!((&servers[1]["alerts"], &servers[1]["status"]), (&json!(["offline"]), &json!("offline")));
+    assert_eq!(hub.json("GET", "/api/servers/1/history?range=1h", Value::Null).await[0]["disk"], 3.0);
+    assert_eq!(hub.json("GET", "/api/servers/1/history?range=1h&group=web", Value::Null).await[0]["mem_bytes"], 2);
+    assert_eq!(hub.json("GET", "/api/servers/1/history?range=7d", Value::Null).await[0]["disk"], 3.0);
+    assert_eq!(hub.json("GET", "/api/settings", Value::Null).await["ping_url"], "https://hc.test/x");
+    assert_eq!(hub.call("POST", "/api/login", json!({ "password": PASSWORD })).await.status(), 204);
+
+    let waiting = "web-2: \"offline\"";
+    hub.tick(t0 + 1);
+    assert_eq!(hub.messages(), [waiting], "nothing is told twice");
+    hub.at(t0 + 4, token, &sample(95.0, 50, 87)).await;
+    assert_eq!(hub.messages(), [waiting]);
+    hub.at(t0 + 5, token, &sample(95.0, 50, 50)).await;
+    let told = ["web-1: disk is back to 50% (limit 85%).", "web-1: cpu 95% used for 10 minutes (limit 90%). Largest: web 40%"];
+    let mut now_told = hub.messages()[1..].to_vec();
+    now_told.sort_by_key(|m| m.contains("cpu"));
+    assert_eq!(now_told, told, "the old alert ends, the old waiting time goes on");
+    assert_eq!(hub.log().await.len(), 3);
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test]
+async fn mute_holds_messages_back() {
+    let hub = Hub::ready().await;
+    let (id, token) = hub.enroll().await;
+    hub.call("PATCH", &format!("/api/servers/{id}"), json!({ "name": "web-1" })).await;
+    hub.telegram();
+    let t0 = now();
+    let (ok, full) = (sample(1.0, 1, 10), sample(1.0, 1, 90));
+    let mute = format!("/api/servers/{id}/mute");
+    let (opened, ended) = ("web-1: disk 90% used (limit 85%).", "web-1: disk is back to 10% (limit 85%).");
+
+    // Opened and ended inside: logged, never told.
+    hub.at(t0, &token, &ok).await;
+    let mut events = hub.app.events.subscribe();
+    let s = hub.json("POST", &mute, json!({ "minutes": 10 })).await;
+    assert_eq!(s["muted_until"], t0 + 600);
+    assert!(events.try_recv().unwrap().contains(&format!(r#""muted_until":{}"#, t0 + 600)));
+    hub.at(t0 + 10, &token, &full).await;
+    assert_eq!(hub.json("GET", "/api/servers", Value::Null).await[0]["alerts"], json!(["disk"]), "muted or not");
+    hub.at(t0 + 20, &token, &ok).await;
+    // Opened inside, still open when the mute runs out.
+    hub.at(t0 + 590, &token, &full).await;
+    hub.tick(t0 + 599);
+    assert!(hub.messages().is_empty());
+    while events.try_recv().is_ok() {}
+    hub.tick(t0 + 600);
+    hub.tick(t0 + 601);
+    assert_eq!(hub.messages(), [opened]);
+    assert!(events.try_recv().unwrap().contains(r#""muted_until":null"#), "the end of a mute is an update too");
+
+    // Told before, ended inside: the end is told when the mute ends, here by hand.
+    hub.json("POST", &mute, json!({ "minutes": 10 })).await;
+    hub.at(t0 + 610, &token, &ok).await;
+    hub.tick(t0 + 611);
+    assert_eq!(hub.messages().len(), 1);
+    assert_eq!(hub.json("POST", &mute, json!({ "minutes": 0 })).await["muted_until"], Value::Null);
+    assert_eq!(hub.messages(), [opened, ended]);
+
+    // The hub's mute covers every server, and outlasts an earlier one.
+    hub.json("POST", &mute, json!({ "minutes": 5 })).await;
+    while events.try_recv().is_ok() {}
+    let settings = hub.json("POST", "/api/mute", json!({ "minutes": 20 })).await;
+    assert_eq!(settings["muted_until"], t0 + 611 + 1200);
+    assert!(events.try_recv().is_ok(), "an update for every server");
+    assert_eq!(hub.json("GET", "/api/servers", Value::Null).await[0]["muted_until"], t0 + 611 + 1200);
+    hub.at(t0 + 620, &token, &full).await;
+    hub.json("POST", &mute, json!({ "minutes": 0 })).await;
+    assert_eq!(hub.messages().len(), 2, "still muted by the hub");
+    hub.json("POST", "/api/mute", json!({ "minutes": 0 })).await;
+    assert_eq!(hub.messages()[2..], [opened]);
+
+    for minutes in [json!(-1), json!(10081), json!(1.5)] {
+        assert_eq!(hub.call("POST", "/api/mute", json!({ "minutes": minutes })).await.status(), 400);
+    }
+    let log = hub.log().await;
+    assert_eq!(log.iter().map(|e| e["muted"].as_bool().unwrap()).collect::<Vec<_>>(), [true, true, true]);
+    assert_eq!((&log[0]["opened_at"], &log[0]["resolved_at"]), (&json!(t0 + 10), &json!(t0 + 20)));
+}
+
+#[tokio::test]
+async fn alert_log_pages() {
+    let hub = Hub::ready().await;
+    let (_, token) = hub.enroll().await;
+    let (other, _) = hub.enroll().await;
+    let t0 = now();
+    for i in 0..5 {
+        hub.at(t0 + i * 20, &token, &sample(1.0, 1, 90)).await;
+        hub.at(t0 + i * 20 + 10, &token, &sample(1.0, 1, 10)).await;
+    }
+    let first = hub.json("GET", "/api/alerts?limit=3", Value::Null).await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 3);
+    assert_eq!(first["items"][0]["opened_at"], t0 + 80, "newest first");
+    let path = format!("/api/alerts?limit=2&before={}&server=1", first["next"]);
+    let rest = hub.json("GET", &path, Value::Null).await;
+    assert_eq!((rest["items"].as_array().unwrap().len(), &rest["next"]), (2, &Value::Null));
+    assert_eq!(hub.json("GET", &format!("/api/alerts?server={other}"), Value::Null).await, json!({ "items": [], "next": null }));
+    assert_eq!(hub.call("GET", "/api/alerts?before=x", Value::Null).await.status(), 400);
+    let event = &first["items"][0];
+    assert_eq!((&event["kind"], &event["subject"], &event["muted"], &event["server_id"]), (&json!("disk"), &Value::Null, &json!(false), &json!("1")));
+    hub.app.conn().execute("UPDATE alerts SET opened_at = opened_at - 91 * 86400 WHERE id < 3", []).unwrap();
+    db::maintain(&hub.app.db, t0).unwrap();
+    assert_eq!(hub.log().await.len(), 3, "kept 90 days");
+}
+
+#[tokio::test]
+async fn watched_apps() {
+    let hub = Hub::ready().await;
+    let (id, token) = hub.enroll().await;
+    hub.call("PATCH", &format!("/api/servers/{id}"), json!({ "name": "web-1" })).await;
+    hub.telegram();
+    let path = format!("/api/servers/{id}/apps");
+    let apps = || hub.json("GET", &path, Value::Null);
+    let mut t = now();
+    let span = async |t: &mut i64, secs: i64, names: &[&str]| {
+        for _ in 0..secs / 10 {
+            *t += 10;
+            hub.at(*t, &token, &running(names)).await;
+        }
+    };
+
+    span(&mut t, 1800, &["api", "web"]).await;
+    let list = apps().await;
+    let labels: Vec<&str> = list.as_array().unwrap().iter().map(|a| a["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["cron.service", "Shop / api", "Shop / web"]);
+    assert_eq!((&list[1]["key"], &list[1]["watched"]), (&json!("Shop/api"), &json!(false)));
+    span(&mut t, 10, &["api", "web"]).await;
+    let list = apps().await;
+    assert_eq!((&list[0]["watched"], &list[1]["watched"]), (&json!(false), &json!(true)), "only Coolify apps by themselves");
+    assert_eq!(list[1]["last_seen"], t);
+
+    // A deploy: gone for two minutes, back with another container.
+    span(&mut t, 120, &["web"]).await;
+    span(&mut t, 10, &["api", "web"]).await;
+    assert_eq!(apps().await[1]["watched"], true);
+
+    // Both go down in the same check and share one message.
+    let up = t;
+    span(&mut t, 300, &[]).await;
+    assert!(hub.messages().is_empty());
+    // A container Docker has not named yet: this report does not count.
+    let mut unnamed = running(&[]);
+    unnamed.groups.push(Group { kind: GroupKind::Container, name: "0123456789ab".into(), ..unnamed.groups[0].clone() });
+    t += 10;
+    hub.at(t, &token, &unnamed).await;
+    assert!(hub.messages().is_empty());
+    span(&mut t, 10, &[]).await;
+    assert_eq!(hub.messages(), ["web-1: 2 apps are down: Shop / api, Shop / web."]);
+    let server = &hub.json("GET", "/api/servers", Value::Null).await[0];
+    assert_eq!((&server["alerts"], &server["apps_down"]), (&json!(["app"]), &json!(["Shop / api", "Shop / web"])));
+    let list = apps().await;
+    assert_eq!((&list[0]["down_since"], &list[0]["running"], &list[2]["label"]), (&json!(up), &json!(false), &json!("cron.service")));
+    assert_eq!(hub.log().await[1]["subject"], "Shop / web");
+
+    // The server goes away and comes back: no app alerts from that, and the open ones stay as they are.
+    hub.tick(t + 120);
+    assert_eq!(hub.messages()[1..], ["web-1: offline, no report for 2 minutes."]);
+    t += 3600;
+    span(&mut t, 200, &["web"]).await;
+    assert_eq!(hub.messages()[2..], ["web-1: online again after 60 minutes.", "web-1: Shop / web is running again after 65 minutes."]);
+
+    // Turning the watch off ends the alert without a message.
+    let list = hub.json("PUT", &path, json!({ "key": "Shop/api", "watched": false })).await;
+    assert_eq!((&list[1]["label"], &list[1]["watched"], &list[1]["down_since"]), (&json!("Shop / api"), &json!(false), &Value::Null));
+    assert_eq!(hub.json("GET", "/api/servers", Value::Null).await[0]["alerts"], json!([]));
+    hub.tick(t);
+    assert_eq!(hub.messages().len(), 4);
+    assert_eq!(hub.call("PUT", &path, json!({ "key": "nope", "watched": true })).await.status(), 404);
+
+    // A service can be watched too. Missing for 4 minutes, offline, then missing again: the count starts over.
+    hub.json("PUT", &path, json!({ "key": "cron.service", "watched": true })).await;
+    let mut without = running(&["web"]);
+    without.groups.remove(0);
+    for _ in 0..24 {
+        t += 10;
+        hub.at(t, &token, &without).await;
+    }
+    t += 200;
+    for _ in 0..30 {
+        t += 10;
+        hub.at(t, &token, &without).await;
+    }
+    assert_eq!(hub.messages().len(), 4, "290 seconds since it came back");
+    // A restarted hub goes on where the old one stopped.
+    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, listen: hub.app.config.listen };
+    let restarted = App::new(config, t).unwrap();
+    for _ in 0..2 {
+        t += 10;
+        monitor::ingest(&restarted, &auth::sha256(&token), without.clone(), t).unwrap();
+    }
+    assert_eq!(hub.messages()[4..], ["web-1: cron.service is down, missing from reports for 5 minutes."]);
+
+    // Forgotten after 7 days, but only the unwatched one.
+    db::maintain(&hub.app.db, t + 6 * db::DAY).unwrap();
+    assert_eq!(apps().await.as_array().unwrap().len(), 3);
+    db::maintain(&hub.app.db, t + 8 * db::DAY).unwrap();
+    let left: Vec<Value> = apps().await.as_array().unwrap().iter().map(|a| a["label"].clone()).collect();
+    assert_eq!(left, ["cron.service", "Shop / web"]);
+}
+
+#[tokio::test]
+async fn apps_are_capped_per_server() {
+    let hub = Hub::ready().await;
+    let (id, token) = hub.enroll().await;
+    let t0 = now();
+    for i in 0..4 {
+        let mut r = running(&["web"]);
+        let job = Group { kind: GroupKind::Container, ..r.groups[0].clone() };
+        r.groups.extend((0..200).map(|n| Group { name: format!("job-{i}-{n}"), ..job.clone() }));
+        hub.at(t0 + i * 10, &token, &r).await;
+    }
+    let list = hub.json("GET", &format!("/api/servers/{id}/apps"), Value::Null).await;
+    let has = |label: &str| list.as_array().unwrap().iter().any(|a| a["label"] == label);
+    assert_eq!(list.as_array().unwrap().len(), apps::MAX_APPS);
+    assert!(has("job-3-199") && has("Shop / web"), "the new ones push out what is gone");
+}
+
+#[tokio::test]
+async fn disk_forecast() {
+    let hub = Hub::ready().await;
+    let (id, token) = hub.enroll().await;
+    hub.call("PATCH", &format!("/api/servers/{id}"), json!({ "name": "web-1" })).await;
+    hub.telegram();
+    let t0 = now() / 3600 * 3600;
+    let disk = |mount: &str, used| Disk { mount: mount.into(), fs: "ext4".into(), total: 1000, used };
+    let with = |disks: Vec<Disk>| Report { disks, ..sample(1.0, 1, 1) };
+    let grow = |from: f64, per_day: f64| {
+        let conn = hub.app.conn();
+        conn.execute("DELETE FROM samples_hourly", []).unwrap();
+        for h in 1..=120 {
+            let used = from - per_day * h as f64 / 24.0;
+            conn.execute("INSERT INTO samples_hourly VALUES (1, ?, 1, 1, ?, 1, 1)", rusqlite::params![t0 - h * 3600, used]).unwrap();
+        }
+        drop(conn);
+        db::maintain(&hub.app.db, t0).unwrap();
+    };
+    let days = async || hub.json("GET", "/api/servers", Value::Null).await[0]["disk_full_days"].clone();
+
+    hub.at(t0, &token, &with(vec![disk("/", 800)])).await;
+    assert_eq!(days().await, Value::Null);
+    grow(80.0, 4.0);
+    assert_eq!(days().await, 5.0);
+    hub.at(t0 + 10, &token, &with(vec![disk("/", 800)])).await;
+    assert_eq!(hub.messages(), ["web-1: disk will be full in about 5 days at the recent pace (80% used)."]);
+    grow(80.0, 2.3);
+    hub.at(t0 + 20, &token, &with(vec![disk("/", 800)])).await;
+    assert_eq!(hub.messages().len(), 1, "between 7 and 10 days it stays as it is");
+
+    // The disk alert takes over, without a word about the forecast.
+    hub.at(t0 + 30, &token, &with(vec![disk("/", 860)])).await;
+    assert_eq!(hub.messages()[1..], ["web-1: disk 86% used (limit 85%)."]);
+    assert_eq!(hub.json("GET", "/api/servers", Value::Null).await[0]["alerts"], json!(["disk"]));
+    grow(80.0, 4.0);
+    hub.at(t0 + 40, &token, &with(vec![disk("/", 860)])).await;
+    assert_eq!(hub.messages().len(), 2);
+    hub.at(t0 + 50, &token, &with(vec![disk("/", 820)])).await;
+    assert_eq!(hub.messages().len(), 4, "the disk alert ended and the forecast is back");
+    grow(80.0, 1.0);
+    hub.at(t0 + 60, &token, &with(vec![disk("/", 800)])).await;
+    assert_eq!(hub.messages()[4..], ["web-1: disk is no longer about to fill up (80% used)."]);
+
+    // Within a point the disks do not take turns; a clearly fuller one starts again.
+    hub.at(t0 + 70, &token, &with(vec![disk("/", 800), disk("/data", 805)])).await;
+    assert_eq!(days().await, 20.0);
+    hub.at(t0 + 80, &token, &with(vec![disk("/", 800), disk("/data", 830)])).await;
+    assert_eq!(days().await, Value::Null);
+    grow(80.0, 4.0);
+    assert_eq!(days().await, Value::Null, "those hours were about the other disk");
+}
+
+#[tokio::test]
+async fn disk_growth() {
+    let hub = Hub::ready().await;
+    let (id, token) = hub.enroll().await;
+    let path = |days: &str| format!("/api/servers/{id}/growth{days}");
+    let item = |name: &str, bytes| DiskItem { kind: DiskKind::Volume, name: name.into(), bytes, unused: false };
+    let folder = |name: &str, bytes| DiskItem { kind: DiskKind::Folder, ..item(name, bytes) };
+    let day = now() / db::DAY * db::DAY;
+    let scan = async |t: i64, items: Vec<DiskItem>| {
+        let r = Report { disk_usage: Some(DiskUsage { scanned_at: 0, items }), ..sample(1.0, 1, 1) };
+        hub.at(t, &token, &r).await;
+    };
+    let empty = json!({ "since": null, "items": [] });
+    assert_eq!(hub.json("GET", &path(""), Value::Null).await, empty);
+    scan(day - 10 * db::DAY, vec![item("a", 1), item("same", 5), item("gone", 70), folder("/left-the-top-20", 9)]).await;
+    assert_eq!(hub.json("GET", &path(""), Value::Null).await, empty, "nothing older yet");
+    scan(day - 2 * db::DAY, vec![item("a", 50), item("same", 5), item("gone", 70)]).await;
+    scan(day - 2 * db::DAY + 60, vec![item("a", 60), item("same", 5)]).await;
+    scan(day, vec![item("a", 100), item("same", 5), item("new", 20), folder("/entered-the-top-20", 9)]).await;
+    let week = hub.json("GET", &path("?days=7"), Value::Null).await;
+    let row = |name: &str, bytes: i64, change: i64, added: bool| json!({ "kind": "volume", "name": name, "bytes": bytes, "change": change, "added": added });
+    assert_eq!(week, json!({ "since": day - 10 * db::DAY, "items": [row("a", 100, 99, false), row("new", 20, 20, true), row("gone", 0, -70, false)] }));
+    let short = hub.json("GET", &path("?days=1"), Value::Null).await;
+    assert_eq!((&short["since"], &short["items"][0]["change"]), (&json!(day - 2 * db::DAY), &json!(50)), "the first scan of that day");
+    assert_eq!(hub.json("GET", &path("?days=30"), Value::Null).await["since"], day - 10 * db::DAY, "the oldest there is");
+    for days in ["?days=0", "?days=31", "?days=x"] {
+        assert_eq!(hub.call("GET", &path(days), Value::Null).await.status(), 400);
+    }
+    db::maintain(&hub.app.db, day + 25 * db::DAY).unwrap();
+    assert_eq!(hub.json("GET", &path("?days=30"), Value::Null).await["since"], day - 2 * db::DAY, "kept 30 days");
+    hub.at(day + 10, &token, &sample(1.0, 1, 90)).await;
+    assert_eq!(hub.call("DELETE", &format!("/api/servers/{id}"), Value::Null).await.status(), 204);
+    for table in ["disk_snapshots", "alerts", "apps", "over_limit", "latest_disk_usage"] {
+        let n: i64 = hub.app.conn().query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "{table}");
+    }
+}
+
+#[tokio::test]
+async fn webhook_is_a_channel_of_its_own() {
+    let hub = Hub::ready().await;
+    let (id, token) = hub.enroll().await;
+    hub.call("PATCH", &format!("/api/servers/{id}"), json!({ "name": "web-1" })).await;
+    assert_eq!(code(hub.call("POST", "/api/settings/test-webhook", Value::Null).await).await, "webhook_not_set");
+    for url in ["file:///etc/passwd", "hooks.test/x"] {
+        let res = hub.call("PUT", "/api/settings", json!({ "telegram_chat_id": "5", "ping_url": "", "webhook_url": url })).await;
+        assert_eq!(code(res).await, "invalid_webhook_url");
+    }
+    let (url, requests) = receiver(&["204 No Content", "302 Found", "500 Oops", "200 OK"]);
+    let settings = json!({ "telegram_token": "1:a", "telegram_chat_id": "5", "ping_url": "", "webhook_url": url });
+    let saved = hub.json("PUT", "/api/settings", settings).await;
+    assert_eq!(saved["webhook_set"], true);
+    assert!(!saved.to_string().contains("secret-path"));
+    assert_eq!(hub.json("PUT", "/api/settings", json!({ "telegram_chat_id": "5", "ping_url": "" })).await["webhook_set"], true);
+    assert_eq!(hub.call("POST", "/api/settings/test-webhook", Value::Null).await.status(), 204);
+    let redirected = hub.call("POST", "/api/settings/test-webhook", Value::Null).await;
+    assert_eq!(redirected.status(), 502);
+    assert!(!read(redirected).await.to_string().contains("secret-path"));
+
+    let t0 = now();
+    hub.at(t0, &token, &sample(1.0, 1, 90)).await;
+    let waiting = |channel: &str| {
+        let sql = "SELECT count(*) FROM outbox WHERE channel = ?";
+        hub.app.conn().query_row(sql, [channel], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    let drain = |t| notify::drain_outbox(&hub.app, "webhook", t).unwrap();
+    drain(t0);
+    assert_eq!((waiting("webhook"), waiting("telegram")), (1, 1), "the failed one waits");
+    drain(t0 + 10);
+    assert_eq!((waiting("webhook"), waiting("telegram")), (0, 1), "each channel on its own");
+    let seen = requests.join().unwrap();
+    assert!(seen[0].starts_with("POST /secret-path") && seen[0].contains(r#""event":"test""#), "{}", seen[0]);
+    let body: Value = serde_json::from_str(seen[3].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let expected = json!({
+        "event": "opened", "kind": "disk", "server": "web-1", "subject": null, "message": "web-1: disk 90% used (limit 85%).", "at": t0,
+    });
+    assert_eq!(body, expected);
+    assert_eq!(hub.json("PUT", "/api/settings", json!({ "telegram_chat_id": "5", "ping_url": "", "webhook_url": "" })).await["webhook_set"], false);
 }

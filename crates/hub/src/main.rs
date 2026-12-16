@@ -1,7 +1,10 @@
 //! The hub: takes reports from agents, keeps history, serves the web app and sends alerts.
+mod alerts;
 mod api;
+mod apps;
 mod auth;
 mod db;
+mod disk;
 mod monitor;
 mod notify;
 #[cfg(test)]
@@ -41,6 +44,9 @@ pub struct App {
     pub setup_code: String,
     pub started: i64,
     pub telegram_api: String,
+    /// The time the tests set; 0 is the real one.
+    #[cfg(test)]
+    pub clock: std::sync::atomic::AtomicI64,
 }
 
 pub type Shared = Arc<App>;
@@ -57,7 +63,17 @@ impl App {
             setup_code: auth::random_hex(8),
             started,
             telegram_api: "https://api.telegram.org".into(),
+            #[cfg(test)]
+            clock: Default::default(),
         }))
+    }
+
+    pub fn now(&self) -> i64 {
+        #[cfg(test)]
+        if let t @ 1.. = self.clock.load(std::sync::atomic::Ordering::Relaxed) {
+            return t;
+        }
+        now()
     }
 
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -184,7 +200,7 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Plain threads: both do blocking work, and a slow Telegram must not delay the offline check.
+/// Plain threads: all do blocking work, and neither a slow Telegram nor a slow webhook may delay anything else.
 fn spawn_background(app: &Shared) -> std::io::Result<()> {
     const TICK: Duration = Duration::from_secs(5);
     let log = |what: &str, r: Result<(), ApiError>| {
@@ -196,7 +212,7 @@ fn spawn_background(app: &Shared) -> std::io::Result<()> {
     thread::Builder::new().name("ticker".into()).spawn(move || {
         let mut maintained = 0;
         loop {
-            log("offline check", monitor::check_offline(&ticker, now()));
+            log("alerts", alerts::tick(&ticker, now()));
             if (now() - maintained).abs() >= 600 {
                 maintained = now();
                 log("rollup", db::maintain(&ticker.db, now()).map_err(Into::into));
@@ -204,11 +220,17 @@ fn spawn_background(app: &Shared) -> std::io::Result<()> {
             thread::sleep(TICK);
         }
     })?;
+    for channel in ["telegram", "webhook"] {
+        let sender = app.clone();
+        thread::Builder::new().name(channel.into()).spawn(move || loop {
+            log(channel, notify::drain_outbox(&sender, channel, now()));
+            thread::sleep(TICK);
+        })?;
+    }
     let sender = app.clone();
-    thread::Builder::new().name("sender".into()).spawn(move || {
+    thread::Builder::new().name("ping".into()).spawn(move || {
         let mut pinged = 0;
         loop {
-            log("telegram", notify::drain_outbox(&sender, now()));
             if (now() - pinged).abs() >= 60 {
                 pinged = now();
                 log("ping", notify::ping(&sender));

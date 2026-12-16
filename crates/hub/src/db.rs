@@ -6,7 +6,7 @@ pub const HOUR: i64 = 3600;
 pub const DAY: i64 = 24 * HOUR;
 
 /// One entry per `user_version`. Only ever append.
-const MIGRATIONS: &[&str] = &["
+pub const MIGRATIONS: &[&str] = &["
 CREATE TABLE admin (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   password_hash TEXT NOT NULL,
@@ -85,6 +85,76 @@ CREATE TABLE outbox (
   attempts INTEGER NOT NULL DEFAULT 0,
   next_at INTEGER NOT NULL
 );
+",
+"
+ALTER TABLE settings ADD COLUMN webhook_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE servers ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0;
+-- The fullest disk, since when, and the days until it is full at the recent pace.
+ALTER TABLE servers ADD COLUMN disk_mount TEXT;
+ALTER TABLE servers ADD COLUMN disk_since INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE servers ADD COLUMN disk_full_days REAL;
+-- Over a limit, but not yet for long enough to be an alert.
+CREATE TABLE over_limit (
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  since INTEGER NOT NULL,
+  PRIMARY KEY (server_id, kind)
+) WITHOUT ROWID;
+INSERT INTO over_limit (server_id, kind, since) SELECT server_id, kind, since FROM alerts WHERE open = 0;
+ALTER TABLE alerts RENAME TO alerts_v1;
+-- open_state and resolve_state: 0 waits to be told, 1 told, 2 will not be told.
+CREATE TABLE alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  subject TEXT,
+  message TEXT NOT NULL,
+  resolve_message TEXT NOT NULL DEFAULT '',
+  opened_at INTEGER NOT NULL,
+  resolved_at INTEGER,
+  muted INTEGER NOT NULL DEFAULT 0,
+  open_state INTEGER NOT NULL DEFAULT 0,
+  resolve_state INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX alerts_server ON alerts (server_id);
+CREATE INDEX alerts_open ON alerts (server_id, kind) WHERE resolved_at IS NULL;
+CREATE INDEX alerts_waiting ON alerts (id) WHERE (open_state = 0 OR (resolved_at IS NOT NULL AND resolve_state = 0));
+-- v0.1.0 told an opening at once, so these are told already, unless there was no Telegram.
+INSERT INTO alerts (server_id, kind, message, opened_at, open_state)
+SELECT a.server_id, a.kind,
+  s.name || ': ' || CASE a.kind WHEN 'offline' THEN 'offline' WHEN 'mem' THEN 'memory over the limit' ELSE a.kind || ' over the limit' END
+    || ' (opened before the update of Ronda).',
+  a.since + CASE a.kind WHEN 'cpu' THEN 600 WHEN 'mem' THEN 120 WHEN 'offline' THEN s.offline_secs ELSE 0 END,
+  (SELECT iif(telegram_token <> '' AND telegram_chat_id <> '', 1, 2) FROM settings)
+FROM alerts_v1 a JOIN servers s ON s.id = a.server_id WHERE a.open = 1;
+DROP TABLE alerts_v1;
+ALTER TABLE outbox RENAME COLUMN text TO event;
+ALTER TABLE outbox ADD COLUMN channel TEXT NOT NULL DEFAULT 'telegram';
+UPDATE outbox SET event = json_object('message', event);
+CREATE TABLE apps (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  label TEXT NOT NULL,
+  watched INTEGER,
+  last_seen INTEGER NOT NULL,
+  up_since INTEGER NOT NULL,
+  missing_secs INTEGER,
+  alert_id INTEGER REFERENCES alerts(id) ON DELETE SET NULL,
+  UNIQUE (server_id, key)
+);
+CREATE INDEX apps_alert ON apps (alert_id) WHERE alert_id IS NOT NULL;
+-- The first disk scan of each day.
+CREATE TABLE disk_snapshots (
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  day INTEGER NOT NULL,
+  json TEXT NOT NULL,
+  PRIMARY KEY (server_id, day)
+);
+INSERT INTO disk_snapshots (server_id, day, json)
+SELECT server_id, json_extract(json, '$.scanned_at') / 86400, json FROM latest_disk_usage;
 "];
 
 pub fn open(dir: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
@@ -118,7 +188,7 @@ fn ids(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<i64>> {
     conn.prepare_cached(sql)?.query_map([], |r| r.get(0))?.collect()
 }
 
-/// Recomputes hourly averages from the last stored hour on, then drops what is past retention.
+/// Recomputes hourly averages from the last stored hour on, drops what is past retention and renews the disk forecasts.
 /// `lock` is taken once per server, so reports are not held up for long.
 pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Result<()> {
     let servers = ids(&crate::lock(lock), "SELECT id FROM servers")?;
@@ -158,6 +228,13 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
              AND NOT EXISTS (SELECT 1 FROM group_samples_hourly WHERE group_id = groups.id)",
             [id],
         )?;
+        tx.execute("DELETE FROM alerts WHERE server_id = ? AND resolved_at IS NOT NULL AND opened_at < ?", params![id, now - 90 * DAY])?;
+        tx.execute("DELETE FROM disk_snapshots WHERE server_id = ? AND day < ?", params![id, now / DAY - 30])?;
+        tx.execute(
+            "DELETE FROM apps WHERE server_id = ? AND watched IS NOT 1 AND missing_secs IS NOT NULL AND last_seen < ?",
+            params![id, now - 7 * DAY],
+        )?;
+        crate::disk::refresh_forecast(&tx, id, now)?;
         tx.commit()?;
     }
     crate::lock(lock).execute("DELETE FROM sessions WHERE expires_at < ?", [now])?;

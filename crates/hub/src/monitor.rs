@@ -1,7 +1,7 @@
-//! Server state: ingesting reports, summaries and alerts.
-use crate::{api::ApiError, App};
+//! Server state: ingesting reports and summaries.
+use crate::{alerts, api::ApiError, apps, disk, App};
 use flate2::read::GzDecoder;
-use ronda_proto::{DiskKind, DiskUsage, Group, Report, PROTOCOL};
+use ronda_proto::{Group, Report, PROTOCOL};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, io::Read};
@@ -10,8 +10,7 @@ pub const MAX_INFLATED: u64 = 8 * 1024 * 1024;
 /// Largest integer a browser reads exactly.
 const MAX_INT: u64 = 1 << 53;
 const GROUP_SAMPLE_SECS: i64 = 60;
-/// An open alert resolves this many points below the limit, so a value on the limit sends no stream of messages.
-const RESOLVE_MARGIN: f64 = 2.0;
+pub const MAX_GROUPS: usize = 500;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Thresholds {
@@ -28,10 +27,16 @@ pub struct Server {
     pub last_seen: Option<i64>,
     groups_at: i64,
     pub thresholds: Thresholds,
+    /// The later of the server's own mute and the hub's. In the past when nothing is muted.
+    pub muted_until: i64,
+    pub disk_mount: Option<String>,
+    pub disk_since: i64,
+    pub disk_full_days: Option<f64>,
 }
 
 const SERVER_COLUMNS: &str =
-    "SELECT id, name, created_at, last_seen, groups_at, cpu_limit, mem_limit, disk_limit, offline_secs FROM servers";
+    "SELECT id, name, created_at, last_seen, groups_at, cpu_limit, mem_limit, disk_limit, offline_secs,
+       max(muted_until, (SELECT muted_until FROM settings)), disk_mount, disk_since, disk_full_days FROM servers";
 
 fn server_row(r: &Row) -> rusqlite::Result<Server> {
     Ok(Server {
@@ -41,6 +46,10 @@ fn server_row(r: &Row) -> rusqlite::Result<Server> {
         last_seen: r.get(3)?,
         groups_at: r.get(4)?,
         thresholds: Thresholds { cpu: r.get(5)?, mem: r.get(6)?, disk: r.get(7)?, offline_secs: r.get(8)? },
+        muted_until: r.get(9)?,
+        disk_mount: r.get(10)?,
+        disk_since: r.get(11)?,
+        disk_full_days: r.get(12)?,
     })
 }
 
@@ -62,17 +71,13 @@ pub fn server_by_token(conn: &Connection, hash: &[u8; 32]) -> Result<Server, Api
         .ok_or_else(|| ApiError::unauthorized("invalid_token", "The agent token is unknown or revoked. Run the install command from the hub again."))
 }
 
-fn stored<T: serde::de::DeserializeOwned>(conn: &Connection, sql: &str, id: i64) -> Result<Option<T>, ApiError> {
+pub fn stored<T: serde::de::DeserializeOwned>(conn: &Connection, sql: &str, id: i64) -> Result<Option<T>, ApiError> {
     let json: Option<String> = conn.prepare_cached(sql)?.query_row([id], |r| r.get(0)).optional()?;
     json.map(|j| serde_json::from_str(&j)).transpose().map_err(|e| ApiError::internal("stored report", e))
 }
 
 pub fn latest_report(conn: &Connection, id: i64) -> Result<Option<Report>, ApiError> {
     stored(conn, "SELECT json FROM latest_report WHERE server_id = ?", id)
-}
-
-pub fn latest_disk_usage(conn: &Connection, id: i64) -> Result<Option<DiskUsage>, ApiError> {
-    stored(conn, "SELECT json FROM latest_disk_usage WHERE server_id = ?", id)
 }
 
 // ---- summary
@@ -100,12 +105,19 @@ pub struct Summary {
     disk_total: Option<u64>,
     top: Option<Top>,
     pub alerts: Vec<String>,
+    apps_down: Vec<String>,
+    disk_full_days: Option<f64>,
+    muted_until: Option<i64>,
     pub thresholds: Thresholds,
 }
 
-pub fn summary(conn: &Connection, server: Server, report: Option<&Report>) -> Result<Summary, ApiError> {
+pub fn summary(conn: &Connection, server: Server, report: Option<&Report>, now: i64) -> Result<Summary, ApiError> {
     let alerts: Vec<String> = conn
-        .prepare_cached("SELECT kind FROM alerts WHERE server_id = ? AND open = 1 ORDER BY kind")?
+        .prepare_cached("SELECT DISTINCT kind FROM alerts WHERE server_id = ? AND resolved_at IS NULL ORDER BY kind")?
+        .query_map([server.id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let apps_down: Vec<String> = conn
+        .prepare_cached("SELECT subject FROM alerts WHERE server_id = ? AND kind = 'app' AND resolved_at IS NULL ORDER BY subject")?
         .query_map([server.id], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     // Offline is exactly the open alert, so the status, the event and the message never disagree.
@@ -132,13 +144,16 @@ pub fn summary(conn: &Connection, server: Server, report: Option<&Report>) -> Re
             .and_then(|r| r.groups.iter().max_by_key(|g| g.mem_bytes))
             .map(|g| Top { name: label(g).into(), cpu_pct: g.cpu_pct, mem_bytes: g.mem_bytes }),
         alerts,
+        apps_down,
+        disk_full_days: server.disk_full_days,
+        muted_until: Some(server.muted_until).filter(|t| *t > now),
         thresholds: server.thresholds,
     })
 }
 
-pub fn load_summary(conn: &Connection, server: Server) -> Result<Summary, ApiError> {
+pub fn load_summary(conn: &Connection, server: Server, now: i64) -> Result<Summary, ApiError> {
     let report = latest_report(conn, server.id)?;
-    summary(conn, server, report.as_ref())
+    summary(conn, server, report.as_ref(), now)
 }
 
 fn older(version: &str, than: &str) -> bool {
@@ -147,15 +162,15 @@ fn older(version: &str, than: &str) -> bool {
 }
 
 /// Coolify container names carry a random suffix; the app name is the one people know.
-fn label(g: &Group) -> &str {
+pub fn label(g: &Group) -> &str {
     g.app.as_deref().unwrap_or(&g.name)
 }
 
-fn pct(used: u64, total: u64) -> f64 {
+pub fn pct(used: u64, total: u64) -> f64 {
     if total == 0 { 0.0 } else { (used as f64 / total as f64 * 100.0).min(100.0) }
 }
 
-fn fullest_disk(r: &Report) -> Option<&ronda_proto::Disk> {
+pub fn fullest_disk(r: &Report) -> Option<&ronda_proto::Disk> {
     r.disks.iter().max_by(|a, b| pct(a.used, a.total).total_cmp(&pct(b.used, b.total)))
 }
 
@@ -182,7 +197,7 @@ fn clean(r: &mut Report) -> Result<(), ApiError> {
     if r.v == 0 || r.v > PROTOCOL {
         return Err(ApiError::bad("unsupported_protocol", "The agent is newer than the hub. Update the hub."));
     }
-    r.groups.truncate(500);
+    r.groups.truncate(MAX_GROUPS);
     r.procs.truncate(100);
     r.disks.truncate(64);
     let floats = [&mut r.cpu_pct]
@@ -236,10 +251,12 @@ pub fn ingest(app: &App, token_hash: &[u8; 32], mut report: Report, now: i64) ->
     let id = server.id;
     if let Some(mut usage) = report.disk_usage.take() {
         usage.scanned_at = now;
-        tx.prepare_cached("INSERT OR REPLACE INTO latest_disk_usage VALUES (?, ?)")?.execute(params![id, to_json(&usage)?])?;
+        disk::save(&tx, id, &usage)?;
     }
     tx.prepare_cached("INSERT OR REPLACE INTO latest_report VALUES (?, ?)")?.execute(params![id, to_json(&report)?])?;
-    let disk = fullest_disk(&report).map_or(0.0, |d| pct(d.used, d.total));
+    let fullest = fullest_disk(&report);
+    disk::track(&mut server, &report, fullest, now);
+    let disk = fullest.map_or(0.0, |d| pct(d.used, d.total));
     tx.prepare_cached("INSERT OR REPLACE INTO samples (server_id, t, cpu, mem, disk, rx, tx) VALUES (?, ?, ?, ?, ?, ?, ?)")?.execute(
         params![id, now, report.cpu_pct, pct(report.mem_used, report.mem_total), disk, report.net_rx_bps as f64, report.net_tx_bps as f64],
     )?;
@@ -258,131 +275,34 @@ pub fn ingest(app: &App, token_hash: &[u8; 32], mut report: Report, now: i64) ->
                 .execute(params![group, now, g.cpu_pct, g.mem_bytes as f64])?;
         }
     }
-    if server.last_seen.is_some_and(|seen| now - seen > server.thresholds.offline_secs) {
+    let mut fresh = server.last_seen.is_none_or(|seen| now - seen > server.thresholds.offline_secs);
+    if let Some(offline) = alerts::find_open(&tx, id, "offline")? {
+        fresh = true;
+        let away = alerts::duration(now - server.last_seen.unwrap_or(now));
+        alerts::resolve(&tx, offline, &format!("{}: online again after {away}.", server.name), now)?;
+    }
+    if fresh {
         // Nothing was measured in the gap, so "over the limit for 10 minutes" starts again.
-        tx.prepare_cached("DELETE FROM alerts WHERE server_id = ? AND open = 0")?.execute([id])?;
+        tx.prepare_cached("DELETE FROM over_limit WHERE server_id = ?")?.execute([id])?;
     }
-    let offline_since: Option<i64> = tx
-        .prepare_cached("DELETE FROM alerts WHERE server_id = ? AND kind = 'offline' RETURNING since")?
-        .query_row([id], |r| r.get(0))
-        .optional()?;
-    if let Some(since) = offline_since {
-        notify(&tx, now, format!("{}: online again after {}.", server.name, duration(now - since)))?;
-    }
-    evaluate(&tx, &server, &report, now, RESOLVE_MARGIN)?;
+    alerts::evaluate(&tx, &server, &report, now, alerts::RESOLVE_MARGIN)?;
+    apps::update(&tx, &server, &report, now, fresh)?;
+    alerts::announce(&tx, now)?;
     server.last_seen = Some(now);
-    tx.prepare_cached("UPDATE servers SET last_seen = ?, groups_at = ? WHERE id = ?")?.execute(params![now, server.groups_at, id])?;
-    let summary = summary(&tx, server, Some(&report))?;
+    tx.prepare_cached("UPDATE servers SET last_seen = ?, groups_at = ?, disk_mount = ?, disk_since = ?, disk_full_days = ? WHERE id = ?")?
+        .execute(params![now, server.groups_at, server.disk_mount, server.disk_since, server.disk_full_days, id])?;
+    let summary = summary(&tx, server, Some(&report), now)?;
     tx.commit()?;
     app.publish(&summary);
     Ok(())
 }
 
-fn to_json(value: &impl Serialize) -> Result<String, ApiError> {
+pub fn to_json(value: &impl Serialize) -> Result<String, ApiError> {
     serde_json::to_string(value).map_err(|e| ApiError::internal("encode", e))
 }
 
-// ---- alerts
-
-/// Opens and resolves the cpu, mem and disk alerts of one server.
-pub fn evaluate(conn: &Connection, server: &Server, report: &Report, now: i64, margin: f64) -> Result<(), ApiError> {
-    let t = &server.thresholds;
-    let disk = fullest_disk(report).map_or(0.0, |d| pct(d.used, d.total));
-    for (kind, title, value, limit, hold) in [
-        ("cpu", "cpu", f64::from(report.cpu_pct), t.cpu, 600),
-        ("mem", "memory", pct(report.mem_used, report.mem_total), t.mem, 120),
-        ("disk", "disk", disk, t.disk, 0),
-    ] {
-        let state: Option<(i64, bool)> = conn
-            .prepare_cached("SELECT since, open FROM alerts WHERE server_id = ? AND kind = ?")?
-            .query_row(params![server.id, kind], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let open = matches!(state, Some((_, true)));
-        if value >= limit {
-            let since = state.map_or(now, |s| s.0);
-            let opens = !open && now - since >= hold;
-            if state.is_none() || opens {
-                conn.prepare_cached("INSERT OR REPLACE INTO alerts (server_id, kind, since, open) VALUES (?, ?, ?, ?)")?
-                    .execute(params![server.id, kind, since, opens])?;
-            }
-            if opens {
-                let held = if hold > 0 { format!(" for {}", duration(hold)) } else { String::new() };
-                let largest = largest(conn, server.id, kind, report)?.map(|l| format!(" Largest: {l}")).unwrap_or_default();
-                notify(conn, now, format!("{}: {title} {value:.0}% used{held} (limit {limit}%).{largest}", server.name))?;
-            }
-        } else if state.is_some() && !(open && value >= limit - margin) {
-            conn.prepare_cached("DELETE FROM alerts WHERE server_id = ? AND kind = ?")?.execute(params![server.id, kind])?;
-            if open {
-                notify(conn, now, format!("{}: {title} is back to {value:.0}% (limit {limit}%).", server.name))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn largest(conn: &Connection, id: i64, kind: &str, report: &Report) -> Result<Option<String>, ApiError> {
-    Ok(match kind {
-        "cpu" => report.groups.iter().max_by(|a, b| a.cpu_pct.total_cmp(&b.cpu_pct)).map(|g| format!("{} {:.0}%", label(g), g.cpu_pct)),
-        "mem" => report.groups.iter().max_by_key(|g| g.mem_bytes).map(|g| format!("{} {}", label(g), size(g.mem_bytes))),
-        _ => latest_disk_usage(conn, id)?.and_then(|u| u.items.into_iter().max_by_key(|i| i.bytes)).map(|i| {
-            let kind = match i.kind {
-                DiskKind::BuildCache => return format!("build cache {}", size(i.bytes)),
-                DiskKind::Image => "image",
-                DiskKind::Volume => "volume",
-                DiskKind::Container => "container",
-                DiskKind::Log => "log",
-                DiskKind::Folder => "folder",
-            };
-            format!("{} {kind} {}", i.name, size(i.bytes))
-        }),
-    })
-}
-
-/// Opens the offline alert of servers that stopped reporting. `started` is when this hub came up:
-/// agents could not report before it, so they get the full time from then on.
-pub fn check_offline(app: &App, now: i64) -> Result<(), ApiError> {
-    let mut conn = app.conn();
-    let tx = conn.transaction()?;
-    let mut changed = Vec::new();
-    for server in servers(&tx)? {
-        let Some(seen) = server.last_seen else { continue };
-        if now - seen.max(app.started) < server.thresholds.offline_secs {
-            continue;
-        }
-        let opened = tx
-            .prepare_cached("INSERT OR IGNORE INTO alerts (server_id, kind, since, open) VALUES (?, 'offline', ?, 1)")?
-            .execute(params![server.id, seen])?;
-        if opened > 0 {
-            notify(&tx, now, format!("{}: offline, no report for {}.", server.name, duration(now - seen)))?;
-            changed.push(load_summary(&tx, server)?);
-        }
-    }
-    tx.commit()?;
-    changed.iter().for_each(|s| app.publish(s));
-    Ok(())
-}
-
-/// Queues a Telegram message, when Telegram is set up.
-fn notify(conn: &Connection, now: i64, text: String) -> rusqlite::Result<()> {
-    conn.prepare_cached(
-        "INSERT INTO outbox (text, next_at) SELECT ?, ? FROM settings WHERE telegram_token <> '' AND telegram_chat_id <> ''",
-    )?
-    .execute(params![text, now])?;
-    Ok(())
-}
-
-fn duration(secs: i64) -> String {
-    let (n, unit) = match secs {
-        s if s < 120 => (s, "second"),
-        s if s < 7200 => (s / 60, "minute"),
-        s if s < 172_800 => (secs / 3600, "hour"),
-        _ => (secs / 86_400, "day"),
-    };
-    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
-}
-
 /// 1 KB is 1024 bytes, like the web app, `free -h` and `docker stats`.
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     match bytes as f64 / MB {
         mb if mb >= 1024.0 => format!("{:.1} GB", mb / 1024.0),

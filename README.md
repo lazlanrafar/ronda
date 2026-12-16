@@ -7,7 +7,8 @@ A light monitor for your Linux servers. It shows how much CPU, RAM and SSD is le
 - One hub, one small agent per server. Adding a server is one command.
 - Usage per Coolify project and app, container, systemd service and process.
 - What fills the SSD: images, volumes, build cache, logs and folders.
-- 30 days of history and Telegram alerts.
+- Which of those grew this week, and when the SSD will be full at that pace.
+- 30 days of history. Alerts to Telegram, Discord, Slack or any webhook, also when a Coolify app stops.
 
 The agent took about 2 MB of RAM and 0.24% of one core in our test (arm64, 10 containers, a report every 10 seconds).
 
@@ -55,7 +56,15 @@ Open the server menu, choose **Add server** and run the command it shows on that
 
 ## Alerts
 
-Ronda sends one message when an alert opens and one when it ends. The limits are 90% CPU for 10 minutes, 90% RAM for 2 minutes, 85% SSD and 2 minutes offline. Change them per server under **Server settings**.
+Ronda sends one message when an alert opens and one when it ends. The limits are 90% CPU for 10 minutes, 90% RAM for 2 minutes, 85% SSD and 2 minutes offline. Change them per server under **Server settings**. It also warns when the SSD will be full within 7 days.
+
+**Apps that stop.** Coolify apps are watched by themselves after 30 minutes. Ronda tells you when one is gone for 5 minutes, so a normal deploy stays silent. Turn watching on or off per app, container or service under **Apps and processes**.
+
+**Maintenance.** Mute one server or all of them for a while. Alerts are still logged, and those still open are sent when the mute ends.
+
+**Discord, Slack and others.** Enter a webhook address under **Hub settings**. Discord and Slack addresses work as they are, others get JSON ([format](docs/contract.md#rules)).
+
+**Telegram:**
 
 1. In Telegram, send `/newbot` to @BotFather and copy the token.
 2. Send any message to your new bot.
@@ -71,6 +80,8 @@ When the hub's own server goes down, its alerts stop too. Create a check at a se
 | Hub in Docker | pull the new image and start it again | remove the container and the volume |
 | Hub without Docker | run `install-hub.sh` again, without options | the same script with `--uninstall`; data stays in `/var/lib/ronda` |
 | Agent | run `install.sh` from the hub again, without options | the same script with `--uninstall`, then delete the server in the hub |
+
+Back up the hub's data before you update it: an older hub cannot open the data of a newer one. Stop the hub, then copy the volume or `/var/lib/ronda`.
 
 Update the hub first. It marks agents that are behind. The agent script is at `https://ronda.example.com/install.sh`:
 
