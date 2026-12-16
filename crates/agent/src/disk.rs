@@ -14,8 +14,8 @@ use std::{
 const TOP_FOLDERS: usize = 20;
 /// Deeper folders count toward their ancestor at this depth, which bounds memory.
 const MAX_DEPTH: usize = 5;
-/// The last two are reported as Docker and log items.
-const SKIP: [&str; 6] = ["/proc", "/sys", "/dev", "/run", "/var/lib/docker", "/var/log"];
+/// The last three are reported as Docker and log items; newer Docker keeps its images in containerd.
+const SKIP: [&str; 7] = ["/proc", "/sys", "/dev", "/run", "/var/lib/docker", "/var/lib/containerd", "/var/log"];
 
 pub fn start() -> Option<Receiver<DiskUsage>> {
     let (tx, rx) = channel();
