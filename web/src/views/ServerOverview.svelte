@@ -51,8 +51,8 @@
       aria-pressed={metric === m.key}
       onclick={() => pick(m.key)}
     >
-      <span class="hatch grid h-36 w-full place-items-center border-b">
-        <span class="bg-card rounded-full p-1"><Ring value={m.share?.used ?? null} limit={m.limit} tone={m.tone} class="size-24 text-base" /></span>
+      <span class="grid h-36 w-full place-items-center border-b">
+        <Ring value={m.share?.used ?? null} limit={m.limit} tone={m.tone} class="size-24 text-base" />
       </span>
       <span class="grid w-full gap-0.5 px-2 pb-3">
         <span class="font-semibold">{m.label}</span>
@@ -68,8 +68,8 @@
     aria-pressed={metric === 'net'}
     onclick={() => pick('net')}
   >
-    <span class="hatch grid h-36 w-full place-items-center border-b">
-      <span class="bg-card grid gap-1 border px-3 py-2 text-sm font-semibold"><span>{rate(report.net_rx_bps)} in</span><span>{rate(report.net_tx_bps)} out</span></span>
+    <span class="grid h-36 w-full place-items-center border-b">
+      <span class="grid gap-1 text-sm font-semibold"><span>{rate(report.net_rx_bps)} in</span><span>{rate(report.net_tx_bps)} out</span></span>
     </span>
     <span class="grid w-full gap-0.5 px-2 pb-3"><span class="font-semibold">Network</span><span class="text-muted-ink">right now</span></span>
   </button>
