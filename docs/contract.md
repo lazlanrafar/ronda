@@ -29,35 +29,66 @@ The response carries no instructions.
 | Method and path | Body | Result |
 |---|---|---|
 | `GET /api/me` (no login) | | `Me` |
-| `POST /api/setup` (once) | `{setup_code, password}` | 204 and a session; the code is printed in the hub log |
-| `POST /api/login` | `{password, code?}` | 204; 401 `totp_required` when the password is right and a code is missing |
+| `POST /api/setup` (no login, while there is no user) | `{username, email?, password}` | 204 and a session as the first admin; 409 `already_set_up` |
+| `POST /api/login` (no login) | `{login, password, code?}`, login is a username or an email | 204; 401 `invalid_login`, or `totp_required` when the password is right and a code is missing |
+| `POST /api/link/check` (no login) | `{token}` | `LinkInfo`; 400 `invalid_link` when it is wrong, used or expired |
+| `POST /api/link/accept` (no login) | `{token, username?, email?, password}` | 204 and a session; a reset link ignores username and email |
+| `PATCH /api/me` | `{username, email}`, an empty email clears it | 204; 409 `username_taken`, `email_taken` |
+| `POST /api/me/password` | `{current, password}` | 204; every other session of this user ends; 400 `invalid_password` |
 | `POST /api/logout` | | 204 |
 | `POST /api/totp/start` | | `{secret, otpauth_url}` |
 | `POST /api/totp/enable` | `{code}` | 204 |
 | `POST /api/totp/disable` | `{password, code}` | 204 |
 | `GET /api/servers` | | `ServerSummary[]` |
-| `POST /api/servers` | `{name}` | `Enrolled` (the token is shown once, inside the command) |
+| `POST /api/servers` (admin) | `{name}` | `Enrolled` (the token is shown once, inside the command) |
 | `GET /api/servers/{id}` | | `ServerDetail` |
-| `PATCH /api/servers/{id}` | `{name?, thresholds?}` | `ServerSummary` |
-| `DELETE /api/servers/{id}` | | 204 |
-| `POST /api/servers/{id}/rotate` | | `Enrolled`; the old token stops working |
+| `PATCH /api/servers/{id}` (admin) | `{name?, thresholds?}` | `ServerSummary` |
+| `DELETE /api/servers/{id}` (admin) | | 204 |
+| `POST /api/servers/{id}/rotate` (admin) | | `Enrolled`; the old token stops working |
 | `GET /api/servers/{id}/history?range=24h` | | `Point[]` |
 | `GET /api/servers/{id}/history?range=24h&group=NAME` | | `GroupPoint[]` |
 | `GET /api/servers/{id}/apps` | | `WatchedApp[]`, down first, then by label |
-| `PUT /api/servers/{id}/apps` | `{key, watched}` | `WatchedApp[]` |
+| `PUT /api/servers/{id}/apps` (admin) | `{key, watched}` | `WatchedApp[]` |
 | `GET /api/servers/{id}/growth?days=7` | days 1 to 30 | `Growth` |
-| `POST /api/servers/{id}/mute` | `{minutes}`, 0 to 10080; 0 ends it | `ServerSummary` |
+| `POST /api/servers/{id}/mute` (admin) | `{minutes}`, 0 to 10080; 0 ends it | `ServerSummary` |
 | `GET /api/alerts?server=ID&before=N&limit=50` | all optional, limit at most 200 | `AlertPage`, newest first |
-| `GET /api/settings` | | `Settings` |
-| `PUT /api/settings` | `{telegram_token?, webhook_url?, telegram_chat_id, ping_url}`; an omitted token or webhook is kept, an empty one clears it | `Settings` |
-| `POST /api/settings/test-telegram`, `POST /api/settings/test-webhook` | | 204 |
-| `POST /api/mute` | `{minutes}` as above, for every server | `Settings` |
+| `GET /api/settings` (admin) | | `Settings` |
+| `PUT /api/settings` (admin) | `{telegram_token?, webhook_url?, telegram_chat_id, ping_url}`; an omitted token or webhook is kept, an empty one clears it | `Settings` |
+| `POST /api/settings/test-telegram`, `POST /api/settings/test-webhook` (admin) | | 204 |
+| `POST /api/mute` (admin) | `{minutes}` as above, for every server | `Settings` |
+| `GET /api/users` (admin) | | `User[]`, by username |
+| `POST /api/users` (admin) | `{username, role, group_ids, server_ids}` | `Invited`; the link is shown once and works once, for 7 days; 409 `username_taken` |
+| `PATCH /api/users/{id}` (admin) | `{role?, group_ids?, server_ids?}` | `User`; 409 `last_admin` |
+| `DELETE /api/users/{id}` (admin) | | 204; 409 `last_admin` |
+| `POST /api/users/{id}/link` (admin) | | `Invited`; a new invitation (7 days), or for an active user a password reset (24 hours). Older links of the user stop working |
+| `GET /api/groups` (admin) | | `ServerGroup[]`, by name |
+| `POST /api/groups` (admin) | `{name, server_ids}` | `ServerGroup`; 409 `name_taken` |
+| `PATCH /api/groups/{id}` (admin) | `{name?, server_ids?}` | `ServerGroup` |
+| `DELETE /api/groups/{id}` (admin) | | 204; its servers stay, its users lose them |
 | `GET /api/events?server=` | | SSE. Event `server`, data `ServerSummary`, on every report and status change. Event `live`, data `Live`, every second per server with a live channel; it holds the report for the server in the query |
 
 Any other path serves the web app (`index.html` for unknown paths outside `/api`).
 
+```ts
+type Role = 'admin' | 'viewer'
+type Me = { setup_required: boolean; authenticated: boolean; totp_enabled: boolean; version: string
+  user: { id: string; username: string; email: string | null; role: Role } | null } // null before login
+type LinkInfo = { kind: 'invite' | 'reset'; username: string; email: string | null }
+type User = { id: string; username: string; email: string | null; role: Role; status: 'invited' | 'active'; totp_enabled: boolean
+  group_ids: string[]; server_ids: string[] // given directly, without those of the groups
+  link_expires_at: number | null }          // of an unused link
+type Invited = { user: User; link: string } // https://hub/welcome#TOKEN
+type ServerGroup = { id: string; name: string; server_ids: string[]; user_ids: string[] }
+```
+
 ## Rules
 
+- Users: an admin sees and changes everything. A viewer reads the servers given to them directly or through a group; every other server answers 404 as if it did not exist, and never shows up in a list, the alert log or the events. Paths marked (admin) answer 403 `admin_only` to a viewer. New paths are for admins unless they are put among the viewer paths.
+- The first visitor of a new hub becomes the first admin. There is always at least one active admin.
+- Username: 2 to 32 of a-z, 0-9, dot, dash and underscore, stored in lower case, so it can never look like an email. Email: optional, at most 254 characters, unique, compared without case.
+- Links hold a random 256-bit token behind the `#`, so it reaches no log. Only its hash is stored. Accepting a reset link ends every session of the user and turns two-step login off.
+- When an admin is deleted, made a viewer or gets a new password by link or command, every open link of the hub ends: that admin could hold one. Make new ones.
+- When the role, the access or a group of a viewer changes, their event streams end at once. After every reconnect the browser loads `/api/me` and `/api/servers` again.
 - Samples: machine totals every 10 s, groups every 60 s, both kept 24 h; hourly averages kept 30 d.
 - Default thresholds: cpu 90 (for 10 minutes), mem 90 (for 2 minutes), disk 85, offline_secs 120. One Telegram message when an alert opens and one when it resolves; the message names the largest user.
 - App down: a Coolify app (key `project/app`, so a new container after a deploy is the same app) is watched by itself once it has been seen for 30 minutes. Other containers and services are watched only when turned on. A watched app missing from reports for 5 minutes opens one `app` alert and resolves when it is back. Time without reports does not count, nor do reports with a container Docker has not named yet (12 hex characters). Apps that go down in the same check share one message. An unwatched app not seen for 7 days is forgotten; turning watching off resolves its alert silently.
@@ -65,7 +96,7 @@ Any other path serves the web app (`index.html` for unknown paths outside `/api`
 - Alert log: every alert, kept 90 days. Mute holds messages back, not the log. When a mute ends, alerts that are still open are sent; those that opened and ended inside it never are.
 - Growth: the first scan of each day is kept for 30 days and compared with the newest scan. Unchanged items are left out, and so are folders found in only one of the two: agents send only their largest.
 - Messages go to Telegram and to the webhook, each with its own retries. The webhook body is `{"content", "allowed_mentions": {"parse": []}}` for Discord, `{"text"}` for Slack, else `{"event": "opened" | "resolved" | "test", "kind", "server", "subject", "message", "at"}`. It must be http(s), gets no redirects and 10 s.
-- Failed logins: 10 in 15 minutes per address, 100 in total. A browser that logged in before (cookie `ronda_device`, one year, void after a password reset) is counted on its own, so strangers cannot lock the admin out. Restarting the hub clears the counts.
+- Failed logins: 10 in 15 minutes per address, 100 in total. A browser that logged in before (cookie `ronda_device`, one year, void after a password reset) is counted on its own when it logs in as the same user, so strangers cannot lock anyone out and a viewer cannot use it to guess the password of somebody else. During an attack a new browser may have to wait 15 minutes; invitations and reset links work all the time. A wrong username and a wrong password give the same answer in the same time. Restarting the hub clears the counts.
 - Hub environment: `RONDA_LISTEN` (0.0.0.0:8090), `RONDA_DATA_DIR` (./data), `RONDA_PUBLIC_URL` (required for the install command), `RONDA_AGENT_DIR`.
 - Agent environment (`/etc/ronda/agent.env`, mode 0600): `RONDA_HUB`, `RONDA_TOKEN`, `RONDA_INTERVAL` (10), `RONDA_DISK_SCAN_HOURS` (6).
 - https is required for `RONDA_HUB` unless the host is loopback or `RONDA_ALLOW_HTTP=1`.

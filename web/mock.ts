@@ -1,17 +1,36 @@
 // Fake hub for UI work: `bun mock.ts`, then `bun run dev`, or open http://127.0.0.1:8099 for the built app.
 // PORT changes the port; then start the dev server with HUB=http://127.0.0.1:PORT.
 // MANY=1 adds nine servers, EMPTY=1 has none.
-// Start with SETUP=1 to see the first run. Any setup code works. Login: password "mock-password", code 123456 once TOTP is on.
+// SETUP=1 shows the first run, LOGIN=1 starts logged out, ROLE=viewer starts as a viewer.
+// Login: "admin", "viewer" or "empty" (a viewer without servers), password "mock-password", code 123456 once two-step login is on.
+// Unused links: /welcome#mock-link (invitation) and /welcome#mock-reset (password reset).
 import { join, normalize } from 'node:path'
-import type { AlertEvent, AlertKind, DiskItem, Group, Growth, Report, ServerDetail, ServerSummary, Settings, WatchedApp } from './src/types'
+import { visible } from './src/access'
+import type { AlertEvent, AlertKind, DiskItem, Group, Growth, Report, ServerDetail, ServerGroup, ServerSummary, Settings, User, WatchedApp } from './src/types'
 
 const GB = 1024 ** 3
 const MB = 1024 ** 2
 const now = () => Math.floor(Date.now() / 1000)
 const thresholds = { cpu: 90, mem: 90, disk: 85, offline_secs: 120 }
 let setup = !!process.env.SETUP
-let loggedIn = !setup && !process.env.LOGIN
-let totp = false
+const account = (id: string, username: string, over: Partial<User> = {}): User => ({ id, username, email: null, role: 'viewer', status: 'active', totp_enabled: false, group_ids: [], server_ids: [], link_expires_at: null, ...over })
+let users: User[] = setup ? [] : [
+  account('usr_admin', 'admin', { role: 'admin', email: 'admin@example.com' }),
+  account('usr_viewer', 'viewer', { email: 'viewer@example.com', group_ids: ['grp_shop'], server_ids: ['srv_c'] }),
+  account('usr_empty', 'empty'),
+  account('usr_new', 'new-person', { status: 'invited', group_ids: ['grp_shop'], link_expires_at: now() + 6 * 86400 }),
+  account('usr_late', 'late-person', { status: 'invited', link_expires_at: now() - 3600 }),
+]
+let serverGroups: Omit<ServerGroup, 'user_ids'>[] = setup ? [] : [{ id: 'grp_shop', name: 'Shop', server_ids: ['srv_a', 'srv_b'] }, { id: 'grp_spare', name: 'Spare', server_ids: [] }]
+const links = new Map([['mock-link', 'usr_new'], ['mock-reset', 'usr_viewer']])
+const passwords = new Map<string, string>()
+const passwordOf = (u: User) => passwords.get(u.id) ?? 'mock-password'
+// One session for every browser: this is a mock.
+let meId: string | null = setup || process.env.LOGIN ? null : process.env.ROLE === 'viewer' ? 'usr_viewer' : 'usr_admin'
+const me = () => users.find((u) => u.id === meId)
+const groupList = (): ServerGroup[] => serverGroups.map((x) => ({ ...x, user_ids: users.filter((u) => u.group_ids.includes(x.id)).map((u) => u.id) })).sort((a, b) => a.name.localeCompare(b.name))
+const sees = (id: string) => me()?.role === 'admin' || (!!me() && visible(me()!, groupList()).has(id))
+const randomId = (prefix: string) => `${prefix}_${Math.random().toString(36).slice(2, 8)}`
 let settings: Settings = { telegram_token_set: false, telegram_chat_id: '', ping_url: '', webhook_set: false, muted_until: null }
 
 const g = (kind: Group['kind'], name: string, cpu_pct: number, mb: number, project?: string, app?: string): Group =>
@@ -30,7 +49,7 @@ const items = [
   d('build_cache', 'build cache', 24.8, true), d('log', '/var/log/journal', 3.9), d('container', 'api-k8s0c4w', 0.3), d('folder', '/data/coolify/backups', 18.4), d('folder', '/home', 2.2),
 ]
 const summary = (id: string, name: string, over: Partial<ServerSummary>): ServerSummary => ({
-  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '0.3.0', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
+  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '0.4.0', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
   disk_used: 74 * GB, disk_total: 193 * GB, top: { name: 'Shop / api', cpu_pct: 12.4, mem_bytes: 1420 * MB }, alerts: [], apps_down: [], disk_full_days: null, muted_until: null, thresholds: { ...thresholds }, ...over,
 })
 const empty = { cpu_pct: null, mem_used: null, mem_total: null, disk_used: null, disk_total: null, top: null, agent_version: null, last_seen: null }
@@ -91,7 +110,7 @@ function history(range: string, group: boolean, seed: number) {
 }
 
 const listeners = new Map<ReadableStreamDefaultController, string | null>()
-const emit = (s: ServerSummary) => listeners.forEach((_, c) => c.enqueue(`event: server\ndata: ${JSON.stringify(s)}\n\n`))
+const emit = (s: ServerSummary) => sees(s.id) && listeners.forEach((_, c) => c.enqueue(`event: server\ndata: ${JSON.stringify(s)}\n\n`))
 setInterval(() => {
   for (const s of servers) {
     if (s.status === 'pending' && now() - s.created_at > 8) Object.assign(s, summary(s.id, s.name, { created_at: s.created_at }))
@@ -103,7 +122,7 @@ setInterval(() => {
 }, 10_000)
 setInterval(() => {
   for (const s of servers) {
-    if (s.status !== 'online') continue
+    if (s.status !== 'online' || !sees(s.id)) continue
     const { id, mem_used, mem_total, disk_used, disk_total, top } = s
     const cpu_pct = Math.min(99, Math.max(2, s.cpu_pct! + (Math.random() - 0.5) * 6))
     const live = { id, cpu_pct, mem_used, mem_total, disk_used, disk_total, top }
@@ -114,26 +133,124 @@ setInterval(() => {
 
 const fail = (status: number, code: string, message: string) => Response.json({ error: { code, message } }, { status })
 const none = () => new Response(null, { status: 204 })
+/** Ends the event streams, as the hub does when somebody's access changes. */
+const kick = () => {
+  for (const c of listeners.keys()) c.close()
+  listeners.clear()
+}
+const taken = () => fail(409, 'username_taken', 'This username is taken. Choose another one.')
+const badName = (name: unknown) => !/^[a-z0-9._-]{2,32}$/.test(String(name))
+const invalidName = () => fail(400, 'invalid_username', 'A username has 2 to 32 letters, numbers, dots, dashes or underscores.')
+const shortPassword = (p: unknown) => String(p ?? '').length < 10
+const weak = () => fail(400, 'invalid_password', 'The password needs at least 10 characters.')
+const lastAdmin = (u: User) => u.role === 'admin' && users.filter((x) => x.role === 'admin' && x.status === 'active').length < 2
+const invited = (u: User) => {
+  for (const [token, id] of links) if (id === u.id) links.delete(token)
+  const token = randomId('mock')
+  links.set(token, u.id)
+  u.link_expires_at = now() + (u.status === 'invited' ? 7 : 1) * 86400
+  return Response.json({ user: u, link: `http://127.0.0.1:${process.env.LINK_PORT ?? process.env.PORT ?? 8099}/welcome#${token}` })
+}
+
+function usersRoute(req: Request, url: URL, body: any): Response | null {
+  const [, kind, id, sub] = url.pathname.match(/^\/api\/(users|groups)(?:\/([^/]+))?(?:\/(link))?$/) ?? []
+  if (!kind) return null
+  if (kind === 'groups') {
+    if (!id && req.method === 'GET') return Response.json(groupList())
+    const group = serverGroups.find((x) => x.id === id)
+    if (id && !group) return fail(404, 'not_found', 'This group does not exist. It may have been deleted.')
+    if (req.method === 'DELETE') {
+      serverGroups = serverGroups.filter((x) => x !== group)
+      for (const u of users) u.group_ids = u.group_ids.filter((x) => x !== id)
+      return kick(), none()
+    }
+    if (body.name && serverGroups.some((x) => x !== group && x.name.toLowerCase() === body.name.toLowerCase())) return fail(409, 'name_taken', 'A group with this name exists already.')
+    const saved = group ? Object.assign(group, body) : { id: randomId('grp'), name: body.name, server_ids: body.server_ids }
+    if (!group) serverGroups.push(saved)
+    kick()
+    return Response.json(groupList().find((x) => x.id === saved.id))
+  }
+  if (!id && req.method === 'GET') return Response.json(users.toSorted((a, b) => a.username.localeCompare(b.username)))
+  if (!id) {
+    const username = String(body.username).toLowerCase()
+    if (badName(username)) return invalidName()
+    if (users.some((u) => u.username === username)) return taken()
+    const u = account(randomId('usr'), username, { status: 'invited', role: body.role, group_ids: body.group_ids, server_ids: body.server_ids })
+    users.push(u)
+    return invited(u)
+  }
+  const u = users.find((x) => x.id === id)
+  if (!u) return fail(404, 'not_found', 'This user does not exist. They may have been deleted.')
+  if (sub) return invited(u)
+  if ((req.method === 'DELETE' || body.role === 'viewer') && u.status === 'active' && lastAdmin(u)) return fail(409, 'last_admin', 'This is the last admin. Make somebody else an admin first.')
+  if (req.method === 'DELETE') return (users = users.filter((x) => x !== u)), kick(), none()
+  Object.assign(u, body)
+  kick()
+  return Response.json(u)
+}
+
 const enrolled = (server: ServerSummary) => ({ server, install_command: `curl -fsSL https://ronda.example.com/install.sh | sudo RONDA_HUB=https://ronda.example.com RONDA_TOKEN=rnd_mock_${server.id} sh` })
 
 async function apiRoute(req: Request, url: URL): Promise<Response> {
   const key = `${req.method} ${url.pathname.slice(4)}`
   const body = await req.json().catch(() => ({}))
-  if (key === 'GET /me') return Response.json({ setup_required: setup, authenticated: loggedIn, totp_enabled: totp, version: '0.3.0' })
-  if (key === 'POST /setup') return (setup = false), (loggedIn = true), none()
-  if (key === 'POST /login') {
-    if (body.password !== 'mock-password') return fail(401, 'bad_password', 'The password is wrong. Try again.')
-    if (totp && !body.code) return fail(401, 'totp_required', 'Enter the code from your authenticator app.')
-    if (totp && body.code !== '123456') return fail(401, 'bad_code', 'The code is wrong or expired. Try the next one.')
-    return (loggedIn = true), none()
+  if (key === 'GET /me') return Response.json({ setup_required: setup, authenticated: !!me(), totp_enabled: me()?.totp_enabled ?? false, version: '0.4.0', user: me() ? { id: me()!.id, username: me()!.username, email: me()!.email, role: me()!.role } : null })
+  if (key === 'POST /setup') {
+    if (!setup) return fail(409, 'already_set_up', 'This hub is set up already. Log in.')
+    const username = String(body.username).toLowerCase()
+    if (badName(username)) return invalidName()
+    if (shortPassword(body.password)) return weak()
+    users.push(account('usr_admin', username, { role: 'admin', email: body.email || null }))
+    passwords.set('usr_admin', body.password)
+    return (setup = false), (meId = 'usr_admin'), none()
   }
-  if (!loggedIn) return fail(401, 'unauthorized', 'Your session ended. Log in again.')
-  if (key === 'POST /logout') return (loggedIn = false), none()
+  if (key === 'POST /link/check' || key === 'POST /link/accept') {
+    const u = users.find((x) => x.id === links.get(body.token))
+    if (!u || (u.link_expires_at && u.link_expires_at < now())) return fail(400, 'invalid_link', 'This link is wrong, used or expired. Ask an admin for a new one.')
+    const invite = u.status === 'invited'
+    if (key.endsWith('check')) return Response.json({ kind: invite ? 'invite' : 'reset', username: u.username, email: u.email })
+    if (shortPassword(body.password)) return weak()
+    const username = String(body.username).toLowerCase()
+    if (invite && badName(username)) return invalidName()
+    if (invite && users.some((x) => x !== u && x.username === username)) return taken()
+    Object.assign(u, { status: 'active', link_expires_at: null, totp_enabled: false }, invite ? { username, email: body.email || null } : {})
+    passwords.set(u.id, body.password)
+    links.delete(body.token)
+    kick()
+    return (meId = u.id), none()
+  }
+  if (key === 'POST /login') {
+    const login = String(body.login).toLowerCase()
+    const u = users.find((x) => x.status === 'active' && (x.username === login || x.email?.toLowerCase() === login))
+    if (!u || body.password !== passwordOf(u)) return fail(401, 'invalid_login', 'The username or the password is wrong. Try again.')
+    if (u.totp_enabled && !body.code) return fail(401, 'totp_required', 'Enter the code from your authenticator app.')
+    if (u.totp_enabled && body.code !== '123456') return fail(401, 'bad_code', 'The code is wrong or expired. Try the next one.')
+    return (meId = u.id), none()
+  }
+  const own = me()
+  if (!own) return fail(401, 'unauthorized', 'Your session ended. Log in again.')
+  if (key === 'POST /logout') return (meId = null), kick(), none()
+  if (key === 'PATCH /me') {
+    const [username, email] = [String(body.username).toLowerCase(), body.email || null]
+    if (badName(username)) return invalidName()
+    if (users.some((x) => x !== own && x.username === username)) return taken()
+    if (email && users.some((x) => x !== own && x.email?.toLowerCase() === email.toLowerCase())) return fail(409, 'email_taken', 'Another user has this email.')
+    return Object.assign(own, { username, email }), none()
+  }
+  if (key === 'POST /me/password') {
+    if (body.current !== passwordOf(own)) return fail(400, 'invalid_password', 'The current password is wrong.')
+    if (shortPassword(body.password)) return weak()
+    return passwords.set(own.id, body.password), none()
+  }
   if (key === 'POST /totp/start') return Response.json({ secret: 'JBSWY3DPEHPK3PXP', otpauth_url: 'otpauth://totp/Ronda?secret=JBSWY3DPEHPK3PXP&issuer=Ronda' })
   if (key === 'POST /totp/enable' || key === 'POST /totp/disable') {
     if (body.code !== '123456') return fail(401, 'bad_code', 'The code is wrong or expired. Try the next one.')
-    return (totp = key.endsWith('enable')), none()
+    return (own.totp_enabled = key.endsWith('enable')), none()
   }
+  // As in the hub: what is not listed here is for admins.
+  if (own.role !== 'admin' && !/^GET \/(alerts|events|servers(\/[^/]+(\/(history|apps|growth))?)?)$/.test(key)) return fail(403, 'admin_only', 'Only an admin can do this.')
+  const answer = usersRoute(req, url, body)
+  if (answer) return answer
   if (key === 'GET /settings') return Response.json(settings)
   if (key === 'PUT /settings') {
     settings = { ...settings, webhook_set: body.webhook_url === undefined ? settings.webhook_set : !!body.webhook_url, telegram_token_set: body.telegram_token === undefined ? settings.telegram_token_set : !!body.telegram_token, telegram_chat_id: body.telegram_chat_id, ping_url: body.ping_url }
@@ -148,23 +265,23 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
   }
   if (key === 'GET /alerts') {
     const q = url.searchParams
-    const found = events.filter((e) => (!q.get('server') || e.server_id === q.get('server')) && (!q.get('before') || e.id < Number(q.get('before'))))
+    const found = events.filter((e) => sees(e.server_id) && (!q.get('server') || e.server_id === q.get('server')) && (!q.get('before') || e.id < Number(q.get('before'))))
     const page = found.slice(0, Number(q.get('limit') ?? 50))
     return Response.json({ items: page, next: page.length < found.length ? page.at(-1)!.id : null })
   }
   if (key === 'GET /events') {
-    let own: ReadableStreamDefaultController
-    const stream = new ReadableStream({ start: (c) => (listeners.set((own = c), url.searchParams.get('server')), c.enqueue(': hi\n\n')), cancel: () => void listeners.delete(own) })
+    let stop: ReadableStreamDefaultController
+    const stream = new ReadableStream({ start: (c) => (listeners.set((stop = c), url.searchParams.get('server')), c.enqueue(': hi\n\n')), cancel: () => void listeners.delete(stop) })
     return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } })
   }
-  if (key === 'GET /servers') return Response.json(servers)
+  if (key === 'GET /servers') return Response.json(servers.filter((s) => sees(s.id)))
   if (key === 'POST /servers') {
     const s = summary(`srv_${Math.random().toString(36).slice(2, 8)}`, body.name, { ...empty, status: 'pending', created_at: now() })
     servers.push(s)
     return Response.json(enrolled(s))
   }
   const [, id, sub] = url.pathname.match(/^\/api\/servers\/([^/]+)\/?(\w*)$/) ?? []
-  const s = servers.find((x) => x.id === id)
+  const s = servers.find((x) => x.id === id && sees(x.id))
   if (!s) return fail(404, 'not_found', 'This server does not exist. It may have been deleted.')
   if (sub === 'history') return Response.json(s.status === 'pending' ? [] : history(url.searchParams.get('range')!, url.searchParams.has('group'), servers.indexOf(s)))
   if (sub === 'apps') {
@@ -176,7 +293,11 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
   if (sub === 'mute') return Response.json(Object.assign(s, { muted_until: body.minutes ? now() + body.minutes * 60 : null }))
   if (sub === 'rotate') return Response.json(enrolled(s))
   if (req.method === 'PATCH') return Response.json(Object.assign(s, body))
-  if (req.method === 'DELETE') return (servers = servers.filter((x) => x !== s)), none()
+  if (req.method === 'DELETE') {
+    servers = servers.filter((x) => x !== s)
+    for (const x of [...users, ...serverGroups]) x.server_ids = x.server_ids.filter((i) => i !== id)
+    return none()
+  }
   const live = s.status !== 'pending'
   return Response.json({ server: s, report: live ? report(s) : null, disk_usage: live ? { scanned_at: now() - 8000, items } : null } satisfies ServerDetail)
 }

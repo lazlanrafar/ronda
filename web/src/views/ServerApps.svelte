@@ -6,7 +6,7 @@
   import Usage from '../components/Usage.svelte'
   import WatchButton from '../components/WatchButton.svelte'
   import { duration, when } from '../format'
-  import { store } from '../store.svelte'
+  import { isAdmin, store } from '../store.svelte'
   import type { Report, ServerSummary, WatchedApp } from '../types'
 
   let { server, report }: { server: ServerSummary; report: Report } = $props()
@@ -48,7 +48,7 @@
 
 {#if error}<p role="alert" class="alert">{error}</p>{/if}
 {#if down.length}
-  <Card icon="alert" title={down.length === 1 ? '1 watched app is not running' : `${down.length} watched apps are not running`} note="Missing from the reports of this server. Stop watching an app that you removed on purpose.">
+  <Card icon="alert" title={down.length === 1 ? '1 watched app is not running' : `${down.length} watched apps are not running`} note="Missing from the reports of this server.{isAdmin() ? ' Stop watching an app that you removed on purpose.' : ''}">
     <ul>
       {#each down as a (a.key)}
         <li class="flex items-center gap-3 border-b py-2.5 text-xs last:border-0">

@@ -1,30 +1,40 @@
 <script lang="ts">
+  import type { Component } from 'svelte'
   import { api, message } from './api'
   import AddServer from './components/AddServer.svelte'
   import Bell from './components/Bell.svelte'
   import Badge from './components/Badge.svelte'
   import Icon from './components/Icon.svelte'
+  import Lazy from './components/Lazy.svelte'
   import Nav from './components/Nav.svelte'
   import Switcher from './components/Switcher.svelte'
   import Theme from './components/Theme.svelte'
   import { inTrouble, serverRoute } from './nav'
   import { route } from './router.svelte'
-  import { follow, loadMe, store, watchServer } from './store.svelte'
+  import { follow, isAdmin, loadMe, store, watchServer } from './store.svelte'
   import Alerts from './views/Alerts.svelte'
   import Home from './views/Home.svelte'
-  import Login from './views/Login.svelte'
   import NotFound from './views/NotFound.svelte'
   import Server from './views/Server.svelte'
-  import Settings from './views/Settings.svelte'
-  import Setup from './views/Setup.svelte'
 
   const authenticated = $derived(store.me?.authenticated ?? false)
   const path = $derived(route.current.path)
   const at = $derived(serverRoute(path))
   const current = $derived(store.servers?.find((s) => s.id === at?.id))
+  // Loaded when first opened. The last ones are for admins only.
+  const pages: Record<string, [title: string, load: () => Promise<{ default: Component }>, admin?: boolean]> = {
+    '/account': ['Your account', () => import('./views/Account.svelte')],
+    '/users': ['Users', () => import('./views/Users.svelte'), true],
+    '/groups': ['Groups', () => import('./views/Groups.svelte'), true],
+    '/settings': ['Hub settings', () => import('./views/Settings.svelte'), true],
+  }
+  const page = $derived(pages[path])
+  const denied = $derived(!isAdmin() && (page?.[2] || at?.page === 'settings'))
   const title = $derived(
-    path === '/' ? 'Servers'
-    : path === '/settings' ? 'Hub settings'
+    denied ? 'Page not found'
+    : path === '/welcome' ? 'Welcome'
+    : path === '/' ? 'Servers'
+    : page ? page[0]
     : path === '/alerts' ? 'Alerts'
     : at && store.servers && !current ? 'Server not found'
     : at ? { overview: 'Overview', apps: 'Apps and processes', storage: 'Storage', alerts: 'Alerts', settings: 'Server settings' }[at.page]
@@ -44,8 +54,10 @@
   loadMe()
   // First, so that follow() connects once and for the right server.
   $effect(() => watchServer(at?.id ?? ''))
+  // Per user: after a link logs somebody else in here, nothing of the first user may stay.
+  const user = $derived(authenticated ? store.me?.user?.id : undefined)
   $effect(() => {
-    if (authenticated) return follow()
+    if (user) return follow()
   })
 
   async function logout() {
@@ -60,7 +72,9 @@
 
 <svelte:head><title>{authenticated ? `${trouble ? `(${trouble}) ` : ''}${title}${current ? `, ${current.name}` : ''}, Ronda` : 'Ronda'}</title></svelte:head>
 
-{#if !store.me}
+{#if path === '/welcome'}
+  <Lazy load={() => import('./views/Welcome.svelte')} />
+{:else if !store.me}
   <main class="mx-auto grid max-w-sm justify-items-start gap-3 px-4 py-16">
     {#if store.error}
       <p role="alert" class="text-bad">{store.error}</p>
@@ -70,9 +84,9 @@
     {/if}
   </main>
 {:else if store.me.setup_required}
-  <Setup />
+  <Lazy load={() => import('./views/Setup.svelte')} />
 {:else if !authenticated}
-  <Login />
+  <Lazy load={() => import('./views/Login.svelte')} />
 {:else}
   <aside class="bg-sidebar safe-top fixed inset-y-0 left-0 z-20 hidden w-64 flex-col border-r lg:flex">
     <div class="border-b p-2"><Switcher {current} /></div>
@@ -114,12 +128,14 @@
           {store.error || 'Live updates stopped. Trying to reconnect.'}
         </p>
       {/if}
-      {#if path === '/'}
+      {#if denied}
+        <NotFound title="Page not found" note="Nothing lives at this address." />
+      {:else if path === '/'}
         <Home />
       {:else if path === '/alerts'}
         <Alerts />
-      {:else if path === '/settings'}
-        <Settings />
+      {:else if page}
+        {#key path}<Lazy load={page[1]} />{/key}
       {:else if at}
         {#key at.id}<Server id={at.id} page={at.page} />{/key}
       {:else}
@@ -127,5 +143,5 @@
       {/if}
     </main>
   </div>
-  {#if store.adding}<AddServer onclose={() => (store.adding = false)} />{/if}
+  {#if store.adding && isAdmin()}<AddServer onclose={() => (store.adding = false)} />{/if}
 {/if}

@@ -7,7 +7,7 @@
   import { pollFleet } from '../history.svelte'
   import { meters } from '../meters'
   import { byTrouble, inTrouble, openAlerts } from '../nav'
-  import { store } from '../store.svelte'
+  import { isAdmin, store } from '../store.svelte'
 
   const servers = $derived(store.servers && byTrouble(store.servers))
   const history = pollFleet(() => store.servers ?? [])
@@ -41,11 +41,15 @@
   <Fleet fleet={history.current} />
   <div class="my-5 flex items-center justify-between gap-3 border-y border-dashed py-3">
     <p class="text-muted-ink text-xs">Servers with trouble come first.</p>
-    <button class="btn btn-primary" onclick={() => (store.adding = true)}><Icon name="plus" />Add server</button>
+    {#if isAdmin()}<button class="btn btn-primary" onclick={() => (store.adding = true)}><Icon name="plus" />Add server</button>{/if}
   </div>
   <ul class="grid grid-cols-[repeat(auto-fill,minmax(min(100%,21rem),1fr))] gap-4">
     {#each servers as server (server.id)}<ServerCard {server} cpu={history.current.lines?.find((l) => l.id === server.id)?.cpu} />{/each}
   </ul>
+{:else if servers && !isAdmin()}
+  <Card icon="server" title="No servers for you yet" note="An admin of this hub has to share a server with you.">
+    <p>It shows up here by itself once they did.</p>
+  </Card>
 {:else if servers}
   <Card icon="server" title="No servers yet" note="Add a server, then run one command on it. Its CPU, RAM and SSD show up here.">
     <button class="btn btn-primary" onclick={() => (store.adding = true)}><Icon name="plus" />Add server</button>

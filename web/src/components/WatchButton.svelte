@@ -1,10 +1,13 @@
 <script lang="ts">
   import type { WatchedApp } from '../types'
+  import { isAdmin } from '../store.svelte'
+  import Badge from './Badge.svelte'
   import Icon from './Icon.svelte'
 
   let { app, busy, toggle }: { app: WatchedApp; busy: boolean; toggle: (app: WatchedApp) => void } = $props()
 </script>
 
+{#if isAdmin()}
 <button
   type="button"
   role="switch"
@@ -17,3 +20,6 @@
 >
   <Icon name={app.watched ? 'watch' : 'unwatch'} /><span class="max-sm:sr-only">{app.watched ? 'Watched' : 'Watch'}</span>
 </button>
+{:else if app.watched}
+  <Badge><Icon name="watch" /><span class="max-sm:sr-only">Watched</span></Badge>
+{/if}

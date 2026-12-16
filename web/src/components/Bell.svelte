@@ -2,7 +2,7 @@
   import { mutedText, MUTES } from '../alerts'
   import { message } from '../api'
   import { openAlerts, serverHref } from '../nav'
-  import { muteServer, store } from '../store.svelte'
+  import { isAdmin, muteServer, store } from '../store.svelte'
   import type { ServerSummary } from '../types'
   import Icon from './Icon.svelte'
   import Menu from './Menu.svelte'
@@ -38,8 +38,12 @@
   {/each}
   {#snippet bottom()}
     <a href={current ? serverHref(current.id, 'alerts') : '/alerts'} role="menuitem" tabindex="-1" class="menu-item"><Icon name="log" />{current ? 'Alerts of this server' : 'All alerts'}</a>
-    {#if current}
+    {#if current && (isAdmin() || muted)}
       <p role="none" class="mt-1 truncate border-t px-2 pt-2.5 pb-1 text-xs {muted ? 'text-warn' : 'text-muted-ink'}" title={current.name}>{muted || 'Mute messages'}, {current.name}</p>
+    {/if}
+    {#if !isAdmin()}
+      <!-- Only an admin can mute. -->
+    {:else if current}
       <div role="none" class="flex">
         {#each MUTES as [minutes, label] (minutes)}
           <button type="button" role="menuitem" tabindex="-1" class="menu-item justify-center px-0! text-xs!" aria-label="Mute {current.name} for {label}" onclick={() => mute(minutes)}>{label}</button>

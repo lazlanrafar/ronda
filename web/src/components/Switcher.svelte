@@ -2,7 +2,7 @@
   import { mutedText } from '../alerts'
   import { byTrouble, highest, statusText, switchHref } from '../nav'
   import { route } from '../router.svelte'
-  import { store } from '../store.svelte'
+  import { isAdmin, store } from '../store.svelte'
   import type { ServerSummary } from '../types'
   import Icon from './Icon.svelte'
   import Menu from './Menu.svelte'
@@ -21,7 +21,12 @@
   const status = $derived(current ? statusText(current) + (current.status === 'online' && current.alerts.length ? ', alert' : '') + (mute(current) && `, ${mute(current).toLowerCase()}`) : total)
 </script>
 
+{#snippet add()}
+  <button type="button" role="menuitem" tabindex="-1" class="menu-item" onclick={() => (store.adding = true)}><Icon name="plus" />Add server</button>
+{/snippet}
+
 <Menu
+  bottom={isAdmin() ? add : undefined}
   label="Switch server, now {current?.name ?? 'All servers'}, {status}"
   onopen={() => (filter = '')}
   buttonClass="hover:bg-muted flex w-full min-w-0 items-center gap-2.5 rounded-lg p-1.5 text-left font-sans"
@@ -81,8 +86,4 @@
   {:else}
     <p role="none" class="text-muted-ink px-2 py-2 text-xs">{needle ? 'No server has this name.' : 'No servers yet.'}</p>
   {/each}
-
-  {#snippet bottom()}
-    <button type="button" role="menuitem" tabindex="-1" class="menu-item" onclick={() => (store.adding = true)}><Icon name="plus" />Add server</button>
-  {/snippet}
 </Menu>

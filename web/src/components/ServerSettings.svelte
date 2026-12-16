@@ -48,8 +48,9 @@
   </label>
 {/snippet}
 
+<div class="grid max-w-3xl grid-cols-[minmax(0,1fr)] gap-4">
 <Card icon="settings" title="Settings of this server" note="Name, alert limits, token.">
-  <div class="grid gap-x-8 gap-y-6 lg:grid-cols-2">
+  <div class="grid gap-6">
     <Form run={() => save({ name: name.trim() })} action="Rename" done="Saved." disabled={!name.trim() || name.trim() === server.name}>
       <label class="grid gap-1">
         <span>Name</span>
@@ -58,7 +59,7 @@
     </Form>
 
     <Form run={() => save({ thresholds: limits })} action="Save limits" done="Saved.">
-      <fieldset class="grid grid-cols-2 items-end gap-3">
+      <fieldset class="grid grid-cols-2 items-end gap-3 md:grid-cols-4">
         <legend class="text-muted-ink mb-2">Alert when a value stays at or over its limit.</legend>
         {@render limit('CPU %', 'cpu', 1, 100)}
         {@render limit('RAM %', 'mem', 1, 100)}
@@ -77,6 +78,7 @@
   <Mute until={server.muted_until} who={server.name} run={(minutes) => muteServer(server.id, minutes)} />
   {#if server.muted_until}<p class="text-muted-ink mt-3 text-xs">A mute for every server ends only in the <a class="link" href="/settings">hub settings</a>.</p>{/if}
 </Card>
+</div>
 
 {#if dialog === 'rotate'}
   <Modal title="Rotate the token of {server.name}" onclose={close}>

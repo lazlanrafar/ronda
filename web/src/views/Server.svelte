@@ -4,7 +4,7 @@
   import ServerSettings from '../components/ServerSettings.svelte'
   import Status from '../components/Status.svelte'
   import { serverHref, type Page } from '../nav'
-  import { liveReport, store } from '../store.svelte'
+  import { isAdmin, liveReport, store } from '../store.svelte'
   import type { ServerDetail } from '../types'
   import Alerts from './Alerts.svelte'
   import NotFound from './NotFound.svelte'
@@ -55,9 +55,13 @@
         <ServerStorage {server} disks={report.disks} usage={detail.disk_usage} />
       {/if}
     {:else if detail}
-      <Card icon="server" title="No report yet" note="Run the install command on the VPS. This page updates by itself.">
-        <p class="mb-4">Lost the command? Rotate the token to get a new one.</p>
-        <a class="btn" href={serverHref(id, 'settings')}>Server settings</a>
+      <Card icon="server" title="No report yet" note="{isAdmin() ? 'Run the install command on the VPS. ' : ''}This page updates by itself.">
+        {#if isAdmin()}
+          <p class="mb-4">Lost the command? Rotate the token to get a new one.</p>
+          <a class="btn" href={serverHref(id, 'settings')}>Server settings</a>
+        {:else}
+          <p>An admin has to finish the setup of this server first.</p>
+        {/if}
       </Card>
     {:else if !error}
       <p class="text-muted-ink" role="status">Loading server.</p>

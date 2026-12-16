@@ -1,6 +1,7 @@
 <script lang="ts">
   import { bytes, pct } from '../format'
   import { route, setQuery } from '../router.svelte'
+  import { isAdmin } from '../store.svelte'
   import type { Report, WatchedApp } from '../types'
   import { usageSections, type Sort } from '../usage'
   import Bar from './Bar.svelte'
@@ -29,7 +30,7 @@
 </script>
 
 <Card icon="coolify" title="Apps, containers and services" note="Bars compare {bar === 'cpu' ? 'CPU' : 'RAM'} with the largest entry. Percentages are of the whole machine.">
-  {#if watch.size}
+  {#if watch.size && isAdmin()}
     <p class="text-muted-ink mb-3 text-xs">Watch an app to get an alert when it is missing for 5 minutes. Coolify apps are watched by themselves after 30 minutes.</p>
   {/if}
   {#if sections.length}

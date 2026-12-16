@@ -1,0 +1,12 @@
+<script lang="ts">
+  let { username = $bindable(), email = $bindable() }: { username: string; email: string } = $props()
+</script>
+
+<label class="grid gap-1">
+  <span>Username</span>
+  <input class="input" bind:value={username} required minlength="2" maxlength="32" pattern="[a-zA-Z0-9._\-]+" title="Letters, numbers, dots, dashes and underscores" autocomplete="username" autocapitalize="off" spellcheck="false" />
+</label>
+<label class="grid gap-1">
+  <span>Email, optional</span>
+  <input class="input" type="email" bind:value={email} maxlength="254" autocomplete="email" />
+</label>

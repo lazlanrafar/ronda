@@ -4,13 +4,14 @@
   import Gate from '../components/Gate.svelte'
   import { loadMe } from '../store.svelte'
 
+  let name = $state('')
   let password = $state('')
   let code = $state('')
   let needsCode = $state(false)
 
   async function login() {
     try {
-      await api('POST', '/login', needsCode ? { password, code: code.trim() } : { password })
+      await api('POST', '/login', { login: name.trim(), password, ...(needsCode && { code: code.trim() }) })
     } catch (e) {
       if (!needsCode && e instanceof ApiFailure && e.code === 'totp_required') {
         needsCode = true
@@ -22,8 +23,12 @@
   }
 </script>
 
-<Gate title="Log in to Ronda" note="Use the password of this hub.">
+<Gate title="Log in to Ronda" note="No account? An admin of this hub can invite you.">
     <Form run={login} action="Log in">
+      <label class="grid gap-1">
+        <span>Username or email</span>
+        <input class="input" bind:value={name} required maxlength="254" autocomplete="username" autocapitalize="off" spellcheck="false" />
+      </label>
       <label class="grid gap-1">
         <span>Password</span>
         <input class="input" type="password" bind:value={password} required autocomplete="current-password" />

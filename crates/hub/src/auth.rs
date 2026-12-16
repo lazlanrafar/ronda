@@ -1,12 +1,15 @@
-//! Admin password, sessions, TOTP and the attempt limiter.
-use crate::{api::{ApiError, Body}, now, App, Shared};
+//! Passwords, sessions, TOTP, links and the attempt limiter.
+use crate::{
+    api::{with_body, ApiError, Body},
+    now, users, App, Shared,
+};
 use argon2::{password_hash::SaltString, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::{
     extract::{ConnectInfo, Request, State},
     http::{header, request::Parts, HeaderMap, StatusCode},
     middleware::Next,
     response::{AppendHeaders, IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use hmac::{Hmac, Mac};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -50,8 +53,8 @@ const WINDOW: i64 = 15 * 60;
 const PER_IP: u32 = 10;
 const GLOBAL: u32 = 100;
 
-/// Whose failures are counted. A browser that logged in before has its own count, so strangers cannot
-/// lock the admin out, not even from behind a shared address such as a CDN edge.
+/// Whose failures are counted. A browser has its own count for the user it logged in as before, so strangers
+/// cannot lock that user out, not even from behind a shared address such as a CDN edge.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Who {
     Ip(IpAddr),
@@ -65,13 +68,17 @@ pub struct Limiter {
     window: i64,
     total: u32,
     failed: HashMap<Who, u32>,
+    /// Checks in the queue per user. Right ones are not counted above, and each login makes a new browser.
+    waiting: HashMap<i64, u32>,
 }
+
+const MAX_WAITING: u32 = 5;
 
 impl Limiter {
     /// Counts the attempt before it runs, so parallel guesses cannot pass the limit.
     fn take(&mut self, who: &Who, now: i64) -> Result<(), ApiError> {
         if self.window != now / WINDOW {
-            *self = Limiter { window: now / WINDOW, ..Default::default() };
+            *self = Limiter { window: now / WINDOW, waiting: std::mem::take(&mut self.waiting), ..Default::default() };
         }
         let unknown = matches!(who, Who::Ip(_));
         if (unknown && self.total >= GLOBAL) || self.failed.get(who).is_some_and(|n| *n >= PER_IP) {
@@ -96,7 +103,34 @@ impl Limiter {
     }
 }
 
-/// Signed with the stored password hash, so it needs no table and a password reset voids it.
+/// A place in the queue of one user. Dropping it frees the place, also when the browser hangs up.
+struct Place<'a>(&'a App, i64);
+
+impl<'a> Place<'a> {
+    fn take(app: &'a App, user: i64) -> Result<Self, ApiError> {
+        let mut limiter = crate::lock(&app.limiter);
+        let waiting = limiter.waiting.entry(user).or_default();
+        if *waiting >= MAX_WAITING {
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy", "Too many requests at once. Try again in a moment."));
+        }
+        *waiting += 1;
+        Ok(Self(app, user))
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let waiting = &mut crate::lock(&self.0.limiter).waiting;
+        if let Some(n) = waiting.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                waiting.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Signed with the stored password hash, so it needs no table and a new password voids it.
 fn sign_device(password_hash: &str, id: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(password_hash.as_bytes()).expect("HMAC takes any key length");
     mac.update(b"ronda device ");
@@ -105,12 +139,12 @@ fn sign_device(password_hash: &str, id: &str) -> String {
     format!("{id}.{sig}")
 }
 
-/// The id in the request's device cookie, when this hub signed it. It opens nothing by itself.
-async fn known_device(app: &Shared, headers: &HeaderMap) -> Result<Option<String>, ApiError> {
-    let Some(value) = cookie(headers, "ronda_device=").map(str::to_owned) else { return Ok(None) };
-    let Some(admin) = app.blocking(|app| admin(&app.conn())).await? else { return Ok(None) };
-    let id = value.split('.').next().unwrap_or_default();
-    Ok((sha256(&sign_device(&admin.password_hash, id)) == sha256(&value)).then(|| id.to_owned()))
+/// The id in the request's device cookie, when this hub signed it for this account. It opens nothing by itself.
+/// A cookie of somebody else does not count: every login makes a new one, so its owner could guess without a limit.
+fn known_device(account: &Account, headers: &HeaderMap) -> Option<String> {
+    let value = cookie(headers, "ronda_device=")?;
+    let id = value.split('.').next()?;
+    (sha256(&sign_device(account.password_hash.as_deref()?, id)) == sha256(value)).then(|| id.to_owned())
 }
 
 /// The address attempts are counted under. X-Forwarded-For is read only when the direct peer has a
@@ -139,16 +173,18 @@ fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap) -> IpAddr {
 }
 
 /// Runs one password or code check: counted against the limits, one at a time (argon2 takes 19 MB each).
+/// `account` is the one the check is about, if there is one.
 async fn attempt<T: Send + 'static>(
     app: &Shared,
     parts: &Parts,
+    account: Option<&Account>,
     f: impl FnOnce(&App) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    let who = match known_device(app, &parts.headers).await? {
-        Some(id) => Who::Device(id),
-        None => Who::Ip(client_ip(peer, &parts.headers)),
-    };
+    let device = account.and_then(|account| known_device(account, &parts.headers));
+    // Only for a browser the user logged in with: strangers could fill the places of others.
+    let _place = account.filter(|_| device.is_some()).map(|account| Place::take(app, account.id)).transpose()?;
+    let who = device.map_or_else(|| Who::Ip(client_ip(peer, &parts.headers)), Who::Device);
     crate::lock(&app.limiter).take(&who, now())?;
     let _one = app.hashing.acquire().await.map_err(|e| ApiError::internal("hashing queue", e))?;
     let result = app.blocking(f).await;
@@ -190,38 +226,68 @@ fn base32(bytes: &[u8]) -> String {
         .collect()
 }
 
-// ---- admin row and sessions
+// ---- accounts and sessions
 
-struct Admin {
-    password_hash: String,
+#[derive(Clone)]
+struct Account {
+    id: i64,
+    username: String,
+    /// None until the invitation is accepted.
+    password_hash: Option<String>,
     totp_secret: Option<Vec<u8>>,
     totp_pending: Option<Vec<u8>>,
     totp_last_step: i64,
 }
 
-fn admin(conn: &Connection) -> Result<Option<Admin>, ApiError> {
+fn account_where(conn: &Connection, column: &str, value: impl rusqlite::ToSql) -> Result<Option<Account>, ApiError> {
     Ok(conn
-        .query_row("SELECT password_hash, totp_secret, totp_pending, totp_last_step FROM admin", [], |r| {
-            Ok(Admin { password_hash: r.get(0)?, totp_secret: r.get(1)?, totp_pending: r.get(2)?, totp_last_step: r.get(3)? })
+        .prepare_cached(&format!("SELECT id, username, password_hash, totp_secret, totp_pending, totp_last_step FROM users WHERE {column} = ?"))?
+        .query_row([value], |r| {
+            Ok(Account {
+                id: r.get(0)?,
+                username: r.get(1)?,
+                password_hash: r.get(2)?,
+                totp_secret: r.get(3)?,
+                totp_pending: r.get(4)?,
+                totp_last_step: r.get(5)?,
+            })
         })
         .optional()?)
 }
 
-fn require_admin(app: &App) -> Result<Admin, ApiError> {
-    admin(&app.conn())?.ok_or_else(|| ApiError::conflict("setup_required", "Finish the setup first."))
+async fn own_account(app: &Shared, user: User) -> Result<Account, ApiError> {
+    app.blocking(move |app| account_where(&app.conn(), "id", user.id)?.ok_or_else(|| ApiError::unauthorized("unauthenticated", "Log in to continue."))).await
 }
 
-fn check_password(admin: &Admin, password: &str) -> Result<(), ApiError> {
-    let hash = PasswordHash::new(&admin.password_hash).map_err(|e| ApiError::internal("stored password", e))?;
-    Argon2::default()
-        .verify_password(password.as_bytes(), &hash)
-        .map_err(|_| ApiError::unauthorized("invalid_password", "The password is wrong. Try again."))
+/// A hash with the usual cost that no password fits. Checked for unknown users, so the time tells nothing.
+const NO_PASSWORD: &str = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+fn password_fits(hash: Option<&str>, password: &str) -> Result<bool, ApiError> {
+    let hash = PasswordHash::new(hash.unwrap_or(NO_PASSWORD)).map_err(|e| ApiError::internal("stored password", e))?;
+    Ok(Argon2::default().verify_password(password.as_bytes(), &hash).is_ok())
 }
 
-fn new_session(conn: &Connection) -> Result<String, ApiError> {
+fn check_password(account: &Account, password: &str) -> Result<(), ApiError> {
+    match password_fits(account.password_hash.as_deref(), password)? {
+        true => Ok(()),
+        false => Err(ApiError::unauthorized("invalid_password", "The password is wrong. Try again.")),
+    }
+}
+
+const MAX_SESSIONS: i64 = 50;
+
+/// Ends the oldest session of a user with too many. Nothing when the password changed since `hash` was read: whoever changed it ended all sessions.
+fn new_session(conn: &Connection, user: i64, hash: &str) -> Result<Option<String>, ApiError> {
+    conn.execute(
+        "DELETE FROM user_sessions WHERE user_id = ?1 AND token_hash NOT IN (SELECT token_hash FROM user_sessions WHERE user_id = ?1 ORDER BY expires_at DESC LIMIT ?2)",
+        [user, MAX_SESSIONS - 1],
+    )?;
     let token = random_hex(32);
-    conn.execute("INSERT INTO sessions (token_hash, expires_at) VALUES (?, ?)", params![sha256(&token), now() + SESSION_SECS])?;
-    Ok(token)
+    let added = conn.execute(
+        "INSERT INTO user_sessions (token_hash, user_id, expires_at) SELECT ?, id, ? FROM users WHERE id = ? AND password_hash = ?",
+        params![sha256(&token), now() + SESSION_SECS, user, hash],
+    )?;
+    Ok((added == 1).then_some(token))
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name_and_equals: &str) -> Option<&'a str> {
@@ -238,34 +304,49 @@ fn set_cookie(app: &App, name: &str, value: &str, max_age: i64) -> (header::Head
     (header::SET_COOKIE, format!("{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"))
 }
 
-fn logged_in(app: &App, token: &str, device: &str) -> impl IntoResponse {
-    let cookies = [set_cookie(app, "ronda_session", token, SESSION_SECS), set_cookie(app, "ronda_device", device, DEVICE_SECS)];
+fn logged_in(app: &App, token: &str, password_hash: &str) -> impl IntoResponse + use<> {
+    let cookies = [set_cookie(app, "ronda_session", token, SESSION_SECS), device_cookie(app, password_hash)];
     (StatusCode::NO_CONTENT, AppendHeaders(cookies))
 }
 
-/// The hash of the request's session token, when that session is valid.
-pub async fn session(app: &Shared, headers: &HeaderMap) -> Result<Option<[u8; 32]>, ApiError> {
-    let Some(hash) = cookie(headers, "ronda_session=").map(sha256) else { return Ok(None) };
-    Ok(session_valid(app, hash).await?.then_some(hash))
+fn device_cookie(app: &App, password_hash: &str) -> (header::HeaderName, String) {
+    set_cookie(app, "ronda_device", &sign_device(password_hash, &random_hex(16)), DEVICE_SECS)
 }
 
-pub async fn session_valid(app: &Shared, hash: [u8; 32]) -> Result<bool, ApiError> {
-    app.blocking(move |app| {
-        Ok(app
-            .conn()
-            .prepare_cached("SELECT 1 FROM sessions WHERE token_hash = ? AND expires_at > ?")?
-            .exists(params![hash, now()])?)
-    })
-    .await
+/// Who sends a request. Handlers below `require_session` get it as an extension.
+#[derive(Clone, Copy, PartialEq)]
+pub struct User {
+    pub id: i64,
+    pub admin: bool,
+    pub session: [u8; 32],
 }
 
-#[derive(Clone, Copy)]
-pub struct Session(pub [u8; 32]);
+impl User {
+    /// The id to filter by, or None for an admin, who sees everything.
+    pub fn viewer(self) -> Option<i64> {
+        (!self.admin).then_some(self.id)
+    }
+}
 
-pub async fn require_session(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
-    match session(&app, req.headers()).await {
-        Ok(Some(hash)) => {
-            req.extensions_mut().insert(Session(hash));
+pub fn user_of(conn: &Connection, session: [u8; 32]) -> rusqlite::Result<Option<User>> {
+    conn.prepare_cached("SELECT u.id, u.admin FROM user_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?")?
+        .query_row(params![session, now()], |r| Ok(User { id: r.get(0)?, admin: r.get(1)?, session }))
+        .optional()
+}
+
+async fn user(app: &Shared, headers: &HeaderMap) -> Result<Option<User>, ApiError> {
+    let Some(session) = cookie(headers, "ronda_session=").map(sha256) else { return Ok(None) };
+    app.blocking(move |app| Ok(user_of(&app.conn(), session)?)).await
+}
+
+pub async fn require_session(State(app): State<Shared>, req: Request, next: Next) -> Response {
+    let mut req = match with_body(req).await {
+        Ok(req) => req,
+        Err(e) => return e.into_response(),
+    };
+    match user(&app, req.headers()).await {
+        Ok(Some(user)) => {
+            req.extensions_mut().insert(user);
             next.run(req).await
         }
         Ok(None) => ApiError::unauthorized("unauthenticated", "Log in to continue.").into_response(),
@@ -273,100 +354,259 @@ pub async fn require_session(State(app): State<Shared>, mut req: Request, next: 
     }
 }
 
+/// Runs after `require_session`.
+pub async fn require_admin(req: Request, next: Next) -> Response {
+    if req.extensions().get::<User>().is_some_and(|user| user.admin) {
+        return next.run(req).await;
+    }
+    ApiError::admin_only().into_response()
+}
+
 // ---- handlers
 
 pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
-    let authenticated = session(&app, &headers).await?.is_some();
-    let admin = app.blocking(|app| admin(&app.conn())).await?;
-    Ok(Json(serde_json::json!({
-        "setup_required": admin.is_none(),
-        "authenticated": authenticated,
-        // Told only after login: it would help someone who guesses.
-        "totp_enabled": authenticated && admin.is_some_and(|a| a.totp_secret.is_some()),
-        "version": crate::VERSION,
-    })))
+    let user = user(&app, &headers).await?;
+    app.blocking(move |app| {
+        let conn = app.conn();
+        let me = user.map(|user| {
+            conn.query_row("SELECT username, email, totp_secret IS NOT NULL FROM users WHERE id = ?", [user.id], |r| {
+                let role = if user.admin { users::Role::Admin } else { users::Role::Viewer };
+                let me = serde_json::json!({ "id": user.id.to_string(), "username": r.get::<_, String>(0)?, "email": r.get::<_, Option<String>>(1)?, "role": role });
+                Ok((me, r.get::<_, bool>(2)?))
+            })
+        });
+        let me = me.transpose()?;
+        Ok(Json(serde_json::json!({
+            "setup_required": no_user_yet(&conn)?,
+            "authenticated": me.is_some(),
+            // Told only after login: it would help someone who guesses.
+            "totp_enabled": me.as_ref().is_some_and(|(_, totp)| *totp),
+            "user": me.map(|(me, _)| me),
+            "version": crate::VERSION,
+        })))
+    })
+    .await
+}
+
+fn no_user_yet(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))
 }
 
 #[derive(Deserialize)]
 pub struct Setup {
-    setup_code: String,
+    username: String,
+    email: Option<String>,
     password: String,
 }
 
+/// The first visitor becomes the admin. After that this path only says no.
 pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Setup>) -> Result<impl IntoResponse, ApiError> {
     let done = || ApiError::conflict("already_set_up", "Ronda is already set up. Log in instead.");
-    let (token, device) = attempt(&app, &parts, move |app| {
-        if admin(&app.conn())?.is_some() {
+    let (token, hash) = attempt(&app, &parts, None, move |app| {
+        if !no_user_yet(&app.conn())? {
             return Err(done());
         }
-        if sha256(body.setup_code.trim()) != sha256(&app.setup_code) {
-            return Err(ApiError::unauthorized("invalid_setup_code", "The setup code is wrong. Copy it from the hub log."));
-        }
+        let (username, email) = (users::clean_username(&body.username)?, users::clean_email(body.email.as_deref())?);
         let hash = hash_password(&body.password)?;
-        let device = sign_device(&hash, &random_hex(16));
         let conn = app.conn();
-        if conn.execute("INSERT OR IGNORE INTO admin (id, password_hash) VALUES (1, ?)", [hash])? == 0 {
+        // Two visitors at once: one statement decides who was first.
+        let first = conn.execute(
+            "INSERT INTO users (username, email, admin, password_hash) SELECT ?, ?, 1, ? WHERE NOT EXISTS (SELECT 1 FROM users)",
+            params![username, email, hash],
+        )?;
+        if first == 0 {
             return Err(done());
         }
-        Ok((new_session(&conn)?, device))
+        Ok((new_session(&conn, conn.last_insert_rowid(), &hash)?.ok_or_else(done)?, hash))
     })
     .await?;
-    Ok(logged_in(&app, &token, &device))
+    Ok(logged_in(&app, &token, &hash))
 }
 
 #[derive(Deserialize)]
 pub struct Login {
+    /// A username or an email. A username never holds an @.
+    login: String,
     password: String,
     code: Option<String>,
 }
 
 pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Login>) -> Result<impl IntoResponse, ApiError> {
-    let (token, device) = attempt(&app, &parts, move |app| {
-        let admin = require_admin(app)?;
-        check_password(&admin, &body.password)?;
+    let name = body.login.trim().to_owned();
+    let account = app
+        .blocking(move |app| {
+            let conn = app.conn();
+            if name.contains('@') { account_where(&conn, "email", name) } else { account_where(&conn, "username", name.to_ascii_lowercase()) }
+        })
+        .await?;
+    let found = account.clone();
+    let (token, hash) = attempt(&app, &parts, account.as_ref(), move |app| {
+        let wrong = || ApiError::unauthorized("invalid_login", "The username or the password is wrong. Try again.");
+        let fits = password_fits(found.as_ref().and_then(|a| a.password_hash.as_deref()), &body.password)?;
+        let (Some(Account { id, password_hash: Some(hash), totp_secret, .. }), true) = (found, fits) else { return Err(wrong()) };
         let conn = app.conn();
-        if let Some(secret) = &admin.totp_secret {
+        if let Some(secret) = &totp_secret {
             let Some(code) = body.code.filter(|c| !c.trim().is_empty()) else {
                 return Err(ApiError::unauthorized("totp_required", "Enter the code from your authenticator app."));
             };
-            use_code(&conn, secret, &code)?;
+            use_code(&conn, id, secret, &code)?;
         }
-        Ok((new_session(&conn)?, sign_device(&admin.password_hash, &random_hex(16))))
+        Ok((new_session(&conn, id, &hash)?.ok_or_else(wrong)?, hash))
     })
     .await?;
-    Ok(logged_in(&app, &token, &device))
+    Ok(logged_in(&app, &token, &hash))
 }
 
 /// Checks a code and marks its step as used, under the one database lock.
-fn use_code(conn: &Connection, secret: &[u8], code: &str) -> Result<(), ApiError> {
-    let last: i64 = conn.query_row("SELECT totp_last_step FROM admin", [], |r| r.get(0))?;
+fn use_code(conn: &Connection, user: i64, secret: &[u8], code: &str) -> Result<(), ApiError> {
+    let last: i64 = conn.query_row("SELECT totp_last_step FROM users WHERE id = ?", [user], |r| r.get(0))?;
     let step = check_code(secret, code, last, now())?;
-    conn.execute("UPDATE admin SET totp_last_step = ?", [step])?;
+    conn.execute("UPDATE users SET totp_last_step = ? WHERE id = ?", [step, user])?;
     Ok(())
 }
 
-pub async fn logout(State(app): State<Shared>, req: Request) -> Result<impl IntoResponse, ApiError> {
-    let hash = req.extensions().get::<Session>().copied();
+pub async fn logout(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<impl IntoResponse, ApiError> {
     app.blocking(move |app| {
-        if let Some(Session(hash)) = hash {
-            app.conn().execute("DELETE FROM sessions WHERE token_hash = ?", params![hash])?;
-        }
+        app.conn().execute("DELETE FROM user_sessions WHERE token_hash = ?", params![user.session])?;
+        app.access_changed();
         Ok(())
     })
     .await?;
     Ok((StatusCode::NO_CONTENT, [set_cookie(&app, "ronda_session", "", 0)]))
 }
 
-pub async fn totp_start(State(app): State<Shared>) -> Result<Json<serde_json::Value>, ApiError> {
-    app.blocking(|app| {
-        if require_admin(app)?.totp_secret.is_some() {
+#[derive(Deserialize)]
+pub struct NewPassword {
+    current: String,
+    password: String,
+}
+
+pub async fn change_password(
+    State(app): State<Shared>,
+    Extension(user): Extension<User>,
+    parts: Parts,
+    Body(body): Body<NewPassword>,
+) -> Result<impl IntoResponse, ApiError> {
+    let account = own_account(&app, user).await?;
+    let own = account.clone();
+    let hash = attempt(&app, &parts, Some(&account), move |app| {
+        check_password(&own, &body.current)?;
+        let hash = hash_password(&body.password)?;
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        // The old hash again: a reset while this one waited in the queue must win. A reset link stays valid for the
+        // same reason, else somebody who knows the old password could void every link an admin makes.
+        if tx.execute("UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?", params![hash, user.id, own.password_hash])? == 0 {
+            return Err(ApiError::conflict("password_changed", "The password was changed at the same time. Log in again."));
+        }
+        tx.execute("DELETE FROM user_sessions WHERE user_id = ? AND token_hash <> ?", params![user.id, user.session])?;
+        tx.commit()?;
+        app.access_changed();
+        Ok(hash)
+    })
+    .await
+    .map_err(not_a_logout)?;
+    Ok((StatusCode::NO_CONTENT, [device_cookie(&app, &hash)]))
+}
+
+// ---- links: invitations and password resets
+
+#[derive(Deserialize)]
+pub struct Link {
+    token: String,
+}
+
+fn bad_link() -> ApiError {
+    ApiError::bad("invalid_link", "This link is wrong, already used or too old. Ask an admin for a new one.")
+}
+
+/// The user a link is for. The token is 256 random bits, so guesses need no limit.
+fn linked(conn: &Connection, token: &str, now: i64) -> Result<Account, ApiError> {
+    let id: Option<i64> = conn
+        .prepare_cached("SELECT user_id FROM user_links WHERE token_hash = ? AND expires_at > ?")?
+        .query_row(params![sha256(token), now], |r| r.get(0))
+        .optional()?;
+    account_where(conn, "id", id.ok_or_else(bad_link)?)?.ok_or_else(bad_link)
+}
+
+pub async fn check_link(State(app): State<Shared>, Body(body): Body<Link>) -> Result<Json<serde_json::Value>, ApiError> {
+    app.blocking(move |app| {
+        let conn = app.conn();
+        let account = linked(&conn, &body.token, app.now())?;
+        let email: Option<String> = conn.query_row("SELECT email FROM users WHERE id = ?", [account.id], |r| r.get(0))?;
+        let kind = if account.password_hash.is_some() { "reset" } else { "invite" };
+        Ok(Json(serde_json::json!({ "kind": kind, "username": account.username, "email": email })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct Accept {
+    token: String,
+    username: Option<String>,
+    email: Option<String>,
+    password: String,
+}
+
+pub async fn accept_link(State(app): State<Shared>, Body(body): Body<Accept>) -> Result<impl IntoResponse, ApiError> {
+    // Outside the attempt limits, so that strangers who use them up cannot block invitations. The token is the
+    // protection, and it is checked before anything costly.
+    let found = {
+        let token = body.token.clone();
+        app.blocking(move |app| linked(&app.conn(), &token, app.now())).await?
+    };
+    let _place = Place::take(&app, found.id)?;
+    let _one = app.hashing.acquire().await.map_err(|e| ApiError::internal("hashing queue", e))?;
+    let (token, hash) = app
+        .blocking(move |app| {
+            let hash = hash_password(&body.password)?;
+            let mut conn = app.conn();
+            let tx = conn.transaction()?;
+            let account = linked(&tx, &body.token, app.now())?;
+            if account.password_hash.is_none() {
+                let username = users::clean_username(body.username.as_deref().unwrap_or(&account.username))?;
+                let email = users::clean_email(body.email.as_deref())?;
+                tx.execute("UPDATE users SET username = ?, email = ? WHERE id = ?", params![username, email, account.id]).map_err(users::constraint)?;
+            }
+            set_password(&tx, account.id, &hash)?;
+            let token = new_session(&tx, account.id, &hash)?.ok_or_else(bad_link)?;
+            tx.commit()?;
+            app.access_changed();
+            Ok((token, hash))
+        })
+        .await?;
+    Ok(logged_in(&app, &token, &hash))
+}
+
+/// Links of a lost admin account may be in wrong hands, so all of them end: anyone could hold one.
+pub fn void_links(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM user_links", [])
+}
+
+/// For someone who lost the old password, and maybe the phone too: turns two-factor login off and ends every session.
+fn set_password(conn: &Connection, user: i64, hash: &str) -> rusqlite::Result<()> {
+    if conn.query_row("SELECT admin AND password_hash IS NOT NULL FROM users WHERE id = ?", [user], |r| r.get(0))? {
+        void_links(conn)?;
+    }
+    conn.execute("UPDATE users SET password_hash = ?, totp_secret = NULL, totp_pending = NULL WHERE id = ?", params![hash, user])?;
+    conn.execute("DELETE FROM user_sessions WHERE user_id = ?", [user])?;
+    conn.execute("DELETE FROM user_links WHERE user_id = ?", [user])?;
+    Ok(())
+}
+
+// ---- two-factor login
+
+pub async fn totp_start(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<Json<serde_json::Value>, ApiError> {
+    let account = own_account(&app, user).await?;
+    app.blocking(move |app| {
+        if account.totp_secret.is_some() {
             return Err(already_enabled());
         }
         let mut secret = [0u8; 20];
         getrandom::fill(&mut secret).map_err(|e| ApiError::internal("random", e))?;
-        app.conn().execute("UPDATE admin SET totp_pending = ?", params![secret])?;
+        app.conn().execute("UPDATE users SET totp_pending = ? WHERE id = ?", params![secret, user.id])?;
         let secret = base32(&secret);
-        let url = format!("otpauth://totp/Ronda:admin?secret={secret}&issuer=Ronda");
+        let url = format!("otpauth://totp/Ronda:{}?secret={secret}&issuer=Ronda", account.username);
         Ok(Json(serde_json::json!({ "secret": secret, "otpauth_url": url })))
     })
     .await
@@ -389,17 +629,29 @@ pub struct TotpEnable {
     code: String,
 }
 
-pub async fn totp_enable(State(app): State<Shared>, parts: Parts, Body(body): Body<TotpEnable>) -> Result<StatusCode, ApiError> {
-    attempt(&app, &parts, move |app| {
-        let admin = require_admin(app)?;
-        if admin.totp_secret.is_some() {
+pub async fn totp_enable(
+    State(app): State<Shared>,
+    Extension(user): Extension<User>,
+    parts: Parts,
+    Body(body): Body<TotpEnable>,
+) -> Result<StatusCode, ApiError> {
+    let account = own_account(&app, user).await?;
+    let own = account.clone();
+    attempt(&app, &parts, Some(&account), move |app| {
+        if own.totp_secret.is_some() {
             return Err(already_enabled());
         }
-        let Some(secret) = admin.totp_pending else {
+        let Some(secret) = own.totp_pending else {
             return Err(ApiError::conflict("totp_not_started", "Start the two-factor setup first."));
         };
-        let step = check_code(&secret, &body.code, admin.totp_last_step, now())?;
-        app.conn().execute("UPDATE admin SET totp_secret = ?, totp_pending = NULL, totp_last_step = ?", params![secret, step])?;
+        let step = check_code(&secret, &body.code, own.totp_last_step, now())?;
+        let done = app.conn().execute(
+            "UPDATE users SET totp_secret = ?1, totp_pending = NULL, totp_last_step = ?2 WHERE id = ?3 AND totp_pending = ?1",
+            params![secret, step, user.id],
+        )?;
+        if done == 0 {
+            return Err(ApiError::conflict("totp_not_started", "Start the two-factor setup again."));
+        }
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -412,30 +664,48 @@ pub struct TotpDisable {
     code: String,
 }
 
-pub async fn totp_disable(State(app): State<Shared>, parts: Parts, Body(body): Body<TotpDisable>) -> Result<StatusCode, ApiError> {
-    attempt(&app, &parts, move |app| {
-        let admin = require_admin(app)?;
-        let Some(secret) = &admin.totp_secret else {
+pub async fn totp_disable(
+    State(app): State<Shared>,
+    Extension(user): Extension<User>,
+    parts: Parts,
+    Body(body): Body<TotpDisable>,
+) -> Result<StatusCode, ApiError> {
+    let account = own_account(&app, user).await?;
+    let own = account.clone();
+    attempt(&app, &parts, Some(&account), move |app| {
+        let Some(secret) = &own.totp_secret else {
             return Err(ApiError::conflict("totp_not_enabled", "Two-factor login is already off."));
         };
-        check_password(&admin, &body.password)?;
+        check_password(&own, &body.password)?;
         let conn = app.conn();
-        use_code(&conn, secret, &body.code)?;
-        conn.execute("UPDATE admin SET totp_secret = NULL, totp_pending = NULL", [])?;
+        use_code(&conn, user.id, secret, &body.code)?;
+        conn.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", [user.id])?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
     .map_err(not_a_logout)
 }
 
-/// For `ronda-hub reset-password`: whoever can run it owns the data anyway, so it also turns
-/// two-factor login off (a lost phone would lock the admin out for good) and ends every session.
-pub fn reset_password(conn: &mut Connection, password: &str) -> Result<(), ApiError> {
+/// For `ronda-hub reset-password`: whoever can run it owns the data anyway. Returns the username.
+/// Without a name it takes the only admin, and makes one when the hub has no user yet.
+pub fn reset_password(conn: &mut Connection, username: Option<&str>, password: &str) -> Result<String, ApiError> {
     let hash = hash_password(password)?;
     let tx = conn.transaction()?;
-    tx.execute("INSERT OR REPLACE INTO admin (id, password_hash) VALUES (1, ?)", [hash])?;
-    tx.execute("DELETE FROM sessions", [])?;
-    Ok(tx.commit()?)
+    tx.execute("INSERT INTO users (username, admin) SELECT 'admin', 1 WHERE NOT EXISTS (SELECT 1 FROM users)", [])?;
+    let name = match username {
+        Some(name) => name.to_ascii_lowercase(),
+        None => {
+            let admins: Vec<String> = tx.prepare("SELECT username FROM users WHERE admin ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            match <[String; 1]>::try_from(admins) {
+                Ok([name]) => name,
+                Err(names) => return Err(ApiError::bad("which_user", format!("There are several admins. Add a username: {}.", names.join(", ")))),
+            }
+        }
+    };
+    let account = account_where(&tx, "username", name)?.ok_or_else(|| ApiError::not_found("There is no user with this name."))?;
+    set_password(&tx, account.id, &hash)?;
+    tx.commit()?;
+    Ok(account.username)
 }
 
 #[cfg(test)]
@@ -451,6 +721,16 @@ pub fn current_code(secret_base32: &str, step_offset: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cheaper or dearer hash would tell in how long the answer takes whether a user exists.
+    #[test]
+    fn an_unknown_user_costs_as_much_as_a_wrong_password() {
+        let cost = |hash: &str| hash.rsplitn(3, '$').last().unwrap().to_owned();
+        let real = hash_password("long enough").ok().unwrap();
+        assert_eq!(cost(NO_PASSWORD), cost(&real));
+        assert_eq!(NO_PASSWORD.len(), real.len());
+        assert!(!password_fits(None, "long enough").ok().unwrap());
+    }
 
     #[test]
     fn totp_matches_rfc_6238() {

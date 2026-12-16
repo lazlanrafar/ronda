@@ -1,6 +1,7 @@
 <script lang="ts">
   import { bytes } from '../format'
   import { serverHref } from '../nav'
+  import { isAdmin } from '../store.svelte'
   import type { ServerSummary } from '../types'
   import Forecast from './Forecast.svelte'
   import Icon from './Icon.svelte'
@@ -34,7 +35,7 @@
       </span>
       <span class="text-xs whitespace-nowrap">{bytes(s.top.mem_bytes)} RAM</span>
     </div>
-  {:else if s.status === 'pending'}
+  {:else if s.status === 'pending' && isAdmin()}
     <p class="text-muted-ink text-xs">Lost the install command? Open the server settings and rotate the token.</p>
   {/if}
 </li>

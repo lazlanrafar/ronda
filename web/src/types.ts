@@ -47,7 +47,19 @@ export type Enrolled = { server: ServerSummary; install_command: string }
 export type Range = '1h' | '24h' | '7d' | '30d'
 export type Point = { t: number; cpu: number; mem: number; disk: number; rx: number; tx: number }
 export type GroupPoint = { t: number; cpu: number; mem_bytes: number }
-export type Me = { setup_required: boolean; authenticated: boolean; totp_enabled: boolean; version: string }
+export type Role = 'admin' | 'viewer'
+export type Me = {
+  setup_required: boolean; authenticated: boolean; totp_enabled: boolean; version: string
+  user: { id: string; username: string; email: string | null; role: Role } | null // null before login
+}
+export type LinkInfo = { kind: 'invite' | 'reset'; username: string; email: string | null }
+export type User = {
+  id: string; username: string; email: string | null; role: Role; status: 'invited' | 'active'; totp_enabled: boolean
+  group_ids: string[]; server_ids: string[] // given directly, without those of the groups
+  link_expires_at: number | null // of an unused link
+}
+export type Invited = { user: User; link: string } // the link is shown once
+export type ServerGroup = { id: string; name: string; server_ids: string[]; user_ids: string[] }
 export type Settings = {
   telegram_token_set: boolean; telegram_chat_id: string; ping_url: string
   webhook_set: boolean // the address holds a secret, so it is never sent back

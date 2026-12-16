@@ -4,7 +4,6 @@
   import Form from '../components/Form.svelte'
   import Mute from '../components/Mute.svelte'
   import SecretField from '../components/SecretField.svelte'
-  import Totp from '../components/Totp.svelte'
   import { loadServers } from '../store.svelte'
   import type { Settings } from '../types'
 
@@ -83,7 +82,6 @@
     <Card icon="mute" title="Mute every server" note="Holds all messages back, for example during maintenance. The alert log goes on.">
       <Mute until={saved.muted_until} who="every server" run={mute} />
     </Card>
-    <Totp />
   {:else if !error}
     <p class="text-muted-ink" role="status">Loading settings.</p>
   {/if}

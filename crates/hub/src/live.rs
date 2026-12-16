@@ -36,7 +36,7 @@ const MAX_MESSAGES: u32 = 100;
 
 #[derive(Clone)]
 pub enum Event {
-    Server(Arc<str>),
+    Server { id: i64, json: Arc<str> },
     /// `full` also holds the report, for the page of that one server.
     Live { id: i64, brief: Arc<str>, full: Arc<str> },
 }

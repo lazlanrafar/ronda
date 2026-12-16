@@ -155,6 +155,60 @@ CREATE TABLE disk_snapshots (
 );
 INSERT INTO disk_snapshots (server_id, day, json)
 SELECT server_id, json_extract(json, '$.scanned_at') / 86400, json FROM latest_disk_usage;
+",
+"
+-- password_hash is NULL until the invitation is accepted.
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE,
+  email TEXT UNIQUE COLLATE NOCASE,
+  admin INTEGER NOT NULL,
+  password_hash TEXT,
+  totp_secret BLOB,
+  totp_pending BLOB,
+  totp_last_step INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO users (id, username, admin, password_hash, totp_secret, totp_pending, totp_last_step)
+SELECT 1, 'admin', 1, password_hash, totp_secret, totp_pending, totp_last_step FROM admin;
+CREATE TABLE user_sessions (
+  token_hash BLOB PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX user_sessions_user ON user_sessions (user_id);
+INSERT INTO user_sessions SELECT s.token_hash, u.id, s.expires_at FROM sessions s JOIN users u;
+DROP TABLE sessions;
+DROP TABLE admin;
+-- An invitation or a password reset. At most one per user.
+CREATE TABLE user_links (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  token_hash BLOB NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL
+);
+CREATE TABLE server_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE);
+CREATE TABLE server_group_servers (
+  group_id INTEGER NOT NULL REFERENCES server_groups(id) ON DELETE CASCADE,
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  PRIMARY KEY (group_id, server_id)
+) WITHOUT ROWID;
+CREATE INDEX server_group_servers_server ON server_group_servers (server_id);
+CREATE TABLE user_server_groups (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  group_id INTEGER NOT NULL REFERENCES server_groups(id) ON DELETE CASCADE,
+  PRIMARY KEY (user_id, group_id)
+) WITHOUT ROWID;
+CREATE INDEX user_server_groups_group ON user_server_groups (group_id);
+CREATE TABLE user_servers (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  PRIMARY KEY (user_id, server_id)
+) WITHOUT ROWID;
+CREATE INDEX user_servers_server ON user_servers (server_id);
+-- What a viewer may see. The one place that says so.
+CREATE VIEW visible AS
+  SELECT user_id, server_id FROM user_servers
+  UNION
+  SELECT u.user_id, s.server_id FROM user_server_groups u JOIN server_group_servers s ON s.group_id = u.group_id;
 "];
 
 pub fn open(dir: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
@@ -237,6 +291,6 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
         crate::disk::refresh_forecast(&tx, id, now)?;
         tx.commit()?;
     }
-    crate::lock(lock).execute("DELETE FROM sessions WHERE expires_at < ?", [now])?;
+    crate::lock(lock).execute("DELETE FROM user_sessions WHERE expires_at < ?", [now])?;
     Ok(())
 }

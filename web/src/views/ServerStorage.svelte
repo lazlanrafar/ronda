@@ -9,7 +9,7 @@
   import Icon from '../components/Icon.svelte'
   import StorageBar from '../components/StorageBar.svelte'
   import { ago, bytes, pct, usedLeft } from '../format'
-  import { store } from '../store.svelte'
+  import { isAdmin, store } from '../store.svelte'
   import type { Disk, DiskUsage, ServerSummary } from '../types'
   import { storage } from '../usage'
 
@@ -22,6 +22,8 @@
   const data = $derived(storage(disks, usage?.items ?? []))
   const share = (n: number) => (data.whole ? (n / data.whole) * 100 : 0)
   let all = $state<Record<string, boolean>>({})
+  // Without this every new report would reset what the reader opened or closed.
+  let opened = $state<Record<string, boolean>>({})
 </script>
 
 <Card icon="disk" title="What fills the SSD" note={usage ? `${bytes(data.used)} in use. Scanned ${ago(usage.scanned_at, store.now)}. Read only, Ronda never deletes.` : 'The first scan has not arrived yet.'}>
@@ -61,11 +63,11 @@
 </Card>
 
 <Growth id={server.id} scanned={usage?.scanned_at} />
-<Cleanup items={usage?.items ?? []} />
+{#if isAdmin()}<Cleanup items={usage?.items ?? []} />{/if}
 
 {#each data.parts as part, i (part.kind)}
   {@const shown = all[part.kind] ? part.items : part.items.slice(0, FEW)}
-  <details class="group bg-card min-w-0 border" open={i === 0}>
+  <details class="group bg-card min-w-0 border" bind:open={() => opened[part.kind] ?? i === 0, (v) => (opened[part.kind] = v)}>
     <summary class="hover:bg-muted flex min-h-14 list-none items-center gap-3 px-4 py-2.5 sm:px-6 [&::-webkit-details-marker]:hidden">
       <span class="bg-tile text-muted-ink grid size-[34px] shrink-0 place-items-center border"><Icon name={part.kind === 'folder' ? 'project' : part.kind} /></span>
       <span class="min-w-0 flex-1">

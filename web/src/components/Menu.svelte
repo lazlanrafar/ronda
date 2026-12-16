@@ -15,8 +15,10 @@
     children: Snippet
     /** The last items, always in view. */
     bottom?: Snippet
+    /** Also opens while a mouse is over it. */
+    hover?: boolean
   }
-  let { label, button, buttonClass, panelClass, onopen, top, children, bottom }: Props = $props()
+  let { label, button, buttonClass, panelClass, onopen, top, children, bottom, hover = false }: Props = $props()
 
   const id = $props.id()
   let open = $state(false)
@@ -25,16 +27,32 @@
   let list = $state<HTMLElement>()
   let typed = ''
   let typedAt = 0
+  /** Open only because of the mouse: the focus stays where it was, and a click keeps the menu open. */
+  let hovering = false
+  let leaving: ReturnType<typeof setTimeout> | undefined
 
   const items = () => [...(list?.querySelectorAll<HTMLElement>('[role^=menuitem]') ?? [])]
 
   async function show() {
     onopen?.()
+    hovering = false
     open = true
     await tick()
     const all = items()
     const target = root.querySelector('input') ?? all.find((i) => i.ariaChecked === 'true') ?? all[0] ?? list
     target?.focus()
+  }
+
+  function enter(e: PointerEvent) {
+    clearTimeout(leaving)
+    if (!hover || open || e.pointerType !== 'mouse') return
+    onopen?.()
+    open = hovering = true
+  }
+
+  /** Waits a moment, so that the mouse can cross the gap to the menu. */
+  function leave() {
+    leaving = setTimeout(() => hovering && hide(false), 200)
   }
 
   function hide(refocus = true) {
@@ -83,10 +101,16 @@
   onpointerdown={(e) => {
     if (open && !root.contains(e.target as Node)) hide(false)
   }}
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && open && hovering) hide(false)
+  }}
 />
 
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   bind:this={root}
+  onpointerenter={enter}
+  onpointerleave={leave}
   class="relative min-w-0"
   onfocusout={(e) => {
     if (open && e.relatedTarget && !root.contains(e.relatedTarget as Node)) hide(false)
@@ -100,7 +124,7 @@
     aria-haspopup="menu"
     aria-expanded={open}
     aria-controls={open ? id : undefined}
-    onclick={() => (open ? hide() : show())}
+    onclick={() => (open && !hovering ? hide() : show())}
     onkeydown={(e) => {
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
       e.preventDefault()

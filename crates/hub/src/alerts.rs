@@ -125,7 +125,7 @@ pub fn tick(app: &App, now: i64) -> Result<(), ApiError> {
     let tx = conn.transaction()?;
     let hub_mute_ended = tx.execute("UPDATE settings SET muted_until = 0 WHERE muted_until BETWEEN 1 AND ?", [now])? > 0;
     let mut changed = Vec::new();
-    for server in monitor::servers(&tx)? {
+    for server in monitor::servers(&tx, None)? {
         let own_mute_ended = tx
             .prepare_cached("UPDATE servers SET muted_until = 0 WHERE id = ? AND muted_until BETWEEN 1 AND ?")?
             .execute(params![server.id, now])?
@@ -275,13 +275,15 @@ pub struct AlertPage {
     next: Option<i64>,
 }
 
-pub fn page(conn: &Connection, server: Option<i64>, before: Option<i64>, limit: usize) -> rusqlite::Result<AlertPage> {
+/// `viewer` limits the log to the servers that user may see.
+pub fn page(conn: &Connection, viewer: Option<i64>, server: Option<i64>, before: Option<i64>, limit: usize) -> rusqlite::Result<AlertPage> {
+    let mine = if viewer.is_some() { "a.server_id IN (SELECT server_id FROM visible WHERE user_id = ?) AND" } else { "" };
     let filter = if server.is_some() { "a.server_id = ? AND" } else { "" };
-    let args = server.into_iter().chain([before.unwrap_or(i64::MAX), limit as i64 + 1]).map(Sql::from);
+    let args = viewer.into_iter().chain(server).chain([before.unwrap_or(i64::MAX), limit as i64 + 1]).map(Sql::from);
     let mut items: Vec<AlertEvent> = conn
         .prepare_cached(&format!(
             "SELECT a.id, a.server_id, s.name, a.kind, a.subject, a.message, a.opened_at, a.resolved_at, a.muted
-             FROM alerts a JOIN servers s ON s.id = a.server_id WHERE {filter} a.id < ? ORDER BY a.id DESC LIMIT ?"
+             FROM alerts a JOIN servers s ON s.id = a.server_id WHERE {mine} {filter} a.id < ? ORDER BY a.id DESC LIMIT ?"
         ))?
         .query_map(rusqlite::params_from_iter(args), |r| {
             Ok(AlertEvent {

@@ -118,7 +118,7 @@ U
     sleep 1
   done
   echo "ronda: $("$BIN" --version) runs on $listen. Point your https proxy for $url at it."
-  echo "ronda: first time? The setup code is in: journalctl -u ronda-hub | grep 'Setup code'"
+  echo "ronda: first time? Open the hub now: the first visitor becomes the admin"
 }
 
 main "$@"

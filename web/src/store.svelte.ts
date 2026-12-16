@@ -11,6 +11,9 @@ export const store = $state({
   now: Date.now() / 1000,
 })
 
+/** A viewer only looks. The hub refuses the rest too; this hides what would not work. */
+export const isAdmin = () => store.me?.user?.role === 'admin'
+
 /** The last live sample per server, and when it came. */
 let samples = $state.raw<Record<string, Live & { at: number }>>({})
 const LIVE_MS = 3000
@@ -93,10 +96,15 @@ export function watchServer(id: string) {
 export function follow(): () => void {
   let source: EventSource | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
+  const refresh = () => {
+    loadMe()
+    loadServers()
+  }
   const connect = () => {
     const es = (source = new EventSource(`/api/events${watched && `?server=${encodeURIComponent(watched)}`}`))
     es.onopen = () => {
-      if (!store.live) loadServers()
+      // The hub also ends the stream when the role or the access of the user changed.
+      if (!store.live) refresh()
       store.live = true
     }
     es.onerror = () => {
@@ -116,7 +124,7 @@ export function follow(): () => void {
   const onVisibility = () => {
     stop()
     if (document.visibilityState === 'hidden') return
-    loadServers()
+    refresh()
     connect()
   }
   document.addEventListener('visibilitychange', onVisibility)

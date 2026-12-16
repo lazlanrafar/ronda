@@ -1,8 +1,10 @@
 //! Routes, errors and request rules. The contract is docs/contract.md.
 use crate::{
-    alerts, apps, auth, db, disk,
+    alerts, apps,
+    auth::{self, User},
+    db, disk,
     live::{self, Viewer},
-    monitor, notify, App, Shared, VERSION,
+    monitor, notify, users, App, Shared, VERSION,
 };
 use axum::{
     body::to_bytes,
@@ -13,7 +15,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
     Extension, Json, Router,
 };
 use futures_util::stream::{self, Stream};
@@ -43,6 +45,9 @@ impl ApiError {
     }
     pub fn conflict(code: &'static str, message: &str) -> Self {
         Self::new(StatusCode::CONFLICT, code, message)
+    }
+    pub fn admin_only() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "admin_only", "Only an admin can do this.")
     }
     pub fn not_found(message: &str) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)
@@ -84,6 +89,13 @@ async fn read_body(req: Request, limit: usize, too_large: &str) -> Result<axum::
 
 /// A JSON body of at most 64 KB.
 pub struct Body<T>(pub T);
+
+/// Takes the whole body in first, so that nobody can hold a request open between a check and the handler.
+pub async fn with_body(req: Request) -> Result<Request, ApiError> {
+    let (parts, body) = req.into_parts();
+    let bytes = read_body(Request::new(body), 64 * 1024, "The request is larger than 64 KB.").await?;
+    Ok(Request::from_parts(parts, bytes.into()))
+}
 
 impl<T: DeserializeOwned> FromRequest<Shared> for Body<T> {
     type Rejection = ApiError;
@@ -144,29 +156,44 @@ async fn security_headers(req: Request, next: Next) -> Response {
 // ---- router
 
 pub fn router(app: Shared) -> Router {
-    let private = Router::new()
+    // What a viewer may call. Handlers here that name a server use `monitor::server_for`.
+    let everyone = Router::new()
         .route("/api/logout", post(auth::logout))
+        .route("/api/me", patch(users::update_me))
+        .route("/api/me/password", post(auth::change_password))
         .route("/api/totp/start", post(auth::totp_start))
         .route("/api/totp/enable", post(auth::totp_enable))
         .route("/api/totp/disable", post(auth::totp_disable))
-        .route("/api/servers", get(list_servers).post(create_server))
-        .route("/api/servers/{id}", patch(update_server).get(get_server).delete(delete_server))
-        .route("/api/servers/{id}/rotate", post(rotate_token))
+        .route("/api/servers", get(list_servers))
+        .route("/api/servers/{id}", get(get_server))
         .route("/api/servers/{id}/history", get(history))
-        .route("/api/servers/{id}/apps", get(list_apps).put(watch_app))
+        .route("/api/servers/{id}/apps", get(list_apps))
         .route("/api/servers/{id}/growth", get(growth))
-        .route("/api/servers/{id}/mute", post(mute_server))
         .route("/api/alerts", get(alert_log))
+        .route("/api/events", get(events));
+    let admins = Router::new()
+        .route("/api/servers", post(create_server))
+        .route("/api/servers/{id}", patch(update_server).delete(delete_server))
+        .route("/api/servers/{id}/rotate", post(rotate_token))
+        .route("/api/servers/{id}/apps", put(watch_app))
+        .route("/api/servers/{id}/mute", post(mute_server))
         .route("/api/mute", post(mute_all))
-        .route("/api/settings/test-webhook", post(test_webhook))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/test-telegram", post(test_telegram))
-        .route("/api/events", get(events))
-        .route_layer(middleware::from_fn_with_state(app.clone(), auth::require_session));
+        .route("/api/settings/test-webhook", post(test_webhook))
+        .route("/api/users", get(users::list).post(users::invite))
+        .route("/api/users/{id}", patch(users::update).delete(users::delete))
+        .route("/api/users/{id}/link", post(users::renew_link))
+        .route("/api/groups", get(users::list_groups).post(users::create_group))
+        .route("/api/groups/{id}", patch(users::update_group).delete(users::delete_group))
+        .route_layer(middleware::from_fn(auth::require_admin));
+    let private = everyone.merge(admins).route_layer(middleware::from_fn_with_state(app.clone(), auth::require_session));
     let browser = Router::new()
         .route("/api/me", get(auth::me))
         .route("/api/setup", post(auth::setup))
         .route("/api/login", post(auth::login))
+        .route("/api/link/check", post(auth::check_link))
+        .route("/api/link/accept", post(auth::accept_link))
         .merge(private)
         .route_layer(middleware::from_fn_with_state(app.clone(), csrf));
     Router::new()
@@ -263,7 +290,7 @@ fn parse_id(id: &str) -> Result<i64, ApiError> {
     id.parse().map_err(|_| ApiError::not_found("This server does not exist."))
 }
 
-fn clean_name(name: &str) -> Result<String, ApiError> {
+pub fn clean_name(name: &str) -> Result<String, ApiError> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 64 || name.contains(char::is_control) {
         return Err(ApiError::bad("invalid_name", "Use a name of 1 to 64 characters."));
@@ -279,25 +306,19 @@ struct Enrolled {
 
 /// A new token and the command that holds it. The server's name must never be part of the command.
 fn enroll_command(app: &App) -> Result<(String, String), ApiError> {
-    let url = &app.config.public_url;
-    if url.is_empty() {
-        return Err(ApiError::conflict(
-            "public_url_missing",
-            "Set RONDA_PUBLIC_URL on the hub, for example https://ronda.example.com, and restart it.",
-        ));
-    }
+    let url = app.public_url()?;
     let token = format!("rnd_{}", auth::random_hex(32));
     let command = format!("curl -fsSL {url}/install.sh | sudo sh -s -- --hub {url} --token {token}");
     Ok((token, command))
 }
 
-async fn list_servers(State(app): State<Shared>) -> Result<Json<Vec<monitor::Summary>>, ApiError> {
-    app.blocking(|app| Ok(Json(summaries(app)?))).await
+async fn list_servers(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<Json<Vec<monitor::Summary>>, ApiError> {
+    app.blocking(move |app| Ok(Json(summaries(app, user.viewer())?))).await
 }
 
-fn summaries(app: &App) -> Result<Vec<monitor::Summary>, ApiError> {
+fn summaries(app: &App, viewer: Option<i64>) -> Result<Vec<monitor::Summary>, ApiError> {
     let conn = app.conn();
-    monitor::servers(&conn)?.into_iter().map(|s| monitor::load_summary(&conn, s, app.now())).collect()
+    monitor::servers(&conn, viewer)?.into_iter().map(|s| monitor::load_summary(&conn, s, app.now())).collect()
 }
 
 #[derive(Deserialize)]
@@ -317,11 +338,11 @@ async fn create_server(State(app): State<Shared>, Body(body): Body<NewServer>) -
     .await
 }
 
-async fn get_server(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn get_server(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let conn = app.conn();
-        let server = monitor::server(&conn, id)?;
+        let server = monitor::server_for(&conn, user, id)?;
         let report = monitor::latest_report(&conn, id)?;
         let disk_usage = disk::latest(&conn, id)?;
         let server = monitor::summary(&conn, server, report.as_ref(), app.now())?;
@@ -383,6 +404,7 @@ async fn delete_server(State(app): State<Shared>, Path(id): Path<String>) -> Res
         monitor::server(&conn, id)?;
         conn.execute("DELETE FROM servers WHERE id = ?", [id])?;
         live::disconnect(app, id);
+        app.access_changed();
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -427,6 +449,7 @@ struct GroupPoint {
 
 async fn history(
     State(app): State<Shared>,
+    Extension(user): Extension<User>,
     Path(id): Path<String>,
     query: Result<Query<HistoryQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, ApiError> {
@@ -443,7 +466,7 @@ async fn history(
     };
     app.blocking(move |app| {
         let conn = app.conn();
-        monitor::server(&conn, id)?;
+        monitor::server_for(&conn, user, id)?;
         let from = app.now() - range;
         let Some(group) = q.group else {
             let points: Vec<Point> = conn
@@ -471,11 +494,11 @@ async fn history(
     .await
 }
 
-async fn list_apps(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Vec<apps::WatchedApp>>, ApiError> {
+async fn list_apps(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Vec<apps::WatchedApp>>, ApiError> {
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let conn = app.conn();
-        Ok(Json(apps::list(&conn, &monitor::server(&conn, id)?)?))
+        Ok(Json(apps::list(&conn, &monitor::server_for(&conn, user, id)?)?))
     })
     .await
 }
@@ -513,6 +536,7 @@ struct GrowthQuery {
 
 async fn growth(
     State(app): State<Shared>,
+    Extension(user): Extension<User>,
     Path(id): Path<String>,
     query: Result<Query<GrowthQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<disk::Growth>, ApiError> {
@@ -521,7 +545,7 @@ async fn growth(
     let days = days.ok_or_else(|| ApiError::bad("invalid_days", "Use 1 to 30 days."))?;
     app.blocking(move |app| {
         let conn = app.conn();
-        monitor::server(&conn, id)?;
+        monitor::server_for(&conn, user, id)?;
         Ok(Json(disk::growth(&conn, id, days)?))
     })
     .await
@@ -536,11 +560,19 @@ struct AlertQuery {
 
 async fn alert_log(
     State(app): State<Shared>,
+    Extension(user): Extension<User>,
     query: Result<Query<AlertQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<alerts::AlertPage>, ApiError> {
     let Query(q) = query.map_err(|_| ApiError::bad("invalid_query", "Use whole numbers for before and limit."))?;
     let server = q.server.as_deref().map(parse_id).transpose()?;
-    app.blocking(move |app| Ok(Json(alerts::page(&app.conn(), server, q.before, q.limit.unwrap_or(50).clamp(1, 200))?))).await
+    app.blocking(move |app| {
+        let conn = app.conn();
+        if let Some(id) = server {
+            monitor::server_for(&conn, user, id)?;
+        }
+        Ok(Json(alerts::page(&conn, user.viewer(), server, q.before, q.limit.unwrap_or(50).clamp(1, 200))?))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -587,7 +619,7 @@ async fn mute_all(State(app): State<Shared>, Body(body): Body<Mute>) -> Result<J
             alerts::announce(&tx, now)?;
             tx.commit()?;
         }
-        summaries(app)?.iter().for_each(|s| app.publish(s));
+        summaries(app, None)?.iter().for_each(|s| app.publish(s));
         load_settings(app)
     })
     .await
@@ -695,42 +727,63 @@ struct EventQuery {
     server: Option<String>,
 }
 
-/// A stream ends on shutdown and within a minute of its session ending; the browser then reconnects.
+/// A stream ends on shutdown, when its session ends and when its user may see other servers; the browser then reconnects.
 async fn events(
     State(app): State<Shared>,
-    Extension(auth::Session(session)): Extension<auth::Session>,
+    Extension(user): Extension<User>,
     query: Result<Query<EventQuery>, axum::extract::rejection::QueryRejection>,
-) -> (HeaderMap, Sse<impl Stream<Item = Result<Event, Infallible>>>) {
+) -> Result<(HeaderMap, Sse<impl Stream<Item = Result<Event, Infallible>>>), ApiError> {
     let mut rx = app.events.subscribe();
     let mut stopping = app.stopping.subscribe();
+    // Subscribed before the access is read, so no change falls in between.
+    let mut access = app.access.subscribe();
+    let look = move |app: &App| {
+        let conn = app.conn();
+        let user = auth::user_of(&conn, user.session)?;
+        user.map(|user| Ok::<_, ApiError>((user, users::scope(&conn, user)?))).transpose()
+    };
+    let Some((user, scope)) = app.blocking(look).await? else { return Err(ApiError::unauthorized("unauthenticated", "Log in to continue.")) };
+    // Sessions expire without a signal.
     let mut recheck = tokio::time::interval(Duration::from_secs(60));
     recheck.reset();
     let chosen: Option<i64> = query.ok().and_then(|q| q.0.server?.parse().ok());
     let viewer = Viewer::new(&app);
     let mut queue: VecDeque<(&str, Arc<str>)> = VecDeque::new();
+    let mut doubt = false;
     let next = async move || loop {
         let _ = &viewer;
+        // First, so that nothing waiting in the queue gets out after the access is gone.
+        if doubt || access.has_changed().unwrap_or(true) {
+            access.mark_unchanged();
+            doubt = false;
+            if !matches!(app.blocking(look).await, Ok(Some((_, now))) if now == scope) {
+                return None;
+            }
+        }
         if let Some((name, json)) = queue.pop_front() {
             return Some(Ok(Event::default().event(name).data(&*json)));
         }
+        let allowed = |id: i64| scope.as_ref().is_none_or(|scope| scope.contains(&id));
         tokio::select! {
             event = rx.recv() => match event {
-                Ok(live::Event::Server(json)) => queue.push_back(("server", json)),
-                Ok(live::Event::Live { id, brief, full }) => queue.push_back(("live", if chosen == Some(id) { full } else { brief })),
+                Ok(live::Event::Server { id, json }) if allowed(id) => queue.push_back(("server", json)),
+                Ok(live::Event::Live { id, brief, full }) if allowed(id) => queue.push_back(("live", if chosen == Some(id) { full } else { brief })),
+                Ok(_) => {}
                 // A slow browser missed updates: send the current state of every server instead.
                 Err(RecvError::Lagged(_)) => {
                     rx = rx.resubscribe();
-                    let all = app.blocking(summaries).await.ok()?;
+                    let all = app.blocking(move |app| summaries(app, user.viewer())).await.ok()?;
                     queue.extend(all.iter().filter_map(|s| serde_json::to_string(s).ok()).map(|json| ("server", json.into())));
                 }
                 Err(RecvError::Closed) => return None,
             },
-            _ = recheck.tick() => if !auth::session_valid(&app, session).await.unwrap_or(false) { return None },
+            _ = recheck.tick() => doubt = true,
+            _ = access.changed() => doubt = true,
             () = async { let _ = stopping.wait_for(|s| *s).await; } => return None,
         }
     };
     let stream = stream::unfold(next, |mut next| async move { next().await.map(|event| (event, next)) });
     // Nginx would otherwise hold events back.
     let headers = HeaderMap::from_iter([(HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"))]);
-    (headers, Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+    Ok((headers, Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))))
 }

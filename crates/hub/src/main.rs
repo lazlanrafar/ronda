@@ -10,6 +10,7 @@ mod monitor;
 mod notify;
 #[cfg(test)]
 mod tests;
+mod users;
 
 use api::ApiError;
 use rusqlite::Connection;
@@ -45,9 +46,10 @@ pub struct App {
     /// The live connection of each server. Dropping the sender ends it.
     pub agents: Mutex<HashMap<i64, oneshot::Sender<()>>>,
     pub stopping: watch::Sender<bool>,
+    /// Says that a session ended or that somebody may see other servers now, so event streams look again.
+    pub access: watch::Sender<()>,
     pub limiter: Mutex<auth::Limiter>,
     pub hashing: Semaphore,
-    pub setup_code: String,
     pub started: i64,
     pub telegram_api: String,
     /// The time the tests set; 0 is the real one.
@@ -66,9 +68,9 @@ impl App {
             viewers: watch::channel(0).0,
             agents: Mutex::default(),
             stopping: watch::channel(false).0,
+            access: watch::channel(()).0,
             limiter: Mutex::default(),
             hashing: Semaphore::new(1),
-            setup_code: auth::random_hex(8),
             started,
             telegram_api: "https://api.telegram.org".into(),
             #[cfg(test)]
@@ -98,10 +100,21 @@ impl App {
     }
 
     pub fn publish(&self, summary: &monitor::Summary) {
-        if let Ok(json) = serde_json::to_string(summary) {
+        if let (Ok(id), Ok(json)) = (summary.id.parse(), serde_json::to_string(summary)) {
             // An error only means that no browser is listening.
-            let _ = self.events.send(live::Event::Server(json.into()));
+            let _ = self.events.send(live::Event::Server { id, json: json.into() });
         }
+    }
+
+    /// Call it after the change is committed.
+    pub fn access_changed(&self) {
+        self.access.send_replace(());
+    }
+
+    pub fn public_url(&self) -> Result<&str, ApiError> {
+        Some(self.config.public_url.as_str()).filter(|url| !url.is_empty()).ok_or_else(|| {
+            ApiError::conflict("public_url_missing", "Set RONDA_PUBLIC_URL on the hub, for example https://ronda.example.com, and restart it.")
+        })
     }
 }
 
@@ -148,7 +161,7 @@ fn main() -> ExitCode {
         }
         Some("healthcheck") => healthcheck(),
         Some("reset-password") => reset_password(),
-        Some(_) => Err("usage: ronda-hub [healthcheck | reset-password | --version]".into()),
+        Some(_) => Err("usage: ronda-hub [healthcheck | reset-password [USERNAME] | --version]".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -174,15 +187,15 @@ fn reset_password() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("Type the new password (at least {} characters) and press Enter:", auth::MIN_PASSWORD);
     let mut password = String::new();
     std::io::stdin().read_line(&mut password)?;
-    auth::reset_password(&mut conn, password.trim_end_matches(['\r', '\n'])).map_err(|e| e.message)?;
-    eprintln!("The password is changed, two-factor login is off and every session is logged out.");
+    let username = auth::reset_password(&mut conn, env::args().nth(2).as_deref(), password.trim_end_matches(['\r', '\n'])).map_err(|e| e.message)?;
+    eprintln!("The password of \"{username}\" is changed, two-factor login is off and every session of this user is logged out.");
     Ok(())
 }
 
 fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new(config()?, now())?;
-    if app.conn().query_row("SELECT count(*) FROM admin", [], |r| r.get::<_, i64>(0))? == 0 {
-        println!("Setup code: {}", app.setup_code);
+    if app.conn().query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0))? == 0 {
+        println!("No user yet: the first visitor becomes the admin. Open Ronda now and create your account.");
     }
     if app.config.public_url.is_empty() {
         eprintln!("RONDA_PUBLIC_URL is not set: servers cannot be added until it is.");

@@ -134,6 +134,11 @@
   }
   .input {
     @apply bg-bg border-field placeholder:text-muted-ink min-h-10 w-full border px-3 text-[13px] disabled:opacity-50;
+    /* The border alone shows the focus. High contrast mode still draws the transparent outline. */
+    &:focus-visible {
+      border-color: var(--c-ink);
+      outline-color: transparent;
+    }
     /* 16px stops iOS from zooming into the field. */
     @media (pointer: coarse) {
       font-size: 16px;

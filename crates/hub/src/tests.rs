@@ -42,10 +42,25 @@ impl Hub {
 
     async fn ready() -> Hub {
         let mut hub = Hub::fresh();
-        let res = hub.call("POST", "/api/setup", json!({ "setup_code": hub.app.setup_code, "password": PASSWORD })).await;
+        let res = hub.call("POST", "/api/setup", json!({ "username": "admin", "password": PASSWORD })).await;
         assert_eq!(res.status(), 204);
         hub.keep_cookie(&res);
         hub
+    }
+
+    /// The same hub, seen by somebody else.
+    fn with(&self, cookie: &str) -> Visitor {
+        Visitor(std::mem::ManuallyDrop::new(Hub { app: self.app.clone(), cookie: cookie.into() }))
+    }
+
+    /// Invites a user, accepts for them and returns their id and browser.
+    async fn join(&self, name: &str, role: &str, groups: &[&str], servers: &[&str]) -> (String, Visitor) {
+        let body = json!({ "username": name, "role": role, "group_ids": groups, "server_ids": servers });
+        let invited = self.json("POST", "/api/users", body).await;
+        let res = self.with("").call("POST", "/api/link/accept", json!({ "token": link_token(&invited), "password": PASSWORD })).await;
+        assert_eq!(res.status(), 204);
+        let cookie = session_cookie(&res);
+        (invited["user"]["id"].as_str().unwrap().into(), self.with(&cookie))
     }
 
     fn keep_cookie(&mut self, res: &Response<Body>) {
@@ -117,6 +132,24 @@ impl Hub {
     }
 }
 
+/// Another browser on a test's hub. Dropping it leaves the hub's data alone.
+struct Visitor(std::mem::ManuallyDrop<Hub>);
+
+impl std::ops::Deref for Visitor {
+    type Target = Hub;
+    fn deref(&self) -> &Hub {
+        &self.0
+    }
+}
+
+fn session_cookie(res: &Response<Body>) -> String {
+    res.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().into()
+}
+
+fn link_token(invited: &Value) -> String {
+    invited["link"].as_str().unwrap().strip_prefix("https://ronda.test/welcome#").unwrap().into()
+}
+
 async fn read(res: Response<Body>) -> Value {
     serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
 }
@@ -127,7 +160,7 @@ async fn code(res: Response<Body>) -> String {
 
 fn published(events: &mut tokio::sync::broadcast::Receiver<live::Event>) -> String {
     match events.try_recv().unwrap() {
-        live::Event::Server(json) => json.to_string(),
+        live::Event::Server { json, .. } => json.to_string(),
         live::Event::Live { .. } => panic!("expected a stored report"),
     }
 }
@@ -167,44 +200,44 @@ fn pack(report: &Report) -> Vec<u8> {
 async fn setup_and_login() {
     let mut hub = Hub::fresh();
     assert_eq!(hub.json("GET", "/api/me", Value::Null).await["setup_required"], true);
-    let wrong = hub.call("POST", "/api/setup", json!({ "setup_code": "nope", "password": PASSWORD })).await;
-    assert_eq!(code(wrong).await, "invalid_setup_code");
-    let weak = hub.call("POST", "/api/setup", json!({ "setup_code": hub.app.setup_code, "password": "short" })).await;
+    let name = hub.call("POST", "/api/setup", json!({ "username": "a@b", "password": PASSWORD })).await;
+    assert_eq!(code(name).await, "invalid_username");
+    let weak = hub.call("POST", "/api/setup", json!({ "username": "admin", "password": "short" })).await;
     assert_eq!(code(weak).await, "weak_password");
-    let setup = json!({ "setup_code": hub.app.setup_code, "password": PASSWORD });
+    let setup = json!({ "username": "admin", "password": PASSWORD });
     hub.keep_cookie(&hub.call("POST", "/api/setup", setup.clone()).await);
     assert_eq!(code(hub.call("POST", "/api/setup", setup).await).await, "already_set_up");
     assert_eq!(hub.json("GET", "/api/me", Value::Null).await["authenticated"], true);
 
     assert_eq!(hub.call("POST", "/api/logout", Value::Null).await.status(), 204);
     assert_eq!(hub.call("GET", "/api/servers", Value::Null).await.status(), 401);
-    assert_eq!(code(hub.call("POST", "/api/login", json!({ "password": "wrong" })).await).await, "invalid_password");
-    let login = hub.call("POST", "/api/login", json!({ "password": PASSWORD })).await;
+    assert_eq!(code(hub.call("POST", "/api/login", json!({ "login": "admin", "password": "wrong" })).await).await, "invalid_login");
+    let login = hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await;
     hub.keep_cookie(&login);
     assert_eq!(hub.call("GET", "/api/servers", Value::Null).await.status(), 200);
 
-    auth::reset_password(&mut hub.app.conn(), "another password").unwrap();
+    assert_eq!(auth::reset_password(&mut hub.app.conn(), None, "another password").unwrap(), "admin");
     assert_eq!(hub.call("GET", "/api/servers", Value::Null).await.status(), 401);
-    assert_eq!(hub.call("POST", "/api/login", json!({ "password": "another password" })).await.status(), 204);
+    assert_eq!(hub.call("POST", "/api/login", json!({ "login": "admin", "password": "another password" })).await.status(), 204);
 }
 
 #[tokio::test]
 async fn failed_logins_are_limited() {
     let hub = Hub::ready().await;
     for _ in 0..10 {
-        assert_eq!(hub.call("POST", "/api/login", json!({ "password": "wrong" })).await.status(), 401);
+        assert_eq!(hub.call("POST", "/api/login", json!({ "login": "admin", "password": "wrong" })).await.status(), 401);
     }
-    assert_eq!(hub.call("POST", "/api/login", json!({ "password": PASSWORD })).await.status(), 429);
+    assert_eq!(hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await.status(), 429);
 }
 
 #[tokio::test]
 async fn strangers_cannot_lock_out_a_known_browser() {
     let mut hub = Hub::fresh();
-    let res = hub.call("POST", "/api/setup", json!({ "setup_code": hub.app.setup_code, "password": PASSWORD })).await;
+    let res = hub.call("POST", "/api/setup", json!({ "username": "admin", "password": PASSWORD })).await;
     let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().strip_prefix("ronda_device=")).unwrap();
     let device = format!("ronda_device={}", device.split(';').next().unwrap());
-    let right = json!({ "password": PASSWORD });
-    let wrong = json!({ "password": "wrong" });
+    let right = json!({ "login": "admin", "password": PASSWORD });
+    let wrong = json!({ "login": "admin", "password": "wrong" });
 
     hub.cookie = format!("{device}0"); // a forged signature counts as a stranger
     for _ in 0..10 {
@@ -231,48 +264,14 @@ async fn totp() {
     let first = auth::current_code(&secret, -1);
     assert_eq!(hub.call("POST", "/api/totp/enable", json!({ "code": first })).await.status(), 204);
     assert_eq!(hub.json("GET", "/api/me", Value::Null).await["totp_enabled"], true);
-    assert_eq!(code(hub.call("POST", "/api/login", json!({ "password": PASSWORD })).await).await, "totp_required");
-    assert_eq!(code(hub.call("POST", "/api/login", json!({ "password": PASSWORD, "code": first })).await).await, "invalid_code");
-    let current = json!({ "password": PASSWORD, "code": auth::current_code(&secret, 0) });
+    assert_eq!(code(hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await).await, "totp_required");
+    assert_eq!(code(hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD, "code": first })).await).await, "invalid_code");
+    let current = json!({ "login": "admin", "password": PASSWORD, "code": auth::current_code(&secret, 0) });
     assert_eq!(hub.call("POST", "/api/login", current.clone()).await.status(), 204);
     assert_eq!(code(hub.call("POST", "/api/login", current).await).await, "invalid_code", "a code works once");
     let next = json!({ "password": PASSWORD, "code": auth::current_code(&secret, 1) });
     assert_eq!(hub.call("POST", "/api/totp/disable", next).await.status(), 204);
-    assert_eq!(hub.call("POST", "/api/login", json!({ "password": PASSWORD })).await.status(), 204);
-}
-
-#[tokio::test]
-async fn private_routes_need_a_session() {
-    let mut hub = Hub::ready().await;
-    hub.cookie = "ronda_session=forged".into();
-    for (method, path) in [
-        ("POST", "/api/logout"),
-        ("POST", "/api/totp/start"),
-        ("POST", "/api/totp/enable"),
-        ("POST", "/api/totp/disable"),
-        ("GET", "/api/servers"),
-        ("POST", "/api/servers"),
-        ("GET", "/api/servers/1"),
-        ("PATCH", "/api/servers/1"),
-        ("DELETE", "/api/servers/1"),
-        ("POST", "/api/servers/1/rotate"),
-        ("GET", "/api/servers/1/history?range=1h"),
-        ("GET", "/api/servers/1/apps"),
-        ("PUT", "/api/servers/1/apps"),
-        ("GET", "/api/servers/1/growth"),
-        ("POST", "/api/servers/1/mute"),
-        ("GET", "/api/alerts"),
-        ("POST", "/api/mute"),
-        ("POST", "/api/settings/test-webhook"),
-        ("GET", "/api/settings"),
-        ("PUT", "/api/settings"),
-        ("POST", "/api/settings/test-telegram"),
-        ("GET", "/api/events"),
-    ] {
-        let res = hub.call(method, path, Value::Null).await;
-        assert_eq!(res.status(), 401, "{method} {path}");
-        assert_eq!(code(res).await, "unauthenticated");
-    }
+    assert_eq!(hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await.status(), 204);
 }
 
 #[tokio::test]
@@ -553,7 +552,7 @@ async fn upgrades_a_v0_1_0_database() {
     assert_eq!(hub.json("GET", "/api/servers/1/history?range=1h&group=web", Value::Null).await[0]["mem_bytes"], 2);
     assert_eq!(hub.json("GET", "/api/servers/1/history?range=7d", Value::Null).await[0]["disk"], 3.0);
     assert_eq!(hub.json("GET", "/api/settings", Value::Null).await["ping_url"], "https://hc.test/x");
-    assert_eq!(hub.call("POST", "/api/login", json!({ "password": PASSWORD })).await.status(), 204);
+    assert_eq!(hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await.status(), 204);
 
     let waiting = "web-2: \"offline\"";
     hub.tick(t0 + 1);
@@ -1070,4 +1069,413 @@ async fn live_channel_refuses_abuse() {
     }
     // The hub is still well, and so is the normal way in.
     assert_eq!(hub.report(&token, pack(&sample(1.0, 1, 1))).await.status(), 204);
+}
+
+// ---- users
+
+const EVERYONE: &[(&str, &str)] = &[
+    ("POST", "/api/logout"),
+    ("PATCH", "/api/me"),
+    ("POST", "/api/me/password"),
+    ("POST", "/api/totp/start"),
+    ("POST", "/api/totp/enable"),
+    ("POST", "/api/totp/disable"),
+    ("GET", "/api/servers"),
+    ("GET", "/api/servers/{id}"),
+    ("GET", "/api/servers/{id}/history"),
+    ("GET", "/api/servers/{id}/apps"),
+    ("GET", "/api/servers/{id}/growth"),
+    ("GET", "/api/alerts"),
+    ("GET", "/api/events"),
+];
+const ADMINS: &[(&str, &str)] = &[
+    ("POST", "/api/servers"),
+    ("PATCH", "/api/servers/{id}"),
+    ("DELETE", "/api/servers/{id}"),
+    ("POST", "/api/servers/{id}/rotate"),
+    ("PUT", "/api/servers/{id}/apps"),
+    ("POST", "/api/servers/{id}/mute"),
+    ("POST", "/api/mute"),
+    ("GET", "/api/settings"),
+    ("PUT", "/api/settings"),
+    ("POST", "/api/settings/test-telegram"),
+    ("POST", "/api/settings/test-webhook"),
+    ("GET", "/api/users"),
+    ("POST", "/api/users"),
+    ("PATCH", "/api/users/{id}"),
+    ("DELETE", "/api/users/{id}"),
+    ("POST", "/api/users/{id}/link"),
+    ("GET", "/api/groups"),
+    ("POST", "/api/groups"),
+    ("PATCH", "/api/groups/{id}"),
+    ("DELETE", "/api/groups/{id}"),
+];
+const PUBLIC: &[(&str, &str)] = &[
+    ("GET", "/api/me"),
+    ("POST", "/api/setup"),
+    ("POST", "/api/login"),
+    ("POST", "/api/link/check"),
+    ("POST", "/api/link/accept"),
+    ("POST", "/api/agent/report"),
+    ("GET", "/api/agent/live"),
+];
+
+/// Reads the router's source, so that a new path cannot be added without saying who may call it.
+#[test]
+fn every_route_is_listed_above() {
+    let source = include_str!("api.rs");
+    let router = &source[source.find("pub fn router(").unwrap()..source.find("// ---- public").unwrap()];
+    let mut routes: Vec<(String, String)> = Vec::new();
+    for line in router.lines().filter_map(|l| l.trim().strip_prefix(".route(\"")) {
+        let (path, handlers) = line.split_once('"').unwrap();
+        for method in ["get", "post", "put", "patch", "delete"] {
+            if path.starts_with("/api/") && handlers.contains(&format!("{method}(")) {
+                routes.push((method.to_uppercase(), path.into()));
+            }
+        }
+    }
+    let mut listed: Vec<(String, String)> = [EVERYONE, ADMINS, PUBLIC].concat().into_iter().map(|(m, p)| (m.into(), p.into())).collect();
+    routes.sort();
+    listed.sort();
+    assert_eq!(routes, listed);
+}
+
+#[tokio::test]
+async fn who_may_call_what() {
+    let hub = Hub::ready().await;
+    let (mine, _) = hub.enroll().await;
+    let (other, _) = hub.enroll().await;
+    let (_, viewer) = hub.join("viewer", "viewer", &[], &[&mine]).await;
+    let stranger = hub.with("ronda_session=forged");
+
+    for (method, path) in [EVERYONE, ADMINS].concat() {
+        let res = stranger.call(method, &path.replace("{id}", &mine), Value::Null).await;
+        assert_eq!((res.status().as_u16(), code(res).await.as_str()), (401, "unauthenticated"), "{method} {path}");
+    }
+    for (method, path) in ADMINS {
+        let res = viewer.call(method, &path.replace("{id}", &mine), Value::Null).await;
+        assert_eq!((res.status().as_u16(), code(res).await.as_str()), (403, "admin_only"), "{method} {path}");
+    }
+    let query = |path: &str| if path.ends_with("/history") { format!("{path}?range=1h") } else { path.to_owned() };
+    for (_, path) in EVERYONE.iter().filter(|(_, p)| p.contains("{id}")) {
+        let path = query(path);
+        assert_eq!(viewer.call("GET", &path.replace("{id}", &mine), Value::Null).await.status(), 200, "{path}");
+        let hidden = viewer.call("GET", &path.replace("{id}", &other), Value::Null).await;
+        let missing = viewer.call("GET", &path.replace("{id}", "999"), Value::Null).await;
+        assert_eq!((hidden.status(), missing.status()), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND), "{path}");
+        assert_eq!(read(hidden).await, read(missing).await, "a hidden server must not show that it exists: {path}");
+        assert_eq!(hub.call("GET", &path.replace("{id}", &other), Value::Null).await.status(), 200, "{path}");
+    }
+}
+
+fn ids(list: &Value) -> Vec<&str> {
+    list.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_viewer_sees_the_servers_of_their_groups_and_their_own() {
+    let hub = Hub::ready().await;
+    let (a, _) = hub.enroll().await;
+    let (b, _) = hub.enroll().await;
+    let (c, _) = hub.enroll().await;
+    for id in [&a, &b, &c] {
+        hub.app.conn().execute("INSERT INTO alerts (server_id, kind, message, opened_at) VALUES (?, 'cpu', 'x', 5)", [id]).unwrap();
+    }
+    let group = hub.json("POST", "/api/groups", json!({ "name": "Client A", "server_ids": [a] })).await;
+    let group = group["id"].as_str().unwrap().to_owned();
+    assert_eq!(code(hub.call("POST", "/api/groups", json!({ "name": "client a", "server_ids": [] })).await).await, "name_taken");
+    let (id, viewer) = hub.join("viewer", "viewer", &[&group], &[&b]).await;
+
+    let sees = async |expected: &[&str]| {
+        let mut list: Vec<String> = ids(&viewer.json("GET", "/api/servers", Value::Null).await).iter().map(|s| s.to_string()).collect();
+        list.sort();
+        assert_eq!(list, expected);
+        let mut log: Vec<String> =
+            viewer.json("GET", "/api/alerts", Value::Null).await["items"].as_array().unwrap().iter().map(|e| e["server_id"].as_str().unwrap().into()).collect();
+        log.sort();
+        assert_eq!(log, expected, "the alert log");
+    };
+    sees(&[&a, &b]).await;
+    assert_eq!(viewer.call("GET", &format!("/api/alerts?server={c}"), Value::Null).await.status(), 404);
+    hub.json("PATCH", &format!("/api/groups/{group}"), json!({ "server_ids": [a, c] })).await;
+    sees(&[&a, &b, &c]).await;
+    hub.json("PATCH", &format!("/api/users/{id}"), json!({ "server_ids": [] })).await;
+    sees(&[&a, &c]).await;
+    assert_eq!(hub.call("DELETE", &format!("/api/groups/{group}"), Value::Null).await.status(), 204);
+    sees(&[]).await;
+    let unknown = hub.call("PATCH", &format!("/api/users/{id}"), json!({ "server_ids": ["999"] })).await;
+    assert_eq!(code(unknown).await, "unknown_id");
+    hub.json("PATCH", &format!("/api/users/{id}"), json!({ "role": "admin" })).await;
+    sees(&[&a, &b, &c]).await;
+}
+
+#[tokio::test]
+async fn events_of_a_viewer_stay_inside_their_servers() {
+    let hub = Hub::ready().await;
+    let (mine, my_token) = hub.enroll().await;
+    let (other, other_token) = hub.enroll().await;
+    let (id, viewer) = hub.join("viewer", "viewer", &[], &[&mine]).await;
+    // Asking for the full report of a hidden server must not help either.
+    let open = async || viewer.call("GET", &format!("/api/events?server={other}"), Value::Null).await.into_body().into_data_stream();
+    let mut stream = open().await;
+    let report = pack(&sample(1.0, 1, 1));
+    let live = |id: &str| {
+        let json: Arc<str> = format!(r#"{{"id":"{id}"}}"#).into();
+        let _ = hub.app.events.send(live::Event::Live { id: id.parse().unwrap(), brief: json.clone(), full: json });
+    };
+    hub.report(&other_token, report.clone()).await;
+    live(&other);
+    hub.report(&my_token, report.clone()).await;
+    live(&mine);
+    for event in ["server", "live"] {
+        let text = String::from_utf8(stream.next().await.unwrap().unwrap().to_vec()).unwrap();
+        assert!(text.starts_with(&format!("event: {event}\n")) && text.contains(&format!(r#""id":"{mine}""#)), "{text}");
+    }
+
+    // What waits when the access goes must not come out after it.
+    live(&mine);
+    hub.json("PATCH", &format!("/api/users/{id}"), json!({ "server_ids": [] })).await;
+    live(&mine);
+    assert!(stream.next().await.is_none(), "the stream ends at once");
+
+    let mut stream = open().await;
+    hub.call("DELETE", &format!("/api/users/{id}"), Value::Null).await;
+    assert!(tokio::time::timeout(Duration::from_secs(5), stream.next()).await.unwrap().is_none());
+    assert_eq!(viewer.call("GET", "/api/servers", Value::Null).await.status(), 401);
+}
+
+#[tokio::test]
+async fn invitations_and_resets() {
+    let hub = Hub::ready().await;
+    let guest = hub.with("");
+    let body = |name: &str| json!({ "username": name, "role": "viewer", "group_ids": [], "server_ids": [] });
+    let invited = hub.json("POST", "/api/users", body("Dana")).await;
+    let id = invited["user"]["id"].as_str().unwrap();
+    assert_eq!((&invited["user"]["username"], &invited["user"]["status"]), (&json!("dana"), &json!("invited")));
+    assert_eq!(code(hub.call("POST", "/api/users", body("DANA")).await).await, "username_taken");
+    let no_password = guest.call("POST", "/api/login", json!({ "login": "dana", "password": "" })).await;
+    assert_eq!(code(no_password).await, "invalid_login", "an invited user has no password to guess");
+
+    let old = link_token(&invited);
+    let token = link_token(&hub.json("POST", &format!("/api/users/{id}/link"), Value::Null).await);
+    let stored: i64 = hub.app.conn().query_row("SELECT count(*) FROM user_links WHERE token_hash = ?", [auth::sha256(&token)], |r| r.get(0)).unwrap();
+    assert_eq!(stored, 1, "only the hash is stored");
+    let check = async |token: &str| guest.call("POST", "/api/link/check", json!({ "token": token })).await;
+    assert_eq!(code(check(&old).await).await, "invalid_link", "a new link voids the old one");
+    assert_eq!(read(check(&token).await).await, json!({ "kind": "invite", "username": "dana", "email": null }));
+    hub.clock(now() + 7 * db::DAY + 60);
+    assert_eq!(code(check(&token).await).await, "invalid_link", "seven days");
+    hub.clock(0);
+
+    let accept = async |token: &str, name: &str, password: &str| {
+        guest.call("POST", "/api/link/accept", json!({ "token": token, "username": name, "email": "Dana@Example.com", "password": password })).await
+    };
+    assert_eq!(code(accept(&token, "admin", PASSWORD).await).await, "username_taken");
+    assert_eq!(code(accept(&token, "dana", "short").await).await, "weak_password");
+    let res = accept(&token, "dana.k", PASSWORD).await;
+    assert_eq!(res.status(), 204, "a refused try leaves the link alone");
+    let dana = hub.with(&session_cookie(&res));
+    let me = dana.json("GET", "/api/me", Value::Null).await;
+    assert_eq!(me["user"], json!({ "id": id, "username": "dana.k", "email": "Dana@Example.com", "role": "viewer" }));
+    assert_eq!(code(accept(&token, "dana", PASSWORD).await).await, "invalid_link", "once");
+    for login in ["DANA.K", "dana@example.COM"] {
+        assert_eq!(guest.call("POST", "/api/login", json!({ "login": login, "password": PASSWORD })).await.status(), 204, "{login}");
+    }
+
+    dana.json("POST", "/api/totp/start", Value::Null).await;
+    hub.app.conn().execute("UPDATE users SET totp_secret = totp_pending WHERE id = ?", [id]).unwrap();
+    let reset = link_token(&hub.json("POST", &format!("/api/users/{id}/link"), Value::Null).await);
+    assert_eq!(read(check(&reset).await).await["kind"], "reset");
+    assert_eq!(dana.call("GET", "/api/servers", Value::Null).await.status(), 200, "an unused reset changes nothing");
+    assert_eq!(accept(&reset, "ignored", "a new password").await.status(), 204);
+    assert_eq!(dana.call("GET", "/api/servers", Value::Null).await.status(), 401, "every session ends");
+    assert_eq!(guest.call("POST", "/api/login", json!({ "login": "dana.k", "password": "a new password" })).await.status(), 204, "no code, no new name");
+}
+
+#[tokio::test]
+async fn own_account() {
+    let hub = Hub::ready().await;
+    let (_, dana) = hub.join("dana", "viewer", &[], &[]).await;
+    let login = hub.with("").call("POST", "/api/login", json!({ "login": "dana", "password": PASSWORD })).await;
+    let elsewhere = hub.with(&session_cookie(&login));
+    let reset = hub.json("GET", "/api/users", Value::Null).await;
+    let id = reset.as_array().unwrap().iter().find(|u| u["username"] == "dana").unwrap()["id"].as_str().unwrap();
+    let link = link_token(&hub.json("POST", &format!("/api/users/{id}/link"), Value::Null).await);
+
+    let change = |current: &str| json!({ "current": current, "password": "a new password" });
+    let wrong = dana.call("POST", "/api/me/password", change("wrong")).await;
+    assert_eq!((wrong.status().as_u16(), code(wrong).await.as_str()), (400, "invalid_password"), "a 401 would log the browser out");
+    assert_eq!(dana.call("POST", "/api/me/password", change(PASSWORD)).await.status(), 204);
+    assert_eq!(dana.call("GET", "/api/servers", Value::Null).await.status(), 200);
+    assert_eq!(elsewhere.call("GET", "/api/servers", Value::Null).await.status(), 401, "other sessions end");
+    assert_eq!(hub.call("POST", "/api/link/check", json!({ "token": link })).await.status(), 200, "an admin's reset still wins");
+
+    assert_eq!(code(dana.call("PATCH", "/api/me", json!({ "username": "admin" })).await).await, "username_taken");
+    assert_eq!(code(dana.call("PATCH", "/api/me", json!({ "username": "dana", "email": "nope" })).await).await, "invalid_email");
+    assert_eq!(dana.call("PATCH", "/api/me", json!({ "username": "dana2", "email": "d@example.com" })).await.status(), 204);
+    assert_eq!(code(hub.call("PATCH", "/api/me", json!({ "username": "admin", "email": "D@example.com" })).await).await, "email_taken");
+}
+
+#[tokio::test]
+async fn one_admin_always_stays() {
+    let hub = Hub::ready().await;
+    let body = json!({ "username": "second", "role": "admin", "group_ids": [], "server_ids": [] });
+    hub.json("POST", "/api/users", body).await;
+    for (method, body) in [("DELETE", Value::Null), ("PATCH", json!({ "role": "viewer" }))] {
+        assert_eq!(code(hub.call(method, "/api/users/1", body).await).await, "last_admin", "an invited admin does not count");
+    }
+    assert_eq!(hub.json("GET", "/api/me", Value::Null).await["user"]["role"], "admin", "rolled back");
+    let (_, third) = hub.join("third", "admin", &[], &[]).await;
+    assert!(auth::reset_password(&mut hub.app.conn(), None, PASSWORD).is_err(), "which admin?");
+    assert_eq!(third.call("DELETE", "/api/users/1", Value::Null).await.status(), 204);
+    assert_eq!(hub.call("GET", "/api/servers", Value::Null).await.status(), 401);
+    assert_eq!(code(third.call("DELETE", "/api/users/3", Value::Null).await).await, "last_admin");
+}
+
+/// Every login makes a new device cookie. If it counted for other users too, a viewer could guess without a limit.
+#[tokio::test]
+async fn a_device_counts_only_for_its_own_user() {
+    let hub = Hub::ready().await;
+    hub.join("dana", "viewer", &[], &[]).await;
+    let guest = hub.with("");
+    let device = async || {
+        let res = guest.call("POST", "/api/login", json!({ "login": "dana", "password": PASSWORD })).await;
+        let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().split(';').next().filter(|c| c.starts_with("ronda_device="))).unwrap();
+        hub.with(device)
+    };
+    let guess = json!({ "login": "admin", "password": "wrong" });
+    let browsers = [device().await, device().await];
+    for i in 0..10 {
+        assert_eq!(browsers[i % 2].call("POST", "/api/login", guess.clone()).await.status(), 401);
+    }
+    assert_eq!(browsers[0].call("POST", "/api/login", guess).await.status(), 429);
+    let unknown = browsers[0].call("POST", "/api/login", json!({ "login": "nobody", "password": "wrong" })).await;
+    assert_eq!(unknown.status(), 429, "unknown users count for the address too");
+    assert_eq!(browsers[0].call("POST", "/api/login", json!({ "login": "dana", "password": PASSWORD })).await.status(), 204, "dana is not locked out");
+}
+
+#[tokio::test]
+async fn two_first_visitors_make_one_admin() {
+    let hub = Hub::fresh();
+    let setup = |name: &'static str| hub.call("POST", "/api/setup", json!({ "username": name, "password": PASSWORD }));
+    let (a, b) = tokio::join!(setup("first"), setup("second"));
+    let mut both = [a.status().as_u16(), b.status().as_u16()];
+    both.sort();
+    assert_eq!(both, [204, 409]);
+}
+
+#[test]
+fn data_of_v0_3_0_becomes_the_first_user() {
+    let dir = std::env::temp_dir().join(format!("ronda-test-{}", auth::random_hex(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conn = rusqlite::Connection::open(dir.join("ronda.db")).unwrap();
+    for sql in &db::MIGRATIONS[..2] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.execute_batch(
+        "PRAGMA user_version = 2;
+         INSERT INTO admin (id, password_hash, totp_secret, totp_last_step) VALUES (1, 'hash', x'01', 7);
+         INSERT INTO sessions VALUES (x'aa', 99);
+         INSERT INTO servers (name, token_hash, created_at) VALUES ('web', x'02', 5);",
+    )
+    .unwrap();
+    drop(conn);
+    let conn = db::open(&dir).unwrap();
+    let user: (String, bool, String, Vec<u8>, i64) = conn
+        .query_row("SELECT username, admin, password_hash, totp_secret, totp_last_step FROM users JOIN user_sessions ON user_id = id WHERE expires_at = 99", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap();
+    assert_eq!(user, ("admin".into(), true, "hash".into(), vec![1], 7));
+    assert_eq!(monitor::servers(&conn, None).unwrap().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A request in the password queue read the account before the reset. It must not bring the old password back.
+#[tokio::test]
+async fn a_reset_wins_over_a_waiting_password_change() {
+    let hub = Hub::ready().await;
+    let queue = hub.app.hashing.acquire().await.unwrap();
+    let body = json!({ "current": PASSWORD, "password": PASSWORD });
+    let change = hub.call("POST", "/api/me/password", body);
+    let reset = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        auth::reset_password(&mut hub.app.conn(), None, "a new password").unwrap();
+        drop(queue);
+    };
+    let (res, ()) = tokio::join!(change, reset);
+    assert_eq!(code(res).await, "password_changed");
+    let login = async |password: &str| hub.with("").call("POST", "/api/login", json!({ "login": "admin", "password": password })).await.status();
+    assert_eq!(login(PASSWORD).await, 401);
+    assert_eq!(login("a new password").await, 204);
+}
+
+/// The role is checked after the last byte of the body came in.
+#[tokio::test]
+async fn a_removed_admin_cannot_finish_a_held_request() {
+    let hub = Hub::ready().await;
+    let (id, second) = hub.join("second", "admin", &[], &[]).await;
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let body = futures_util::stream::once(async { Ok::<_, std::io::Error>(&br#"{"role":"admin""#[..]) })
+        .chain(futures_util::stream::once(async { rx.await.unwrap(); Ok(&b"}"[..]) }));
+    let held = Request::patch(format!("/api/users/{id}")).header("cookie", &second.cookie).header("content-type", "application/json");
+    let held = second.send(held.body(Body::from_stream(body)).unwrap());
+    let demote = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        hub.json("PATCH", &format!("/api/users/{id}"), json!({ "role": "viewer" })).await;
+        tx.send(()).unwrap();
+    };
+    let (res, ()) = tokio::join!(held, demote);
+    assert_eq!(code(res).await, "admin_only");
+    assert_eq!(second.json("GET", "/api/me", Value::Null).await["user"]["role"], "viewer");
+}
+
+#[tokio::test]
+async fn links_end_with_the_admin_who_could_hold_them() {
+    let hub = Hub::ready().await;
+    for way in ["delete", "demote", "reset"] {
+        let (id, second) = hub.join(&format!("{way}d"), "admin", &[], &[]).await;
+        let link = link_token(&second.json("POST", "/api/users/1/link", Value::Null).await);
+        let alive = async || hub.call("POST", "/api/link/check", json!({ "token": link })).await.status() == 200;
+        assert!(alive().await);
+        match way {
+            "delete" => drop(hub.call("DELETE", &format!("/api/users/{id}"), Value::Null).await),
+            "demote" => drop(hub.json("PATCH", &format!("/api/users/{id}"), json!({ "role": "viewer" })).await),
+            _ => drop(auth::reset_password(&mut hub.app.conn(), Some("resetd"), PASSWORD).unwrap()),
+        }
+        assert!(!alive().await, "{way}");
+    }
+}
+
+#[tokio::test]
+async fn strangers_cannot_block_invitations() {
+    let hub = Hub::ready().await;
+    let body = json!({ "username": "dana", "role": "viewer", "group_ids": [], "server_ids": [] });
+    let token = link_token(&hub.json("POST", "/api/users", body).await);
+    let guest = hub.with("");
+    for _ in 0..10 {
+        guest.call("POST", "/api/login", json!({ "login": "admin", "password": "wrong" })).await;
+    }
+    assert_eq!(guest.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await.status(), 429);
+    assert_eq!(guest.call("POST", "/api/link/accept", json!({ "token": token, "password": PASSWORD })).await.status(), 204);
+}
+
+/// Every login makes a new browser with its own count, so the queue has a limit per user too.
+#[tokio::test]
+async fn one_user_cannot_fill_the_password_queue() {
+    let hub = Hub::ready().await;
+    hub.join("dana", "viewer", &[], &[]).await;
+    let login = json!({ "login": "dana", "password": PASSWORD });
+    let res = hub.with("").call("POST", "/api/login", login.clone()).await;
+    let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().split(';').next().filter(|c| c.starts_with("ronda_device="))).unwrap();
+    let browser = hub.with(device);
+    let queue = hub.app.hashing.acquire().await.unwrap();
+    let all = futures_util::future::join_all((0..8).map(|_| browser.call("POST", "/api/login", login.clone())));
+    let free = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(queue);
+    };
+    let (all, ()) = tokio::join!(all, free);
+    assert_eq!(all.iter().filter(|r| r.status() == 429).count(), 3);
+    assert_eq!(browser.call("POST", "/api/login", login).await.status(), 204, "free again");
 }

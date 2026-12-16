@@ -1,5 +1,5 @@
 //! Server state: ingesting reports and summaries.
-use crate::{alerts, api::ApiError, apps, disk, App};
+use crate::{alerts, api::ApiError, apps, auth::User, disk, App};
 use flate2::read::GzDecoder;
 use ronda_proto::{Group, Report, PROTOCOL};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -53,15 +53,34 @@ fn server_row(r: &Row) -> rusqlite::Result<Server> {
     })
 }
 
-pub fn servers(conn: &Connection) -> rusqlite::Result<Vec<Server>> {
-    conn.prepare_cached(&format!("{SERVER_COLUMNS} ORDER BY name COLLATE NOCASE, id"))?.query_map([], server_row)?.collect()
+/// Every server, or only those the viewer may see.
+pub fn servers(conn: &Connection, viewer: Option<i64>) -> rusqlite::Result<Vec<Server>> {
+    conn.prepare_cached(&format!(
+        "{SERVER_COLUMNS} WHERE ?1 IS NULL OR id IN (SELECT server_id FROM visible WHERE user_id = ?1) ORDER BY name COLLATE NOCASE, id"
+    ))?
+    .query_map([viewer], server_row)?
+    .collect()
+}
+
+/// For the paths a viewer can call. A server they may not see answers like one that does not exist.
+pub fn server_for(conn: &Connection, user: User, id: i64) -> Result<Server, ApiError> {
+    if let Some(viewer) = user.viewer() {
+        if !conn.prepare_cached("SELECT 1 FROM visible WHERE user_id = ? AND server_id = ?")?.exists([viewer, id])? {
+            return Err(no_server());
+        }
+    }
+    server(conn, id)
+}
+
+fn no_server() -> ApiError {
+    ApiError::not_found("This server does not exist. It may have been deleted.")
 }
 
 pub fn server(conn: &Connection, id: i64) -> Result<Server, ApiError> {
     conn.prepare_cached(&format!("{SERVER_COLUMNS} WHERE id = ?"))?
         .query_row([id], server_row)
         .optional()?
-        .ok_or_else(|| ApiError::not_found("This server does not exist. It may have been deleted."))
+        .ok_or_else(no_server)
 }
 
 pub fn server_by_token(conn: &Connection, hash: &[u8; 32]) -> Result<Server, ApiError> {
