@@ -40,7 +40,7 @@ main() {
     [ -n "$token" ] || token=$(sed -n 's/^RONDA_TOKEN=//p' "$CONF")
     [ -n "$allow_http" ] || allow_http=$(sed -n 's/^RONDA_ALLOW_HTTP=//p' "$CONF")
   fi
-  [ -n "$hub" ] && [ -n "$token" ] || die "--hub and --token are required"
+  if [ -z "$hub" ] || [ -z "$token" ]; then die "--hub and --token are required"; fi
   case "$token" in *[!A-Za-z0-9_-]*) die "the token has unexpected characters" ;; esac
   case "$hub" in
     *[!A-Za-z0-9:/._-]*) die "the hub address has unexpected characters" ;;
@@ -61,7 +61,7 @@ main() {
   curl -fsSL "$hub/download/$file" -o "$tmp/agent" || die "could not download the agent from $hub"
   want=$(curl -fsSL "$hub/download/$file.sha256" | cut -d' ' -f1) || die "could not download the checksum"
   got=$(sha256sum "$tmp/agent" | cut -d' ' -f1)
-  [ -n "$want" ] && [ "$want" = "$got" ] || die "the download does not match its checksum"
+  if [ -z "$want" ] || [ "$want" != "$got" ]; then die "the download does not match its checksum"; fi
   chmod 755 "$tmp/agent"
   "$tmp/agent" --version >/dev/null || die "the agent does not run on this machine"
 

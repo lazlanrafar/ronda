@@ -108,11 +108,11 @@
       <History {id} {metric} thresholds={server.thresholds} />
       {#if server.status === 'offline'}<p class="text-muted-ink">The server is offline. The lists below come from its last report.</p>{/if}
       <div class="grid items-start gap-4 xl:grid-cols-2 {server.status === 'offline' ? 'opacity-60' : ''}">
-        <Usage {id} {report} />
         <div class="grid min-w-0 gap-4">
-          <DiskUsage disks={report.disks} usage={detail.disk_usage} />
+          <Usage {id} {report} />
           <Processes procs={report.procs} />
         </div>
+        <DiskUsage disks={report.disks} usage={detail.disk_usage} />
       </div>
     {/if}
     <ServerSettings {server} />
