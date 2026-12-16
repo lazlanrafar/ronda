@@ -12,7 +12,9 @@ use temuku_proto::deploy::Spec;
 
 /// Traefik reads a change at once, but waits 2 seconds between two of them.
 pub const CONFIRM: Duration = Duration::from_secs(15);
-const PROBE: Duration = Duration::from_secs(5);
+/// For the proxy on this server. A lost answer is asked again, so it must not use up the time to confirm.
+const PROBE: Duration = Duration::from_secs(2);
+const OUTSIDE: Duration = Duration::from_secs(5);
 
 fn file(cfg: &Config, name: &str) -> PathBuf {
     cfg.routes.join(format!("temuku-{name}.yml"))
@@ -158,7 +160,7 @@ pub fn gone(cfg: &Config, domain: &str, job: i64) -> bool {
 /// Does the name lead here from outside? Only then may Traefik ask for a certificate: every failed try counts
 /// against the limit of Let's Encrypt. Works behind a proxy like Cloudflare too, where the address would differ.
 pub fn reaches_us(domain: &str, job: i64) -> bool {
-    [(80, false), (443, true)].iter().any(|(port, tls)| web::get(&format!("{domain}:{port}"), *tls, domain, &proof_path(job), PROBE) == Ok(418))
+    [(80, false), (443, true)].iter().any(|(port, tls)| web::get(&format!("{domain}:{port}"), *tls, domain, &proof_path(job), OUTSIDE) == Ok(418))
 }
 
 /// Who serves one of these domains already, in words.
