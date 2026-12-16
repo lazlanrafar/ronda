@@ -2,7 +2,7 @@
   let { label, options, value, onpick, line = false }: { label: string; options: Record<K, string>; value: K; onpick: (key: K) => void; line?: boolean } = $props()
 </script>
 
-<div role="group" aria-label={label} class={line ? 'flex gap-6 overflow-x-auto border-b' : 'flex w-fit max-w-full flex-wrap gap-0.5 border p-0.5'}>
+<div role="group" aria-label={label} class={line ? 'flex gap-3 overflow-x-auto border-b sm:gap-6' : 'flex w-fit max-w-full flex-wrap gap-0.5 border p-0.5'}>
   {#each Object.entries(options) as [key, text] (key)}
     {@const on = value === key}
     <button

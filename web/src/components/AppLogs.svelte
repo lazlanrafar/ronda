@@ -1,6 +1,5 @@
 <script lang="ts">
   import { tick } from 'svelte'
-  import Card from './Card.svelte'
 
   let { id }: { id: string } = $props()
 
@@ -91,15 +90,16 @@
   })
 </script>
 
-<Card icon="process" title="Logs" note="The last {MAX} lines at most. Nothing is stored in Temuku.">
-  {#snippet actions()}
+<section class="grid min-w-0 gap-3">
+  <header class="flex flex-wrap items-center justify-between gap-2">
+    <p class="text-muted-ink min-w-0 text-xs">The last {MAX} lines at most. Nothing is stored in Temuku.</p>
     {#if live}
       <button class="btn" aria-pressed={paused} onclick={toggle}>{paused ? 'Go on' : 'Pause'}</button>
     {:else}
       <button class="btn" onclick={start}>Connect again</button>
     {/if}
-  {/snippet}
+  </header>
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <pre bind:this={box} tabindex="0" role="log" aria-live="off" aria-label="Log lines" class="bg-tile h-[min(60vh,40rem)] overflow-y-auto overscroll-contain border p-3 text-xs break-all whitespace-pre-wrap">{text}</pre>
-  <p role="status" class="text-muted-ink mt-2 text-xs">{note || (paused ? `Paused. ${waiting} new ${waiting === 1 ? 'line' : 'lines'} since then.` : count ? `Live, ${count} lines.` : 'Live. No lines yet.')}</p>
-</Card>
+  <p role="status" class="text-muted-ink text-xs">{note || (paused ? `Paused. ${waiting} new ${waiting === 1 ? 'line' : 'lines'} since then.` : count ? `Live, ${count} lines.` : 'Live. No lines yet.')}</p>
+</section>

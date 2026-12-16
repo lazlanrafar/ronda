@@ -4,11 +4,11 @@
   import { go } from '../router.svelte'
   import { dropServer, muteServer, putServer } from '../store.svelte'
   import type { Enrolled, ServerSummary } from '../types'
-  import Card from './Card.svelte'
   import Command from './Command.svelte'
   import Form from './Form.svelte'
   import Modal from './Modal.svelte'
   import Mute from './Mute.svelte'
+  import SettingsLayout from './SettingsLayout.svelte'
 
   let { server }: { server: ServerSummary } = $props()
 
@@ -31,7 +31,7 @@
   async function remove() {
     await api('DELETE', path)
     dropServer(server.id)
-    go('/')
+    go('/servers')
   }
 
   function close() {
@@ -48,37 +48,43 @@
   </label>
 {/snippet}
 
-<div class="grid max-w-3xl grid-cols-[minmax(0,1fr)] gap-4">
-<Card icon="settings" title="Settings of this server" note="Name, alert limits, token.">
-  <div class="grid gap-6">
-    <Form run={() => save({ name: name.trim() })} action="Rename" done="Saved." disabled={!name.trim() || name.trim() === server.name}>
-      <label class="grid gap-1">
-        <span>Name</span>
-        <input class="input" bind:value={name} required maxlength="64" autocomplete="off" />
-      </label>
-    </Form>
-
-    <Form run={() => save({ thresholds: limits })} action="Save limits" done="Saved.">
-      <fieldset class="grid grid-cols-2 items-end gap-3 md:grid-cols-4">
-        <legend class="text-muted-ink mb-2">Alert when a value stays at or over its limit.</legend>
-        {@render limit('CPU %', 'cpu', 1, 100)}
-        {@render limit('RAM %', 'mem', 1, 100)}
-        {@render limit('SSD %', 'disk', 1, 100)}
-        {@render limit('Offline after (seconds)', 'offline_secs', 30, 86400)}
-      </fieldset>
-    </Form>
+{#snippet general()}
+  <Form run={() => save({ name: name.trim() })} action="Rename" done="Saved." disabled={!name.trim() || name.trim() === server.name}>
+    <label class="grid gap-1">
+      <span>Name</span>
+      <input class="input" bind:value={name} required maxlength="64" autocomplete="off" />
+    </label>
+  </Form>
+{/snippet}
+{#snippet alerts()}
+  <Form run={() => save({ thresholds: limits })} action="Save limits" done="Saved.">
+    <fieldset class="grid grid-cols-2 items-end gap-3">
+      <legend class="sr-only">Limits</legend>
+      {@render limit('CPU %', 'cpu', 1, 100)}
+      {@render limit('RAM %', 'mem', 1, 100)}
+      {@render limit('SSD %', 'disk', 1, 100)}
+      {@render limit('Offline after (seconds)', 'offline_secs', 30, 86400)}
+    </fieldset>
+  </Form>
+{/snippet}
+{#snippet mute()}
+  <div>
+    <Mute until={server.muted_until} who={server.name} run={(minutes) => muteServer(server.id, minutes)} />
+    {#if server.muted_until}<p class="text-muted-ink mt-3 text-xs">A mute for every server ends only in the <a class="link" href="/settings">hub settings</a>.</p>{/if}
   </div>
-  <div class="mt-6 flex flex-wrap gap-3 border-t pt-5">
-    <button class="btn" onclick={() => (dialog = 'rotate')}>Rotate token</button>
-    <button class="btn btn-danger" onclick={() => (dialog = 'delete')}>Delete server</button>
-  </div>
-</Card>
+{/snippet}
+{#snippet token()}<div><button class="btn" onclick={() => (dialog = 'rotate')}>Rotate token</button></div>{/snippet}
+{#snippet danger()}<div><button class="btn btn-danger" onclick={() => (dialog = 'delete')}>Delete server</button></div>{/snippet}
 
-<Card icon="mute" title="Mute this server" note="Holds its messages back, for example during an update. The alert log goes on.">
-  <Mute until={server.muted_until} who={server.name} run={(minutes) => muteServer(server.id, minutes)} />
-  {#if server.muted_until}<p class="text-muted-ink mt-3 text-xs">A mute for every server ends only in the <a class="link" href="/settings">hub settings</a>.</p>{/if}
-</Card>
-</div>
+<SettingsLayout
+  sections={[
+    { id: 'general', title: 'General', icon: 'settings', find: 'name rename', body: general },
+    { id: 'alerts', title: 'Alert limits', icon: 'bell', note: 'Alert when a value stays at or over its limit.', find: 'cpu ram ssd disk offline threshold', body: alerts },
+    { id: 'mute', title: 'Mute', icon: 'mute', note: 'Holds the messages of this server back, for example during an update. The alert log goes on.', body: mute },
+    { id: 'token', title: 'Agent token', icon: 'lock', note: 'The agent on this server reports with it. A new one comes with a new install command.', find: 'rotate install', body: token },
+    { id: 'danger', title: 'Danger', icon: 'alert', note: 'Removes the server and its history from Temuku. The VPS itself is not touched.', find: 'delete remove', body: danger },
+  ]}
+/>
 
 {#if dialog === 'rotate'}
   <Modal title="Rotate the token of {server.name}" onclose={close}>

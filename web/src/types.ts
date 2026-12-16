@@ -83,7 +83,7 @@ export type Growth = {
 }
 export type ApiError = { error: { code: string; message: string } }
 
-// The deployer. Mirrors docs/deployer.md.
+// The deployer and its projects. Mirrors docs/deployer.md and docs/projects.md.
 export type DeployOverview = {
   deployer: { connected: boolean; version: string | null; outdated: boolean; last_seen: number | null; images: string[] } | null // images: only for admins
   apps: DeployApp[]
@@ -94,8 +94,15 @@ export type DeployApp = {
   current: Deploy | null // the good deploy that serves now
   latest: Deploy | null // may be waiting, running or failed
   config: AppConfig | null // null for a viewer and in events
+  project_id: string
+  slug: string // its name on the server, PROJECT-NAME, which never changes
+  x: number; y: number
+  volumes: string[]
+  uses: string[] // ids of the services it references
 }
 export type AppConfig = {
+  tag: string | null // the version the next deploy brings
+  refs: Ref[]; changes: Change[]
   port: number | null; domains: string[]; blocked_paths: string[]; health_path: string | null; health_secs: number
   single: boolean; drain_secs: number; stop_secs: number; memory_mb: number | null; milli_cpus: number | null
   volumes: { name: string; path: string }[]; env_keys: string[]; file_paths: string[]
@@ -103,11 +110,32 @@ export type AppConfig = {
   token: { expires_at: number; last_used: number | null } | null
 }
 /** What the settings form changes. Env, files and the token have their own routes. */
-export type AppSettings = Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token'>
-export type NewApp = { name: string; image: string } & Partial<AppSettings>
+export type AppSettings = Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token' | 'tag' | 'refs' | 'changes'>
+export type NewApp = { name: string; image: string; tag?: string; x?: number; y?: number } & Partial<AppSettings>
 export type Deploy = {
   id: string; kind: 'deploy' | 'rollback' | 'restart' | 'stop' | 'start' | 'remove'; tag: string; digest: string | null
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'superseded'; step: 'pulling' | 'starting' | 'checking' | 'switching' | 'draining' | null
   message: string; warnings: string[]; by: string; created_at: number; started_at: number | null; finished_at: number | null
   can_roll_back: boolean
+}
+/** `key` uses `${service.target}`. service_id is null for `shared` and for a broken one. alone: the value is only this. */
+export type Ref = { key: string; service: string; service_id: string | null; target: string; broken: boolean; alone: boolean }
+/** what: `env:KEY`, `file:PATH`, a key of AppSettings, `image`, `tag` or `new`. Texts only where nothing is secret. */
+export type Change = { what: string; how: 'added' | 'changed' | 'removed'; before: string | null; after: string | null }
+export type ProjectSummary = {
+  id: string; server_id: string; name: string
+  services: { id: string; name: string; icon: string; status: string }[]
+  pending: number; last_deploy: number | null
+}
+export type Project = {
+  id: string; server_id: string; name: string
+  shared: { keys: string[]; refs: Ref[] } | null // null for a viewer
+  apps: DeployApp[]; externals: External[]
+}
+export type ExternalIcon = 'postgres' | 'redis' | 'mysql' | 'mongodb' | 'other'
+/** Runs already, for example in Coolify. Temuku only knows its variables. */
+export type External = {
+  id: string; project_id: string; name: string; icon: ExternalIcon
+  container: string | null; status: 'running' | 'down' | 'unknown'; x: number; y: number
+  env_keys: string[]; refs: Ref[] // both empty for a viewer
 }

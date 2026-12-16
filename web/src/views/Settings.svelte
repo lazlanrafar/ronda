@@ -1,9 +1,9 @@
 <script lang="ts">
   import { api, message } from '../api'
-  import Card from '../components/Card.svelte'
   import Form from '../components/Form.svelte'
   import Mute from '../components/Mute.svelte'
   import SecretField from '../components/SecretField.svelte'
+  import SettingsLayout from '../components/SettingsLayout.svelte'
   import { loadServers } from '../store.svelte'
   import type { Settings } from '../types'
 
@@ -49,40 +49,45 @@
   }
 </script>
 
-<div class="grid max-w-3xl gap-4">
-  {#if error}<p role="alert" class="alert">{error}</p>{/if}
-  {#if saved}
-    <Card icon="bell" title="Alerts" note="One message when an alert opens, one when it ends.">
-      <Form run={save} action="Save" done="Saved." disabled={!changed}>
-        <SecretField label="Telegram bot token" set={saved.telegram_token_set} placeholder="From @BotFather" bind:value={token} bind:clear={clearToken} />
-        <label class="grid gap-1">
-          <span>Telegram chat id</span>
-          <input class="input" bind:value={chatId} autocomplete="off" placeholder="-1001234567890" />
-        </label>
-        <SecretField
-          label="Webhook address"
-          set={saved.webhook_set}
-          placeholder="https://"
-          note="Discord and Slack addresses work as they are. Any other address gets JSON."
-          bind:value={webhook}
-          bind:clear={clearWebhook}
-        />
-        <label class="grid gap-1">
-          <span>Ping URL</span>
-          <input class="input" type="url" bind:value={pingUrl} autocomplete="off" placeholder="https://hc-ping.com/your-id" />
-          <span class="text-muted-ink text-xs">The hub calls this URL while it runs. An outside service such as Healthchecks.io then tells you when the hub itself is down.</span>
-        </label>
-      </Form>
-      <div class="mt-5 grid gap-4 border-t pt-5">
-        <p class="text-muted-ink text-xs">{changed ? 'Save first. A test uses the saved settings.' : 'A test sends one message with the saved settings.'}</p>
-        <Form run={() => api('POST', '/settings/test-telegram')} action="Test Telegram" done="Sent. Check Telegram." disabled={changed || !saved.telegram_token_set || !saved.telegram_chat_id} />
-        <Form run={() => api('POST', '/settings/test-webhook')} action="Test webhook" done="Sent. Check the other side." disabled={changed || !saved.webhook_set} />
-      </div>
-    </Card>
-    <Card icon="mute" title="Mute every server" note="Holds all messages back, for example during maintenance. The alert log goes on.">
-      <Mute until={saved.muted_until} who="every server" run={mute} />
-    </Card>
-  {:else if !error}
-    <p class="text-muted-ink" role="status">Loading settings.</p>
-  {/if}
-</div>
+{#if error}<p role="alert" class="alert mb-4">{error}</p>{/if}
+
+{#snippet messages()}
+  <Form run={save} action="Save" done="Saved." disabled={!changed}>
+    <SecretField label="Telegram bot token" set={saved!.telegram_token_set} placeholder="From @BotFather" bind:value={token} bind:clear={clearToken} />
+    <label class="grid gap-1">
+      <span>Telegram chat id</span>
+      <input class="input" bind:value={chatId} autocomplete="off" placeholder="-1001234567890" />
+    </label>
+    <SecretField
+      label="Webhook address"
+      set={saved!.webhook_set}
+      placeholder="https://"
+      note="Discord and Slack addresses work as they are. Any other address gets JSON."
+      bind:value={webhook}
+      bind:clear={clearWebhook}
+    />
+    <label class="grid gap-1">
+      <span>Ping URL</span>
+      <input class="input" type="url" bind:value={pingUrl} autocomplete="off" placeholder="https://hc-ping.com/your-id" />
+      <span class="text-muted-ink text-xs">The hub calls this URL while it runs. An outside service such as Healthchecks.io then tells you when the hub itself is down.</span>
+    </label>
+  </Form>
+{/snippet}
+{#snippet tests()}
+  <p class="text-muted-ink text-xs">{changed ? 'Save first. A test uses the saved settings.' : 'A test sends one message with the saved settings.'}</p>
+  <Form run={() => api('POST', '/settings/test-telegram')} action="Test Telegram" done="Sent. Check Telegram." disabled={changed || !saved!.telegram_token_set || !saved!.telegram_chat_id} />
+  <Form run={() => api('POST', '/settings/test-webhook')} action="Test webhook" done="Sent. Check the other side." disabled={changed || !saved!.webhook_set} />
+{/snippet}
+{#snippet quiet()}<Mute until={saved!.muted_until} who="every server" run={mute} />{/snippet}
+
+{#if saved}
+  <SettingsLayout
+    sections={[
+      { id: 'alerts', title: 'Alerts', icon: 'bell', note: 'One message when an alert opens, one when it ends.', find: 'telegram webhook discord slack ping', body: messages },
+      { id: 'tests', title: 'Tests', icon: 'check', find: 'telegram webhook try', body: tests },
+      { id: 'mute', title: 'Mute every server', icon: 'mute', note: 'Holds all messages back, for example during maintenance. The alert log goes on.', body: quiet },
+    ]}
+  />
+{:else if !error}
+  <p class="text-muted-ink" role="status">Loading settings.</p>
+{/if}

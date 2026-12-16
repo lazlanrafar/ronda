@@ -1,0 +1,54 @@
+import { expect, test } from 'bun:test'
+import { countChanges, fromAddress, insert, isLocal, offers, refsIn, splitImage, typing, waiting } from './projects'
+import type { Project } from './types'
+
+test('finds references, but not plain or other shell ones', () => {
+  expect(refsIn('postgres://${pg.PGUSER}:x@${pg-2.HOST}')).toEqual([{ service: 'pg', target: 'PGUSER' }, { service: 'pg-2', target: 'HOST' }])
+  expect(refsIn('$${pg.PGUSER} ${HOME} $5 ${}')).toEqual([])
+})
+
+test('knows which reference is being typed, and completes it', () => {
+  expect(typing('a ${', 4)).toEqual({ from: 2, filter: '' })
+  expect(typing('${postgres.DATA', 15)).toEqual({ from: 0, filter: 'postgres.data' })
+  expect(typing('${pg.URL} b', 11)).toBeNull()
+  expect(typing('$${', 3)).toBeNull()
+  expect(typing('no', 2)).toBeNull()
+  expect(insert('x ${po y', 6, '${pg.URL}')).toEqual({ text: 'x ${pg.URL} y', caret: 11 })
+  expect(insert('${pg.U}', 6, '${pg.URL}')).toEqual({ text: '${pg.URL}', caret: 9 })
+  expect(insert('http://', 7, '${api.HOST}').text).toBe('http://${api.HOST}')
+})
+
+test('one Postgres address fills six variables', () => {
+  expect(fromAddress('postgres', ' postgresql://shop:p%40ss@db.example.com:6543/main?sslmode=require ')).toEqual({
+    DATABASE_URL: 'postgresql://shop:p%40ss@db.example.com:6543/main?sslmode=require', PGHOST: 'db.example.com', PGPORT: '6543', PGUSER: 'shop', PGPASSWORD: 'p@ss', PGDATABASE: 'main',
+  })
+  expect(fromAddress('postgres', 'postgres://u:a@b/c:d@host')).toMatchObject({ PGHOST: 'host', PGPORT: '5432', PGUSER: 'u', PGPASSWORD: 'a@b/c:d', PGDATABASE: 'u' })
+  expect(fromAddress('postgres', 'postgres://u:50%@[::1]:5432/x')).toMatchObject({ PGHOST: '::1', PGPASSWORD: '50%' })
+  expect(fromAddress('postgres', 'postgres://host')).toMatchObject({ PGHOST: 'host', PGUSER: 'postgres', PGPASSWORD: '' })
+  for (const bad of ['', 'host:5432', 'mysql://a@b', 'postgres://', 'postgres://a b@c']) expect(fromAddress('postgres', bad)).toBeNull()
+  expect(fromAddress('redis', 'redis://:x@redis:6379')).toEqual({ REDIS_URL: 'redis://:x@redis:6379' })
+  expect(fromAddress('other', 'redis://x')).toBeNull()
+  expect([isLocal('postgres://a:b@localhost:5432/x'), isLocal('redis://127.0.0.1'), isLocal('postgres://a@localhost-db/x')]).toEqual([true, true, false])
+})
+
+test('splits the tag from an image', () => {
+  expect(splitImage('ghcr.io/acme/shop:v1')).toEqual({ image: 'ghcr.io/acme/shop', tag: 'v1' })
+  expect(splitImage('localhost:5000/shop')).toEqual({ image: 'localhost:5000/shop', tag: '' })
+  expect(splitImage(' nginx ')).toEqual({ image: 'nginx', tag: '' })
+})
+
+test('offers every variable of the project, the own ones last', () => {
+  const p = {
+    shared: { keys: ['LOG_LEVEL'], refs: [] },
+    apps: [{ name: 'api', config: { env_keys: ['PORT', 'KEY'] } }, { name: 'web', config: null }],
+    externals: [{ name: 'pg', icon: 'postgres', env_keys: ['DATABASE_URL'] }],
+  } as unknown as Project
+  expect(offers(p, 'api').map((o) => o.text)).toEqual(['${pg.DATABASE_URL}', '${shared.LOG_LEVEL}', '${web.HOST}', '${web.PORT}', '${web.DOMAIN}', '${api.PORT}', '${api.KEY}', '${api.HOST}', '${api.DOMAIN}'])
+})
+
+test('what is being deployed no longer waits', () => {
+  const app = (name: string, status: string, tag: string, pending = true) => ({ name, latest: { kind: 'deploy', status, tag }, config: { tag: 'v2', pending, changes: [] } })
+  const p = { apps: [app('a', 'running', 'v2'), app('b', 'failed', 'v2'), app('c', 'queued', 'v1'), app('d', 'succeeded', 'v2', false)] } as unknown as Project
+  expect(waiting(p).map((w) => w.app.name)).toEqual(['b', 'c'])
+  expect(countChanges(waiting(p))).toBe(2)
+})

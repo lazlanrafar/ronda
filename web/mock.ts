@@ -3,7 +3,7 @@
 // MANY=1 adds nine servers, EMPTY=1 has none.
 // SETUP=1 shows the first run, LOGIN=1 starts logged out, ROLE=viewer starts as a viewer.
 // Login: "admin", "viewer" or "empty" (a viewer without servers), password "mock-password", code 123456 once two-step login is on.
-// Deploys: see mock-deploy.ts.
+// Projects and deploys: see mock-deploy.ts.
 // Unused links: /welcome#mock-link (invitation) and /welcome#mock-reset (password reset).
 import { join, normalize } from 'node:path'
 import { deployMock } from './mock-deploy'
@@ -42,6 +42,7 @@ const groups = [
   g('coolify', 'postgres-z0k4', 4.2, 910, 'Shop', 'supabase'), g('coolify', 'kong-z0k4', 0.6, 240, 'Shop', 'supabase'),
   g('coolify', 'studio-a-very-long-container-name-z0k4-that-must-not-break-the-table', 0.1, 190, 'Shop', 'supabase'),
   g('coolify', 'blog-w0o8', 0.3, 160, 'Personal', 'blog'), g('container', 'coolify', 2.2, 410), g('container', 'coolify-proxy', 0.8, 60),
+  g('coolify', 'temuku-shop-api-118', 9.1, 340, 'Temuku', 'shop-api'), g('coolify', 'temuku-shop-web-120', 2.4, 180, 'Temuku', 'shop-web'),
   ...['docker', 'ssh', 'cron', 'systemd-journald', 'temuku-agent', 'fail2ban', 'containerd', 'rsyslog', 'snapd', 'ufw', 'chrony', 'dbus', 'polkit', 'udisks2', 'getty@tty1'].map((n, i) => g('service', `${n}.service`, 1.2 / (i + 1), 140 / (i + 1))),
 ]
 const d = (kind: DiskItem['kind'], name: string, gb: number, unused = false): DiskItem => ({ kind, name, bytes: gb * GB, unused })

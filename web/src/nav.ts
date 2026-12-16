@@ -5,24 +5,40 @@ import type { ServerSummary } from './types'
 const PAGES = ['overview', 'apps', 'storage', 'deploy', 'alerts', 'settings'] as const
 export type Page = (typeof PAGES)[number]
 
-/** `app` is set on the page of one deployed app, /servers/ID/deploy/APP. */
-export function serverRoute(path: string): { id: string; page: Page; app?: string } | null {
-  const [, id, sub = 'overview', app] = path.match(/^\/servers\/([^/]+)(?:\/([a-z]+)(?:\/([^/]+))?)?\/?$/) ?? []
-  const page = PAGES.find((p) => p === sub)
-  if (!id || !page || (app && page !== 'deploy')) return null
+const decoded = (text: string) => {
   try {
-    return { id: decodeURIComponent(id), page, ...(app && { app: decodeURIComponent(app) }) }
+    return decodeURIComponent(text)
   } catch {
     return null
   }
 }
 
+export function serverRoute(path: string): { id: string; page: Page } | null {
+  const [, raw = '', sub = 'overview'] = path.match(/^\/servers\/([^/]+)(?:\/([a-z]+))?\/?$/) ?? []
+  const id = decoded(raw)
+  const page = PAGES.find((p) => p === sub)
+  return id && page ? { id, page } : null
+}
+
+const PROJECT_PAGES = ['canvas', 'metrics', 'logs', 'settings'] as const
+export type ProjectPage = (typeof PROJECT_PAGES)[number]
+
+/** `service` is set while the panel of one service is open over the canvas. */
+export function projectRoute(path: string): { id: string; page: ProjectPage; service?: string } | null {
+  const [, raw = '', sub, rawService] = path.match(/^\/projects\/([^/]+)(?:\/(?:(metrics|logs|settings)|services\/([^/]+)))?\/?$/) ?? []
+  const [id, service] = [decoded(raw), rawService === undefined ? undefined : decoded(rawService)]
+  if (!id || service === null) return null
+  return { id, page: PROJECT_PAGES.find((p) => p === sub) ?? 'canvas', ...(service && { service }) }
+}
+
 export const serverHref = (id: string, page: Page = 'overview') =>
   `/servers/${encodeURIComponent(id)}${page === 'overview' ? '' : `/${page}`}`
 
-export const appHref = (server: string, app: string) => `${serverHref(server, 'deploy')}/${encodeURIComponent(app)}`
+export const projectHref = (id: string, page: ProjectPage = 'canvas') => `/projects/${encodeURIComponent(id)}${page === 'canvas' ? '' : `/${page}`}`
 
-/** The same page of another server. The open container or app is dropped: it means nothing over there. */
+export const serviceHref = (project: string, service: string) => `${projectHref(project)}/services/${encodeURIComponent(service)}`
+
+/** The same page of another server. The open container is dropped: it means nothing over there. */
 export function switchHref(id: string, path: string, query: URLSearchParams): string {
   const at = serverRoute(path)
   if (!at) return serverHref(id)

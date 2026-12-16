@@ -1,18 +1,16 @@
 <script lang="ts">
-  import { api, message } from '../api'
-  import Dot from '../components/Dot.svelte'
+  import { absent, api, message } from '../api'
   import Card from '../components/Card.svelte'
   import Command from '../components/Command.svelte'
   import Form from '../components/Form.svelte'
   import Icon from '../components/Icon.svelte'
   import Modal from '../components/Modal.svelte'
-  import NewApp from '../components/NewApp.svelte'
+  import NewProject from '../components/NewProject.svelte'
+  import ProjectCards from '../components/ProjectCards.svelte'
   import StatusMark from '../components/StatusMark.svelte'
-  import { APP_STATUS, DEPLOY_STATUS, isVersion, KINDS, steps, withEvent } from '../deploy'
   import { ago } from '../format'
-  import { appHref } from '../nav'
-  import { isAdmin, store, watchDeploys } from '../store.svelte'
-  import type { Deploy, DeployOverview, ServerSummary } from '../types'
+  import { isAdmin, loadProjects, store } from '../store.svelte'
+  import type { DeployOverview, ServerSummary } from '../types'
 
   let { server }: { server: ServerSummary } = $props()
 
@@ -22,20 +20,16 @@
   let error = $state('')
   let dialog = $state<'install' | 'new' | 'remove' | null>(null)
   let command = $state('')
-  let events = 0
   const deployer = $derived(view?.deployer)
-  // Events tell about apps only, so the deployer itself is asked for.
+  const projects = $derived((store.projects ?? []).filter((p) => p.server_id === id).sort((a, b) => a.name.localeCompare(b.name)))
+  // No event tells about the deployer itself, so it is asked for.
   const pace = $derived(!deployer ? 0 : deployer.connected ? 30_000 : 5000)
 
-  async function load(): Promise<void> {
-    const before = events
+  async function load() {
     try {
-      const next = await api<DeployOverview>('GET', `${path}/deploy`)
-      // An event in the meantime is newer than this answer.
-      if (before !== events) return load()
-      ;[view, error] = [next, '']
+      ;[view, error] = [await api<DeployOverview>('GET', `${path}/deploy`), '']
     } catch (e) {
-      error = message(e)
+      error = absent(e) ? 'This hub is too old to deploy. Update it first.' : message(e)
     }
   }
 
@@ -48,38 +42,23 @@
     const timer = setInterval(() => document.visibilityState === 'visible' && load(), pace)
     return () => clearInterval(timer)
   })
-  $effect(() =>
-    watchDeploys((e) => {
-      if (e.server_id !== id) return
-      events++
-      if (!view) return
-      const known = view.apps.some((a) => a.id === e.app.id)
-      view = { ...view, apps: known ? view.apps.map((a) => (a.id === e.app.id ? withEvent(a, e.app) : a)) : [...view.apps, e.app] }
-    }),
-  )
 
   async function install() {
     command = (await api<{ install_command: string }>('POST', `${path}/deployer`)).install_command
     load()
+    loadProjects()
   }
 
   async function remove() {
     await api('DELETE', `${path}/deployer`)
     dialog = null
     await load()
+    loadProjects()
   }
 
   function close() {
     dialog = null
     command = ''
-  }
-
-  function news(d: Deploy): string {
-    const step = steps(d).find((s) => s.state === 'now')
-    // A commit hash is read by its first seven characters.
-    const what = isVersion(d) ? d.tag.replace(/^([0-9a-f]{7})[0-9a-f]{33}$/, '$1') : KINDS[d.kind]
-    if (d.status === 'running') return `${what}: ${step?.label.toLowerCase() ?? 'running'}`
-    return `${what} ${DEPLOY_STATUS[d.status][0].toLowerCase()}, ${ago(d.finished_at ?? d.created_at, store.now)}`
   }
 </script>
 
@@ -118,31 +97,10 @@
 
   <section>
     <header class="mb-4 flex items-center justify-between gap-3">
-      <h2 class="text-muted-ink">{view.apps.length} {view.apps.length === 1 ? 'app' : 'apps'}</h2>
-      {#if isAdmin()}<button class="btn btn-primary" onclick={() => (dialog = 'new')}><Icon name="plus" />New app</button>{/if}
+      <h2 class="text-muted-ink">Projects on this server</h2>
+      {#if isAdmin()}<button class="btn btn-primary" onclick={() => (dialog = 'new')}><Icon name="plus" />New project</button>{/if}
     </header>
-    <ul class="grid grid-cols-[repeat(auto-fill,minmax(min(100%,17rem),1fr))] gap-4">
-      {#each view.apps.toSorted((a, b) => a.name.localeCompare(b.name)) as app (app.id)}
-        {@const [text, tone] = APP_STATUS[app.status]}
-        {@const failed = app.latest?.status === 'failed'}
-        <li class="bg-card hover:border-primary/60 relative flex min-h-36 min-w-0 flex-col border p-5">
-          <div class="flex items-start gap-3">
-            <span class="text-muted-ink mt-0.5"><Icon name="coolify" /></span>
-            <div class="min-w-0">
-              <!-- The link covers the whole card. -->
-              <h3 class="font-medium break-words"><a class="after:absolute after:inset-0" href={appHref(id, app.id)}>{app.name}</a></h3>
-              <p class="truncate text-xs {app.domains.length ? 'text-primary' : 'text-muted-ink'}" title={app.domains.join(', ')}>{app.domains.join(', ') || 'No domain'}</p>
-            </div>
-          </div>
-          <div class="mt-auto grid gap-1 pt-5">
-            <p class="flex min-w-0 items-center gap-2"><Dot {tone}>{text}</Dot>{#if app.current}<code class="text-muted-ink truncate text-xs" title={app.current.tag}>{app.current.tag}</code>{/if}</p>
-            {#if app.latest}<p class="truncate text-xs {failed ? 'text-bad' : 'text-muted-ink'}" title={news(app.latest)}>{news(app.latest)}</p>{/if}
-          </div>
-        </li>
-      {:else}
-        <li class="text-muted-ink col-span-full border border-dashed p-8 text-center">No apps yet.{isAdmin() ? ' Make one, then deploy it from here or from GitHub Actions.' : ''}</li>
-      {/each}
-    </ul>
+    <ProjectCards {projects} onnew={() => (dialog = 'new')} />
   </section>
 
   {#if isAdmin()}
@@ -152,11 +110,11 @@
         <button class="btn" onclick={() => (dialog = 'install')}>New install command</button>
         <button class="btn btn-danger" disabled={view.apps.length > 0} onclick={() => (dialog = 'remove')}>Remove deployer</button>
       </div>
-      {#if view.apps.length}<p class="text-muted-ink mt-3 text-xs">Delete its apps first to remove the deployer.</p>{/if}
+      {#if view.apps.length}<p class="text-muted-ink mt-3 text-xs">Delete the apps of its projects first.</p>{/if}
     </Card>
   {/if}
 {:else if !error}
-  <p class="text-muted-ink" role="status">Loading apps.</p>
+  <p class="text-muted-ink" role="status">Loading projects.</p>
 {/if}
 
 {#if dialog === 'install'}
@@ -176,7 +134,7 @@
     {/if}
   </Modal>
 {:else if dialog === 'new' && deployer}
-  <NewApp server={id} images={deployer.images} onclose={close} />
+  <NewProject server={id} onclose={close} />
 {:else if dialog === 'remove'}
   <Modal title="Remove the deployer" onclose={close}>
     <Form run={remove} action="Remove deployer" danger>

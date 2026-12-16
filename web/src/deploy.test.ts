@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { allowed, changes, DEFAULTS, fromDraft, merge, steps, toDraft, tooBig, withEvent, workflow } from './deploy'
+import { allowed, changes, DEFAULTS, fromDraft, merge, steps, toDraft, tooBig, withEvent, workflow, rebase } from './deploy'
 import { parseEnv } from './dotenv'
 import type { Deploy, DeployApp } from './types'
 
@@ -28,7 +28,7 @@ test('.env: repeated names and references', () => {
 const deploy = (id: string, created_at: number, over: Partial<Deploy> = {}): Deploy => ({
   id, kind: 'deploy', tag: id, digest: null, status: 'succeeded', step: null, message: '', warnings: [], by: 'x', created_at, started_at: created_at, finished_at: created_at + 9, can_roll_back: true, ...over,
 })
-const app = (current: Deploy | null, latest: Deploy | null): DeployApp => ({ id: 'a', server_id: 's', name: 'shop', image: 'i', domains: [], status: 'running', current, latest, config: null })
+const app = (current: Deploy | null, latest: Deploy | null): DeployApp => ({ id: 'a', server_id: 's', name: 'shop', image: 'i', domains: [], status: 'running', current, latest, config: null, project_id: 'p', slug: 'p-shop', x: 0, y: 0, volumes: [], uses: [] })
 
 test('steps only while a version is going out', () => {
   expect(steps(deploy('1', 1, { status: 'running', step: 'checking' })).map((s) => s.state)).toEqual(['done', 'done', 'now', 'next', 'next'])
@@ -42,7 +42,7 @@ test('an event updates the list and adds what is new', () => {
   expect(merge(list, app(deploy('1', 10), deploy('3', 30, { status: 'failed' }))).map((d) => d.id + d.status)).toEqual(['3failed', '2succeeded'])
   expect(merge(list, app(null, deploy('4', 40))).map((d) => d.id)).toEqual(['4', '3', '2'])
   expect(merge([], app(null, deploy('4', 40))).map((d) => d.id)).toEqual(['4'])
-  const config = { ...DEFAULTS, env_keys: [], file_paths: [], pending: true, token: null }
+  const config = { ...DEFAULTS, env_keys: [], file_paths: [], pending: true, token: null, tag: null, refs: [], changes: [] }
   expect(withEvent({ ...app(null, null), config }, app(null, null)).config).toBe(config)
 })
 
@@ -70,4 +70,8 @@ test('the workflow keeps the GitHub and shell variables', () => {
 
 test('the size limit counts bytes', () => {
   expect([tooBig({ a: 'x'.repeat(60_000) }), tooBig({ a: 'é'.repeat(40_000) })]).toEqual([false, true])
+})
+
+test('news from outside never overwrites what is typed', () => {
+  expect(rebase({ a: 'typed', b: [1], c: 1 }, { a: 'x', b: [1], c: 1 }, { a: 'y', b: [2], c: 1 })).toEqual({ a: 'typed', b: [2], c: 1 })
 })

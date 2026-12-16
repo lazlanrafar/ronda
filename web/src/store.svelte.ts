@@ -1,9 +1,13 @@
-import { api, message, setUnauthorizedHandler } from './api'
-import type { DeployApp, Live, Me, ServerSummary } from './types'
+import { absent, api, ApiFailure, message, setUnauthorizedHandler } from './api'
+import type { DeployApp, DeployOverview, Live, Me, ProjectSummary, ServerSummary } from './types'
 
 export const store = $state({
   me: null as Me | null,
   servers: null as ServerSummary[] | null,
+  /** Null until they are loaded. */
+  projects: null as ProjectSummary[] | null,
+  /** False when no server has a deployer, or when the hub is older than projects. Null until that is known. */
+  deploys: null as boolean | null,
   error: '',
   live: true,
   /** The "Add server" dialog. Both the home page and the switcher open it. */
@@ -49,6 +53,34 @@ export async function loadServers() {
   }
 }
 
+/** The servers that can run projects. Only a server itself knows whether it has a deployer. */
+export async function deployerServers(): Promise<ServerSummary[]> {
+  const servers = store.servers ?? (await api<ServerSummary[]>('GET', '/servers'))
+  const found = await Promise.allSettled(servers.map((s) => api<DeployOverview>('GET', `/servers/${encodeURIComponent(s.id)}/deploy`)))
+  return servers.filter((_, i) => found[i]!.status === 'fulfilled' && (found[i] as PromiseFulfilledResult<DeployOverview>).value.deployer)
+}
+
+export async function loadProjects() {
+  try {
+    const projects = await api<ProjectSummary[]>('GET', '/projects')
+    store.deploys = projects.length > 0 || (await deployerServers()).length > 0
+    store.projects = projects
+  } catch (e) {
+    // An old hub does not know this address, and tells a viewer that it is for admins.
+    if (absent(e) || (e instanceof ApiFailure && e.code === 'admin_only')) [store.projects, store.deploys] = [[], false]
+    else store.error = message(e)
+  }
+}
+
+let soon: ReturnType<typeof setTimeout> | undefined
+/** One deploy sends many events. */
+function projectsSoon() {
+  soon ??= setTimeout(() => {
+    soon = undefined
+    loadProjects()
+  }, 500)
+}
+
 function putLive(live: Live) {
   samples = { ...samples, [live.id]: { ...live, at: Date.now() } }
   const known = store.servers?.find((s) => s.id === live.id)
@@ -90,6 +122,13 @@ export function watchDeploys(fn: (e: DeployEvent) => void): () => void {
   return () => onDeploy.delete(fn)
 }
 
+const onProject = new Set<(e: ProjectEvent) => void>()
+export type ProjectEvent = { server_id: string; project_id: string }
+export function watchProjects(fn: (e: ProjectEvent) => void): () => void {
+  onProject.add(fn)
+  return () => onProject.delete(fn)
+}
+
 let watched = ''
 let reconnect = () => {}
 
@@ -110,6 +149,7 @@ export function follow(): () => void {
   const refresh = () => {
     loadMe()
     loadServers()
+    loadProjects()
   }
   const connect = () => {
     const es = (source = new EventSource(`/api/events${watched && `?server=${encodeURIComponent(watched)}`}`))
@@ -128,7 +168,14 @@ export function follow(): () => void {
     }
     es.addEventListener('server', (e) => putServer(JSON.parse(e.data)))
     es.addEventListener('live', (e) => putLive(JSON.parse(e.data)))
-    es.addEventListener('deploy', (e) => onDeploy.forEach((fn) => fn(JSON.parse(e.data))))
+    es.addEventListener('deploy', (e) => {
+      onDeploy.forEach((fn) => fn(JSON.parse(e.data)))
+      projectsSoon()
+    })
+    es.addEventListener('project', (e) => {
+      onProject.forEach((fn) => fn(JSON.parse(e.data)))
+      projectsSoon()
+    })
   }
   const stop = () => {
     clearTimeout(retry)
@@ -148,7 +195,9 @@ export function follow(): () => void {
     reconnect = () => {}
     samples = {}
     document.removeEventListener('visibilitychange', onVisibility)
-    store.servers = null
+    clearTimeout(soon)
+    soon = undefined
+    store.servers = store.projects = store.deploys = null
     store.live = true
   }
 }

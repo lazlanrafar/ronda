@@ -53,7 +53,7 @@
   {/snippet}
 
   {#if !needle}
-    <a href="/" role="menuitemradio" aria-checked={!current} tabindex="-1" class="menu-item" data-name="All servers">
+    <a href="/servers" role="menuitemradio" aria-checked={!current} tabindex="-1" class="menu-item" data-name="All servers">
       <Icon name="list" /><span class="flex-1">All servers</span>
       <span class="text-muted-ink text-xs">{total}</span>
       <span class="w-4">{#if !current}<Icon name="check" />{/if}</span>

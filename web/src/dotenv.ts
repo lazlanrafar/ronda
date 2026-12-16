@@ -4,7 +4,7 @@ export type Parsed = {
   problems: { line: number; text: string }[]
   /** Written more than once. The last one counts, as in other .env readers. */
   repeated: string[]
-  /** Hold ${NAME}, which some readers fill in. Temuku does not. */
+  /** Hold ${NAME}, which some readers fill in. Temuku fills in only ${SERVICE.NAME}. */
   references: string[]
 }
 
@@ -63,6 +63,6 @@ export function parseEnv(text: string): Parsed {
     if (out.values.has(key) && !out.repeated.includes(key)) out.repeated.push(key)
     out.values.set(key, value)
   }
-  out.references = [...out.values].filter(([, v]) => /\$\{[A-Za-z_]/.test(v)).map(([k]) => k)
+  out.references = [...out.values].filter(([, v]) => /(^|[^$])\$\{[A-Za-z_]\w*[^\w.-]/.test(v)).map(([k]) => k)
   return out
 }

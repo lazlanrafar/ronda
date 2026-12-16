@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { byTrouble, highest, openAlerts, serverRoute, switchHref } from './nav'
+import { byTrouble, highest, openAlerts, projectRoute, serverRoute, serviceHref, switchHref } from './nav'
 import type { DiskItem, ServerSummary } from './types'
 import { bucket, chartStart, spread, storage, topApps } from './usage'
 
@@ -16,15 +16,21 @@ test('server routes', () => {
   expect(serverRoute('/servers/%')).toBeNull()
   expect(serverRoute('/settings')).toBeNull()
   expect(serverRoute('/servers/7/deploy')).toEqual({ id: '7', page: 'deploy' })
-  expect(serverRoute('/servers/7/deploy/app_1')).toEqual({ id: '7', page: 'deploy', app: 'app_1' })
   expect(serverRoute('/servers/7/apps/app_1')).toBeNull()
-  expect(serverRoute('/servers/7/deploy/app_1/x')).toBeNull()
+  expect(serverRoute('/servers')).toBeNull()
+})
+
+test('project routes', () => {
+  expect(projectRoute('/projects/p1')).toEqual({ id: 'p1', page: 'canvas' })
+  expect(projectRoute('/projects/p1/logs/')).toEqual({ id: 'p1', page: 'logs' })
+  expect(projectRoute(serviceHref('p 1', 'app_1'))).toEqual({ id: 'p 1', page: 'canvas', service: 'app_1' })
+  for (const bad of ['/projects', '/projects/p1/nope', '/projects/p1/services', '/projects/p1/services/%', '/servers/1']) expect(projectRoute(bad)).toBeNull()
 })
 
 test('switching keeps the page and its query, but not the open container', () => {
   expect(switchHref('2', '/servers/1/apps', new URLSearchParams('sort=cpu&group=web&range=7d'))).toBe('/servers/2/apps?sort=cpu&range=7d')
   expect(switchHref('2', '/servers/1', new URLSearchParams())).toBe('/servers/2')
-  expect(switchHref('2', '/servers/1/deploy/app_1', new URLSearchParams('tab=logs'))).toBe('/servers/2/deploy')
+  expect(switchHref('2', '/servers/1/deploy', new URLSearchParams('tab=logs'))).toBe('/servers/2/deploy')
   expect(switchHref('2', '/', new URLSearchParams('meter=mem'))).toBe('/servers/2')
 })
 

@@ -3,11 +3,8 @@
   import { copy } from '../copy'
   import { workflow } from '../deploy'
   import { ago, dateTime, duration } from '../format'
-  import { serverHref } from '../nav'
-  import { go } from '../router.svelte'
   import { store } from '../store.svelte'
   import type { AppConfig, DeployApp } from '../types'
-  import Card from './Card.svelte'
   import CopyLine from './CopyLine.svelte'
   import Form from './Form.svelte'
   import Modal from './Modal.svelte'
@@ -16,10 +13,9 @@
 
   const path = $derived(`/deploy/apps/${encodeURIComponent(app.id)}`)
   const snippet = workflow(location.origin)
-  let dialog = $state<'create' | 'revoke' | 'delete' | null>(null)
+  let dialog = $state<'create' | 'revoke' | null>(null)
   let days = $state(90)
   let secret = $state('')
-  let typed = $state('')
   let note = $state('')
   let field = $state<HTMLTextAreaElement>()
 
@@ -34,18 +30,13 @@
     await load()
   }
 
-  async function remove() {
-    await api('DELETE', path, { name: typed })
-    go(serverHref(app.server_id, 'deploy'))
-  }
-
   function close() {
     dialog = null
-    secret = typed = ''
+    secret = ''
   }
 </script>
 
-<Card icon="lock" title="GitHub Actions" note="A token that can deploy this one app and read how its deploys went. Nothing else.">
+<div>
   <p class="mb-4">
     {#if !token}No token yet.
     {:else if token.expires_at < store.now}<span class="text-bad">The token ended on {dateTime(token.expires_at)}.</span>
@@ -66,11 +57,7 @@
     </div>
     <p class="text-muted-ink text-xs">Save the token in the repository as the secret TEMUKU_TOKEN. TAG must be the tag that was pushed. The job fails when the deploy fails, and shows why.</p>
   </div>
-</Card>
-
-<Card icon="alert" title="Delete this app" note="Its volumes stay on the server.">
-  <button class="btn btn-danger" onclick={() => (dialog = 'delete')}>Delete app</button>
-</Card>
+</div>
 
 {#if dialog === 'create'}
   <Modal title={secret ? 'Copy the token now' : 'New deploy token'} onclose={close}>
@@ -92,15 +79,5 @@
 {:else if dialog === 'revoke'}
   <Modal title="Revoke the token" onclose={close}>
     <Form run={revoke} action="Revoke token" danger><p>GitHub Actions can no longer deploy this app. A deploy that runs goes on.</p></Form>
-  </Modal>
-{:else if dialog === 'delete'}
-  <Modal title="Delete {app.name}" onclose={close}>
-    <Form run={remove} action="Delete app" danger disabled={typed !== app.name}>
-      <p>The app stops, and its domains, env, files and history are gone. Volumes stay, only somebody on the server can delete them.</p>
-      <label class="grid gap-1">
-        <span>Type <strong class="break-all">{app.name}</strong> to confirm</span>
-        <input class="input" bind:value={typed} autocomplete="off" autocapitalize="off" spellcheck="false" />
-      </label>
-    </Form>
   </Modal>
 {/if}

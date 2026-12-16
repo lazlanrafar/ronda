@@ -8,32 +8,36 @@
   import Nav from './components/Nav.svelte'
   import Switcher from './components/Switcher.svelte'
   import Theme from './components/Theme.svelte'
-  import { inTrouble, serverRoute } from './nav'
+  import { inTrouble, projectRoute, serverRoute } from './nav'
   import { route } from './router.svelte'
   import { follow, isAdmin, loadMe, store, watchServer } from './store.svelte'
   import Alerts from './views/Alerts.svelte'
-  import Home from './views/Home.svelte'
   import NotFound from './views/NotFound.svelte'
   import Server from './views/Server.svelte'
 
   const authenticated = $derived(store.me?.authenticated ?? false)
   const path = $derived(route.current.path)
   const at = $derived(serverRoute(path))
+  const project = $derived(projectRoute(path))
+  const projectName = $derived(store.projects?.find((p) => p.id === project?.id)?.name)
   const current = $derived(store.servers?.find((s) => s.id === at?.id))
   // Loaded when first opened. The last ones are for admins only.
   const pages: Record<string, [title: string, load: () => Promise<{ default: Component }>, admin?: boolean]> = {
+    '/servers': ['Servers', () => import('./views/Home.svelte')],
     '/account': ['Your account', () => import('./views/Account.svelte')],
     '/users': ['Users', () => import('./views/Users.svelte'), true],
     '/groups': ['Groups', () => import('./views/Groups.svelte'), true],
     '/settings': ['Hub settings', () => import('./views/Settings.svelte'), true],
   }
-  const page = $derived(pages[path])
+  // Without a deployer there is nothing to show about projects.
+  const page = $derived(path === '/' && store.deploys === false ? pages['/servers'] : pages[path])
   const denied = $derived(!isAdmin() && (page?.[2] || at?.page === 'settings'))
   const title = $derived(
     denied ? 'Page not found'
     : path === '/welcome' ? 'Welcome'
-    : path === '/' ? 'Servers'
     : page ? page[0]
+    : path === '/' ? 'Projects'
+    : project ? (projectName ?? 'Project')
     : path === '/alerts' ? 'Alerts'
     : at && store.servers && !current ? 'Server not found'
     : at ? { overview: 'Overview', apps: 'Apps and processes', storage: 'Storage', deploy: 'Deploy', alerts: 'Alerts', settings: 'Server settings' }[at.page]
@@ -71,6 +75,17 @@
 
 <svelte:head><title>{authenticated ? `${trouble ? `(${trouble}) ` : ''}${title}${current ? `, ${current.name}` : ''}, Temuku` : 'Temuku'}</title></svelte:head>
 
+{#snippet tools()}
+  <span class="mx-1 shrink-0" title={store.live ? 'Live' : 'Reconnecting'}>
+    <Badge tone={store.live ? 'ok' : 'warn'}>
+      <span class="size-2 rounded-full {store.live ? 'bg-ok' : 'border-warn border'}" aria-hidden="true"></span>
+      <span class="max-sm:sr-only">{store.live ? 'Live' : 'Reconnecting'}</span>
+    </Badge>
+  </span>
+  <Bell {current} />
+  <Theme />
+{/snippet}
+
 {#if path === '/welcome'}
   <Lazy load={() => import('./views/Welcome.svelte')} />
 {:else if !store.me}
@@ -86,6 +101,8 @@
   <Lazy load={() => import('./views/Setup.svelte')} />
 {:else if !authenticated}
   <Lazy load={() => import('./views/Login.svelte')} />
+{:else if project}
+  <Lazy load={() => import('./views/Project.svelte')}>{#snippet children(Project)}{#key project.id}<Project at={project} {tools} {logout} />{/key}{/snippet}</Lazy>
 {:else}
   <aside class="bg-sidebar safe-top fixed inset-y-0 left-0 z-20 hidden w-60 flex-col lg:flex">
     <div class="border-b p-2"><Switcher {current} /></div>
@@ -107,14 +124,7 @@
         <button class="hover:bg-muted -ml-2 grid size-10 shrink-0 place-items-center rounded-md lg:hidden" aria-label="Open menu" onclick={() => drawer?.showModal()}><Icon name="menu" /></button>
         <div class="mr-auto min-w-0 sm:w-64 lg:hidden"><Switcher {current} /></div>
         <span class="mr-auto hidden lg:block"></span>
-        <span class="mx-1 shrink-0" title={store.live ? 'Live' : 'Reconnecting'}>
-          <Badge tone={store.live ? 'ok' : 'warn'}>
-            <span class="size-2 rounded-full {store.live ? 'bg-ok' : 'border-warn border'}" aria-hidden="true"></span>
-            <span class="max-sm:sr-only">{store.live ? 'Live' : 'Reconnecting'}</span>
-          </Badge>
-        </span>
-        <Bell {current} />
-        <Theme />
+        {@render tools()}
       </div>
     </header>
     <main tabindex="-1" class="safe-x safe-bottom pt-4 lg:mr-2 lg:mb-2 lg:min-h-[calc(100dvh-4rem)] lg:rounded-xl lg:border lg:pt-10">
@@ -130,14 +140,14 @@
       {/if}
       {#if denied}
         <NotFound title="Page not found" note="Nothing lives at this address." />
-      {:else if path === '/'}
-        <Home />
       {:else if path === '/alerts'}
         <Alerts />
       {:else if page}
-        {#key path}<Lazy load={page[1]} />{/key}
+        {#key page[0]}<Lazy load={page[1]} />{/key}
+      {:else if path === '/'}
+        {#if store.projects}<Lazy load={() => import('./views/Projects.svelte')} />{:else if !store.error}<p class="text-muted-ink" role="status">Loading projects.</p>{/if}
       {:else if at}
-        {#key at.id}<Server id={at.id} page={at.page} app={at.app} />{/key}
+        {#key at.id}<Server id={at.id} page={at.page} />{/key}
       {:else}
         <NotFound title="Page not found" note="Nothing lives at this address." />
       {/if}

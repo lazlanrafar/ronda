@@ -11,7 +11,7 @@
   import ServerApps from './ServerApps.svelte'
   import ServerOverview from './ServerOverview.svelte'
 
-  let { id, page, app }: { id: string; page: Page; app?: string } = $props()
+  let { id, page }: { id: string; page: Page } = $props()
   let detail = $state.raw<ServerDetail | null>(null)
   let error = $state('')
 
@@ -42,8 +42,6 @@
     {#if error}<p role="alert" class="alert">{error}</p>{/if}
     {#if page === 'settings'}
       <Lazy load={() => import('../components/ServerSettings.svelte')}>{#snippet children(Settings)}<Settings {server} />{/snippet}</Lazy>
-    {:else if page === 'deploy' && app}
-      {#key app}<Lazy load={() => import('./DeployApp.svelte')}>{#snippet children(App)}<App {server} id={app} />{/snippet}</Lazy>{/key}
     {:else if page === 'deploy'}
       <Lazy load={() => import('./Deploy.svelte')}>{#snippet children(Deploy)}<Deploy {server} />{/snippet}</Lazy>
     {:else if page === 'alerts'}

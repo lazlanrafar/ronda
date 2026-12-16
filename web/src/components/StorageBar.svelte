@@ -14,7 +14,7 @@
 </script>
 
 {#snippet fill(shade: number)}
-  <span class="block size-full {shade ? 'bg-primary' : 'hatch'}" style:opacity={shade || 1}></span>
+  <span class="block size-full {shade ? 'bg-primary' : 'bg-muted'}" style:opacity={shade || 1}></span>
 {/snippet}
 
 <div class="flex h-7 gap-px overflow-hidden rounded-md" aria-hidden="true">

@@ -3,11 +3,9 @@
   import { api, message } from '../api'
   import { DEPLOY_STATUS, isBusy, isVersion, KINDS, merge, steps } from '../deploy'
   import { dateTime, duration, when } from '../format'
+  import { setQuery } from '../router.svelte'
   import { isAdmin, store } from '../store.svelte'
   import type { Deploy, DeployApp } from '../types'
-  import Badge from './Badge.svelte'
-  import Dot from './Dot.svelte'
-  import Card from './Card.svelte'
   import Form from './Form.svelte'
   import Icon from './Icon.svelte'
   import Modal from './Modal.svelte'
@@ -66,36 +64,36 @@
 </script>
 
 {#if isAdmin()}
-  <Card icon="deploy" title="Deploy a version" note={isBusy(app.latest) ? 'One runs already. A new one waits for it, and replaces one that waits.' : !app.current ? 'The first version goes live once it is healthy.' : app.config?.single || app.config?.volumes.length ? 'This app never runs twice, so visitors see errors for some seconds while the new version starts.' : 'Visitors stay on the old version until the new one is healthy.'}>
-    <Form run={() => start({ tag: tag.trim() })} action="Deploy" disabled={!tag.trim()}>
-      <label class="grid max-w-md gap-1">
-        <span>Tag of the image</span>
-        <input class="input" bind:value={tag} required pattern="[A-Za-z0-9_][A-Za-z0-9._\-]*" title="Letters, numbers, dots, dashes and _" maxlength="128" placeholder={app.current?.tag ?? 'v1.0.0'} autocomplete="off" autocapitalize="off" spellcheck="false" />
-      </label>
-      {#snippet extra()}
-        {#if app.config?.pending && app.current}<button type="button" class="btn max-w-full" onclick={() => (tag = app.current!.tag)}><span class="truncate">Use {app.current.tag} again</span></button>{/if}
-      {/snippet}
-    </Form>
-  </Card>
+  <Form run={() => start({ tag: tag.trim() })} action="Deploy" disabled={!tag.trim()}>
+    <label class="grid max-w-md gap-1">
+      <span>Deploy a version</span>
+      <input class="input" bind:value={tag} required pattern="[A-Za-z0-9_][A-Za-z0-9._\-]*" title="Letters, numbers, dots, dashes and _" maxlength="128" placeholder={app.config?.tag ?? app.current?.tag ?? 'v1.0.0'} autocomplete="off" autocapitalize="off" spellcheck="false" />
+      <span class="text-muted-ink text-xs">{isBusy(app.latest) ? 'One runs already. A new one waits for it, and replaces one that waits.' : !app.current ? 'The tag of the image. The first version goes live once it is healthy.' : app.config?.single || app.volumes.length ? 'The tag of the image. This app never runs twice, so visitors see errors for some seconds while the new version starts.' : 'The tag of the image. Visitors stay on the old version until the new one is healthy.'}</span>
+    </label>
+    {#snippet extra()}
+      {#if app.config?.tag && app.config.tag !== tag}<button type="button" class="btn max-w-full" onclick={() => (tag = app.config!.tag!)}><span class="truncate">Use {app.config.tag}</span></button>{/if}
+    {/snippet}
+  </Form>
 {/if}
 
-<section>
-  <h2 class="text-muted-ink mb-3">Deploys, newest first</h2>
+<section class="mt-8 first:mt-0">
+  <h2 class="text-muted-ink mb-3">Newest first</h2>
   {#if error}<p role="alert" class="alert mb-3">{error}</p>{/if}
   <ul class="grid gap-3">
     {#each list as d (d.id)}
-      {@const [text, tone] = DEPLOY_STATUS[d.status]}
+      {@const serves = d.id === app.current?.id}
+      {@const [text, tone] = serves ? (app.status === 'stopped' ? (['Stopped', 'warn'] as const) : (['Active', 'ok'] as const)) : DEPLOY_STATUS[d.status]}
       {@const progress = steps(d)}
-      <li class="grid gap-1.5 border px-5 py-4 text-sm {d.id === app.current?.id && app.status !== 'stopped' ? 'border-ok/30 bg-ok/5' : d.status === 'running' ? 'border-s2/40 bg-s2/5' : 'bg-card'}">
+      <li class="grid gap-1.5 rounded-xl! border px-5 py-4 text-sm {serves && app.status !== 'stopped' ? 'border-ok/30 bg-ok/5' : d.status === 'running' ? 'border-s2/40 bg-s2/5' : 'bg-card'}">
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <span class="rounded-md px-2 py-1 text-xs/4 font-semibold tracking-wide uppercase {d.status === 'running' ? 'bg-s2/15 text-s2' : { '': 'bg-muted text-muted-ink', ok: 'bg-ok/15 text-ok', warn: 'bg-warn/15 text-warn', bad: 'bg-bad/15 text-bad' }[tone]}">{d.status === 'running' && isVersion(d) ? 'Deploying' : text}</span>
           <h3 class="min-w-0 font-medium break-all">{KINDS[d.kind]}{#if isVersion(d)}&nbsp;<code class="text-[13px]">{d.tag}</code>{/if}</h3>
-          <Dot {tone}>{text}</Dot>
-          {#if d.id === app.current?.id}<Badge>{app.status === 'stopped' ? 'Last version' : 'Serves now'}</Badge>{/if}
           <span class="flex-1"></span>
+          {#if isAdmin() && serves}<button class="btn min-h-8!" onclick={() => setQuery('tab', 'logs', false)}>View logs</button>{/if}
           {#if isAdmin() && d.can_roll_back && d.id !== app.current?.id}<button class="btn min-h-8!" aria-label="Roll back to {d.tag}" onclick={() => (back = d)}>Roll back</button>{/if}
         </div>
         <p class="text-muted-ink break-words">
-          <time datetime={new Date(d.created_at * 1000).toISOString()} title={dateTime(d.created_at)}>{when(d.created_at, store.now)}</time>, by {d.by}{#if d.started_at}, {d.finished_at ? 'took' : 'for'} {duration((d.finished_at ?? store.now) - d.started_at)}{/if}
+          <time datetime={new Date(d.created_at * 1000).toISOString()} title={dateTime(d.created_at)}>{when(d.created_at, store.now)}</time> via {d.by}{#if d.started_at}, {d.finished_at ? 'took' : 'for'} {duration((d.finished_at ?? store.now) - d.started_at)}{/if}
         </p>
         {#if progress.length}
           <ol class="grid gap-x-4 gap-y-1.5 py-1 sm:grid-cols-5">

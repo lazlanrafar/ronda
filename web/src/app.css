@@ -192,8 +192,39 @@
   .small-caps {
     @apply text-muted-ink text-xs font-medium;
   }
-  .hatch {
-    background-image: repeating-linear-gradient(135deg, var(--c-line) 0 1px, transparent 1px 7px);
+  .tool {
+    @apply bg-card text-muted-ink hover:text-ink hover:bg-muted border-line grid size-10 place-items-center border lg:size-9;
+    border-radius: 0;
+    &:first-child {
+      border-radius: 8px 8px 0 0;
+    }
+    &:last-child {
+      border-radius: 0 0 8px 8px;
+    }
+    &:only-child {
+      border-radius: 8px;
+    }
+  }
+  /* Something waits here: added, or changed. Solid, because lines run behind. */
+  .tint-ok {
+    background: color-mix(in srgb, var(--c-ok) 10%, var(--c-card));
+  }
+  .tint-s2 {
+    background: color-mix(in srgb, var(--c-s2) 10%, var(--c-card));
+  }
+  .tint-primary {
+    background: color-mix(in srgb, var(--c-primary) 12%, var(--c-card));
+  }
+  /* The ground of the canvas. */
+  .dots {
+    background-image: radial-gradient(circle, var(--c-line) 1px, transparent 1px);
+    background-size: 16px 16px;
+  }
+  .panel {
+    transition: translate 0.2s ease-out;
+    @starting-style {
+      translate: 4rem 0;
+    }
   }
   .drawer {
     transition: translate 0.2s ease-out;

@@ -4,7 +4,7 @@ type Look = [text: string, tone: '' | 'ok' | 'warn' | 'bad']
 
 export const APP_STATUS: Record<DeployApp['status'], Look> = {
   new: ['Not deployed yet', ''],
-  running: ['Running', 'ok'],
+  running: ['Online', 'ok'],
   failing: ['Failing', 'bad'],
   stopped: ['Stopped', 'warn'],
   unknown: ['Unknown', 'warn'],
@@ -59,7 +59,7 @@ export const DEFAULTS: AppSettings = {
 }
 
 export function settingsOf(c: AppConfig): AppSettings {
-  const { env_keys: _, file_paths: __, pending: ___, token: ____, ...settings } = c
+  const { env_keys: _, file_paths: __, pending: ___, token: ____, tag: _____, refs: ______, changes: _______, ...settings } = c
   return settings
 }
 
@@ -86,6 +86,10 @@ export const fromDraft = ({ cpus, ...d }: Draft): AppSettings => ({
   milli_cpus: cpus === null ? null : Math.round(cpus * 1000),
   volumes: d.volumes.map((v) => ({ name: v.name.trim(), path: v.path.trim() })).filter((v) => v.name || v.path),
 })
+
+/** New values from outside, without losing what is typed: a field that differs from `before` stays. */
+export const rebase = <T extends object>(typed: T, before: T, after: T): T =>
+  Object.fromEntries(Object.entries(typed).map(([key, value]) => [key, JSON.stringify(value) === JSON.stringify(before[key as keyof T]) ? after[key as keyof T] : value])) as T
 
 /** Only what differs, so that saving one field never undoes what another admin changed. */
 export const changes = (before: AppSettings, after: AppSettings): Partial<AppSettings> =>

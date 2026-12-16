@@ -21,11 +21,14 @@
     { title: 'Shrank', items: growth?.items.filter((i) => i.change < 0) ?? [] },
   ].filter((l) => l.items.length))
 
+  // By value: the props come from an object that is new with every live report.
+  const scan = $derived(scanned)
+  const path = $derived(`/servers/${encodeURIComponent(id)}/growth?days=${days}`)
   // A new scan changes the comparison.
   $effect(() => {
-    void scanned
+    void scan
     let active = true
-    api<Growth>('GET', `/servers/${encodeURIComponent(id)}/growth?days=${days}`)
+    api<Growth>('GET', path)
       .then((g) => {
         if (active) [growth, error] = [g, '']
       })
