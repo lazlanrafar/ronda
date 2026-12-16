@@ -5,6 +5,7 @@ mod apps;
 mod auth;
 mod db;
 mod disk;
+mod live;
 mod monitor;
 mod notify;
 #[cfg(test)]
@@ -13,6 +14,7 @@ mod tests;
 use api::ApiError;
 use rusqlite::Connection;
 use std::{
+    collections::HashMap,
     env,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
@@ -21,7 +23,7 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{broadcast, watch, Semaphore};
+use tokio::sync::{broadcast, oneshot, watch, Semaphore};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -37,7 +39,11 @@ pub struct App {
     pub config: Config,
     // shortcut: one connection for everything, add a reader pool when history queries hold up reports.
     db: Mutex<Connection>,
-    pub events: broadcast::Sender<Arc<str>>,
+    pub events: broadcast::Sender<live::Event>,
+    /// Open event streams.
+    pub viewers: watch::Sender<usize>,
+    /// The live connection of each server. Dropping the sender ends it.
+    pub agents: Mutex<HashMap<i64, oneshot::Sender<()>>>,
     pub stopping: watch::Sender<bool>,
     pub limiter: Mutex<auth::Limiter>,
     pub hashing: Semaphore,
@@ -57,6 +63,8 @@ impl App {
             db: Mutex::new(db::open(&config.data_dir)?),
             config,
             events: broadcast::channel(256).0,
+            viewers: watch::channel(0).0,
+            agents: Mutex::default(),
             stopping: watch::channel(false).0,
             limiter: Mutex::default(),
             hashing: Semaphore::new(1),
@@ -92,7 +100,7 @@ impl App {
     pub fn publish(&self, summary: &monitor::Summary) {
         if let Ok(json) = serde_json::to_string(summary) {
             // An error only means that no browser is listening.
-            let _ = self.events.send(json.into());
+            let _ = self.events.send(live::Event::Server(json.into()));
         }
     }
 }

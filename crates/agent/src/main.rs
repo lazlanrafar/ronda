@@ -1,6 +1,7 @@
 //! Ronda agent: samples this Linux server and posts a small report to the hub.
 mod disk;
 mod docker;
+mod live;
 mod sample;
 
 use flate2::{write::GzEncoder, Compression};
@@ -102,6 +103,7 @@ fn run(cfg: Config) -> ! {
     let mut last_status = None;
 
     eprintln!("ronda-agent {VERSION} started, reporting to {} every {} s", cfg.hub, cfg.interval);
+    live::start(cfg.hub.clone(), cfg.token.clone());
     sampler.sample();
     sleep(Duration::from_secs(1));
     loop {

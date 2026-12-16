@@ -8,15 +8,16 @@ A light monitor for your Linux servers. It shows how much CPU, RAM and SSD is le
 - Usage per Coolify project and app, container, systemd service and process.
 - What fills the SSD: images, volumes, build cache, logs and folders.
 - Which of those grew this week, and when the SSD will be full at that pace.
+- Live numbers every second while you look, every 10 seconds otherwise.
 - 30 days of history. Alerts to Telegram, Discord, Slack or any webhook, also when a Coolify app stops.
 
-The agent took about 2 MB of RAM and 0.24% of one core in our test (arm64, 10 containers, a report every 10 seconds).
+In our test (arm64, 10 containers) the agent took about 2 MB of RAM and 0.1% of one core, or 0.6% while somebody looked. A hub with 50 servers took 13 MB and 4% of one core with five pages open.
 
 ![Use per Coolify project and app](docs/images/apps.jpg)
 
 ## Install the hub
 
-The hub needs an https address. Pick one way.
+The hub needs an https address. Pick one way. A proxy in front must allow WebSockets for the live numbers; Traefik (Coolify) and Caddy do by default.
 
 **Coolify.** Add a Docker image resource:
 
@@ -100,7 +101,7 @@ sudo runuser -u ronda -- env RONDA_DATA_DIR=/var/lib/ronda ronda-hub reset-passw
 
 ## Security
 
-- Data goes from agent to hub only. The hub cannot run anything on your servers. The install command does trust the hub, because it downloads the agent from it.
+- The hub cannot run anything on your servers. Agents open a WebSocket to it for the live numbers, and the only words they accept there are "fast" and "normal". On anything else they hang up. The install command does trust the hub, because it downloads the agent from it.
 - The agent runs as root, because Docker access and folder sizes need it. Its systemd unit blocks direct writes to the file system, but access to the Docker socket still equals root. The agent only sends read requests to it.
 - Each server has its own token, which you can rotate. Processes are reported by name, never with arguments.
 - Failed logins are limited. A browser that logged in before keeps its own limit, so an attack does not lock you out of it. From a new browser, restart the hub to clear the limit.

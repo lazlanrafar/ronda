@@ -140,15 +140,19 @@ pub fn summary(conn: &Connection, server: Server, report: Option<&Report>, now: 
         mem_total: report.map(|r| r.mem_total),
         disk_used: disk.map(|d| d.used),
         disk_total: disk.map(|d| d.total),
-        top: report
-            .and_then(|r| r.groups.iter().max_by_key(|g| g.mem_bytes))
-            .map(|g| Top { name: label(g).into(), cpu_pct: g.cpu_pct, mem_bytes: g.mem_bytes }),
+        top: report.and_then(top),
         alerts,
         apps_down,
         disk_full_days: server.disk_full_days,
         muted_until: Some(server.muted_until).filter(|t| *t > now),
         thresholds: server.thresholds,
     })
+}
+
+/// The largest memory user.
+pub fn top(r: &Report) -> Option<Top> {
+    let g = r.groups.iter().max_by_key(|g| g.mem_bytes)?;
+    Some(Top { name: label(g).into(), cpu_pct: g.cpu_pct, mem_bytes: g.mem_bytes })
 }
 
 pub fn load_summary(conn: &Connection, server: Server, now: i64) -> Result<Summary, ApiError> {

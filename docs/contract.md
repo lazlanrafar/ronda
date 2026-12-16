@@ -7,7 +7,14 @@ Success returns the type directly. Failure returns `{"error":{"code","message"}}
 
 `POST /api/agent/report`, `Authorization: Bearer rnd_...`, `Content-Encoding: gzip`, body `Report`.
 Returns 204; 401 for an unknown or revoked token (the agent keeps retrying slowly); 413 above 1 MB compressed or 8 MB inflated.
-The response carries no instructions. The agent never acts on hub output.
+The response carries no instructions.
+
+`GET /api/agent/live`, a WebSocket with the same `Authorization` header. The agent opens it, over TLS under the same rule as the reports, and keeps it open. It only adds live numbers: without it, reports, history and alerts work the same.
+
+- Hub to agent: the text `fast` (send a sample every second), the text `normal` (stop), and pings every 20 s. Anything else, a message above 1 KB, or more than 120 messages or 256 KB a minute makes the agent hang up and wait 5 minutes. `fast` comes while at least one event stream is open, `normal` 5 s after the last one closed.
+- Agent to hub: binary messages, a gzipped `Report` without `disk_usage`, at most one per second. Above 128 KB of JSON only the totals are passed on. They are shown, never stored, and cannot open or resolve an alert. The size limits are those of a report. Text, an invalid report or more than 100 messages in 20 s end the connection.
+- Refused: 401 as above, 403 with an `Origin` header (browsers), 426 without an upgrade. The token is never read from the URL.
+- One connection per server: a new one ends the old one. Rotating the token or deleting the server ends it at once.
 
 ## Public
 
@@ -45,7 +52,7 @@ The response carries no instructions. The agent never acts on hub output.
 | `PUT /api/settings` | `{telegram_token?, webhook_url?, telegram_chat_id, ping_url}`; an omitted token or webhook is kept, an empty one clears it | `Settings` |
 | `POST /api/settings/test-telegram`, `POST /api/settings/test-webhook` | | 204 |
 | `POST /api/mute` | `{minutes}` as above, for every server | `Settings` |
-| `GET /api/events` | | SSE, event `server`, data `ServerSummary` on every report and status change |
+| `GET /api/events?server=` | | SSE. Event `server`, data `ServerSummary`, on every report and status change. Event `live`, data `Live`, every second per server with a live channel; it holds the report for the server in the query |
 
 Any other path serves the web app (`index.html` for unknown paths outside `/api`).
 

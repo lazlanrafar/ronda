@@ -1,7 +1,10 @@
-//! The report an agent sends to the hub. Data flows one way: the hub never sends commands back.
+//! The report an agent sends to the hub. Data flows one way: the hub can only ask for a faster pace, see `LIVE_FAST`.
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: u32 = 1;
+/// All the hub can say on the live channel: send a sample every second, or stop. Anything else ends the connection.
+pub const LIVE_FAST: &str = "fast";
+pub const LIVE_NORMAL: &str = "normal";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Report {

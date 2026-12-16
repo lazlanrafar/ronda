@@ -9,7 +9,7 @@
   import Theme from './components/Theme.svelte'
   import { inTrouble, serverRoute } from './nav'
   import { route } from './router.svelte'
-  import { follow, loadMe, store } from './store.svelte'
+  import { follow, loadMe, store, watchServer } from './store.svelte'
   import Alerts from './views/Alerts.svelte'
   import Home from './views/Home.svelte'
   import Login from './views/Login.svelte'
@@ -42,6 +42,8 @@
   matchMedia('(width >= 64rem)').addEventListener('change', () => drawer?.close())
 
   loadMe()
+  // First, so that follow() connects once and for the right server.
+  $effect(() => watchServer(at?.id ?? ''))
   $effect(() => {
     if (authenticated) return follow()
   })

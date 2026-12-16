@@ -1,5 +1,5 @@
 //! Drives the hub through its router, with the clock passed in where a rule needs time to go by.
-use crate::{alerts, api, apps, auth, db, monitor, notify, now, App, Config, Shared};
+use crate::{alerts, api, apps, auth, db, live, monitor, notify, now, App, Config, Shared};
 use axum::{
     body::{to_bytes, Body},
     http::{Request, Response, StatusCode},
@@ -7,9 +7,12 @@ use axum::{
 use flate2::{write::GzEncoder, Compression};
 use ronda_proto::{Disk, DiskItem, DiskKind, DiskUsage, Group, GroupKind, Report};
 use serde_json::{json, Value};
+use futures_util::StreamExt;
 use std::{
+    future::IntoFuture,
     io::{Read, Write},
     sync::{atomic::Ordering, Arc},
+    time::Duration,
 };
 use tower::ServiceExt;
 
@@ -120,6 +123,13 @@ async fn read(res: Response<Body>) -> Value {
 
 async fn code(res: Response<Body>) -> String {
     read(res).await["error"]["code"].as_str().unwrap().into()
+}
+
+fn published(events: &mut tokio::sync::broadcast::Receiver<live::Event>) -> String {
+    match events.try_recv().unwrap() {
+        live::Event::Server(json) => json.to_string(),
+        live::Event::Live { .. } => panic!("expected a stored report"),
+    }
 }
 
 fn gzip(data: &[u8]) -> Vec<u8> {
@@ -284,7 +294,7 @@ async fn reports_and_history() {
     let mut r = sample(12.5, 50, 60);
     r.disk_usage = Some(DiskUsage { scanned_at: 5, items: vec![] });
     assert_eq!(hub.report(&token, pack(&r)).await.status(), 204);
-    assert!(events.try_recv().unwrap().contains(r#""status":"online""#));
+    assert!(published(&mut events).contains(r#""status":"online""#));
 
     let s = &hub.json("GET", "/api/servers", Value::Null).await[0];
     assert_eq!((&s["status"], &s["outdated"], &s["disk_used"]), (&json!("online"), &json!(true), &json!(60)));
@@ -578,7 +588,7 @@ async fn mute_holds_messages_back() {
     let mut events = hub.app.events.subscribe();
     let s = hub.json("POST", &mute, json!({ "minutes": 10 })).await;
     assert_eq!(s["muted_until"], t0 + 600);
-    assert!(events.try_recv().unwrap().contains(&format!(r#""muted_until":{}"#, t0 + 600)));
+    assert!(published(&mut events).contains(&format!(r#""muted_until":{}"#, t0 + 600)));
     hub.at(t0 + 10, &token, &full).await;
     assert_eq!(hub.json("GET", "/api/servers", Value::Null).await[0]["alerts"], json!(["disk"]), "muted or not");
     hub.at(t0 + 20, &token, &ok).await;
@@ -590,7 +600,7 @@ async fn mute_holds_messages_back() {
     hub.tick(t0 + 600);
     hub.tick(t0 + 601);
     assert_eq!(hub.messages(), [opened]);
-    assert!(events.try_recv().unwrap().contains(r#""muted_until":null"#), "the end of a mute is an update too");
+    assert!(published(&mut events).contains(r#""muted_until":null"#), "the end of a mute is an update too");
 
     // Told before, ended inside: the end is told when the mute ends, here by hand.
     hub.json("POST", &mute, json!({ "minutes": 10 })).await;
@@ -889,4 +899,175 @@ async fn webhook_is_a_channel_of_its_own() {
     });
     assert_eq!(body, expected);
     assert_eq!(hub.json("PUT", "/api/settings", json!({ "telegram_chat_id": "5", "ping_url": "", "webhook_url": "" })).await["webhook_set"], false);
+}
+
+// ---- live channel, over a real socket
+
+type Agent = tungstenite::WebSocket<std::net::TcpStream>;
+
+/// Serves the hub on a free port.
+async fn listen(hub: &Hub) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(axum::serve(listener, api::router(hub.app.clone())).into_future());
+    addr
+}
+
+/// Opens the live channel with these headers. The status when the hub refuses.
+fn dial(addr: std::net::SocketAddr, path: &str, headers: &[(&'static str, String)]) -> Result<Agent, u16> {
+    use tungstenite::{client::IntoClientRequest, Error, HandshakeError};
+    let tcp = std::net::TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut req = format!("ws://{addr}{path}").into_client_request().unwrap();
+    for (name, value) in headers {
+        req.headers_mut().insert(*name, value.parse().unwrap());
+    }
+    match tungstenite::client(req, tcp) {
+        Ok((ws, _)) => Ok(ws),
+        Err(HandshakeError::Failure(Error::Http(res))) => Err(res.status().as_u16()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn agent(addr: std::net::SocketAddr, token: &str) -> Agent {
+    dial(addr, "/api/agent/live", &[("authorization", format!("Bearer {token}"))]).unwrap()
+}
+
+/// The next text from the hub, or None once it ended the connection.
+fn heard(ws: &mut Agent) -> Option<String> {
+    loop {
+        match ws.read() {
+            Ok(tungstenite::Message::Text(t)) => return Some(t.to_string()),
+            Ok(tungstenite::Message::Close(_)) => return None,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => panic!("the connection stayed open"),
+            Err(_) => return None,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_channel_needs_a_token() {
+    let hub = Hub::ready().await;
+    let (_, token) = hub.enroll().await;
+    let addr = listen(&hub).await;
+    let bearer = ("authorization", format!("Bearer {token}"));
+    let path = "/api/agent/live";
+    assert_eq!(dial(addr, path, &[]).err(), Some(401));
+    assert_eq!(dial(addr, path, &[("authorization", "Bearer rnd_wrong".into())]).err(), Some(401));
+    assert_eq!(dial(addr, &format!("{path}?token={token}"), &[]).err(), Some(401), "never in the URL");
+    assert_eq!(dial(addr, path, &[("cookie", hub.cookie.clone())]).err(), Some(401), "a login is not a token");
+    assert_eq!(dial(addr, path, &[bearer.clone(), ("origin", "https://ronda.test".into())]).err(), Some(403), "no browser");
+    assert!(dial(addr, path, std::slice::from_ref(&bearer)).is_ok());
+    let plain = Request::get(path).header(bearer.0, &bearer.1).body(Body::empty()).unwrap();
+    assert_eq!(code(hub.send(plain).await).await, "websocket_required");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_samples_reach_viewers_and_are_not_stored() {
+    let hub = Hub::ready().await;
+    let (id, token) = hub.enroll().await;
+    let (other, _) = hub.enroll().await;
+    let addr = listen(&hub).await;
+    let mut ws = agent(addr, &token);
+    let mut report = sample(99.0, 99, 99);
+    report.net_rx_bps = 4242;
+
+    // Nobody looks, so this one is ignored.
+    ws.send(tungstenite::Message::binary(pack(&report))).unwrap();
+    let mut page = hub.call("GET", &format!("/api/events?server={id}"), Value::Null).await.into_body().into_data_stream();
+    let mut home = hub.call("GET", &format!("/api/events?server={other}"), Value::Null).await.into_body().into_data_stream();
+    assert_eq!(heard(&mut ws).as_deref(), Some("fast"));
+    for _ in 0..20 {
+        // All but the first come too early and are dropped.
+        ws.send(tungstenite::Message::binary(pack(&report))).unwrap();
+    }
+    let text = async |stream: &mut axum::body::BodyDataStream| {
+        String::from_utf8(stream.next().await.unwrap().unwrap().to_vec()).unwrap()
+    };
+    let full = text(&mut page).await;
+    assert!(full.starts_with("event: live\n") && full.contains(r#""net_rx_bps":4242"#) && full.contains(&format!(r#""id":"{id}""#)), "{full}");
+    let brief = text(&mut home).await;
+    assert!(brief.contains(r#""cpu_pct":99.0"#) && !brief.contains("net_rx_bps"), "{brief}");
+    let mut more = 0;
+    while tokio::time::timeout(Duration::from_millis(700), page.next()).await.is_ok() {
+        more += 1;
+    }
+    assert!(more < 5, "{more} more samples"); // 0, but a busy machine can need over 500 ms for one
+
+    let mut huge = report.clone();
+    huge.groups = (0..500).map(|i| Group { name: format!("{i}{}", "\u{1F600}".repeat(200)), ..report.groups[0].clone() }).collect();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    ws.send(tungstenite::Message::binary(pack(&huge))).unwrap();
+    let capped = text(&mut page).await;
+    assert!(capped.starts_with("event: live\n") && capped.len() < 5000, "{} bytes", capped.len());
+
+    // No history, no status and no alert comes from a live sample.
+    let count = |table: &str| hub.app.conn().query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!((count("samples"), count("latest_report"), count("alerts"), count("outbox")), (0, 0, 0, 0));
+    let detail = hub.json("GET", &format!("/api/servers/{id}"), Value::Null).await;
+    assert_eq!((&detail["server"]["status"], &detail["report"]), (&json!("pending"), &Value::Null));
+
+    drop((page, home));
+    let left = std::time::Instant::now();
+    assert_eq!(heard(&mut ws).as_deref(), Some("normal"));
+    assert!(left.elapsed() > Duration::from_secs(4), "changing pages must not switch the agent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_channel_ends_with_its_token() {
+    let hub = Hub::ready().await;
+    let (id, token) = hub.enroll().await;
+    let addr = listen(&hub).await;
+    let mut ws = agent(addr, &token);
+    let mut second = agent(addr, &token);
+    assert_eq!(heard(&mut ws), None, "one connection per server");
+
+    let command = hub.json("POST", &format!("/api/servers/{id}/rotate"), Value::Null).await["install_command"].as_str().unwrap().to_string();
+    assert_eq!(heard(&mut second), None, "rotated");
+    assert_eq!(dial(addr, "/api/agent/live", &[("authorization", format!("Bearer {token}"))]).err(), Some(401));
+
+    let mut third = agent(addr, command.rsplit(' ').next().unwrap());
+    let (_, neighbour) = hub.enroll().await;
+    let mut neighbour = agent(addr, &neighbour);
+    assert_eq!(hub.call("DELETE", &format!("/api/servers/{id}"), Value::Null).await.status(), 204);
+    assert_eq!(heard(&mut third), None, "deleted");
+    neighbour.send(tungstenite::Message::Ping(Default::default())).unwrap();
+    // The hub's own ping may come first; an ended connection fails the read.
+    while !neighbour.read().expect("others stay").is_pong() {}
+
+    hub.app.stopping.send_replace(true);
+    assert_eq!(heard(&mut neighbour), None, "the hub stops");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(crate::lock(&hub.app.agents).is_empty(), "nothing is left behind");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_channel_refuses_abuse() {
+    use tungstenite::Message;
+    let hub = Hub::ready().await;
+    let (_, token) = hub.enroll().await;
+    let addr = listen(&hub).await;
+    let _viewer = live::Viewer::new(&hub.app);
+    let newer = serde_json::to_string(&sample(1.0, 1, 1)).unwrap().replace(r#""v":1"#, r#""v":99"#);
+    for (what, messages) in [
+        ("text", vec![Message::text("{}")]),
+        ("not gzip", vec![Message::binary(&b"hello"[..])]),
+        ("not a report", vec![Message::binary(gzip(b"[1]"))]),
+        ("a newer protocol", vec![Message::binary(gzip(newer.as_bytes()))]),
+        ("a gzip bomb", vec![Message::binary(gzip(&vec![b' '; 64 << 20]))]),
+        ("too large", vec![Message::binary(vec![0; 2 << 20])]),
+        ("a flood", vec![Message::Ping(Default::default()); 5000]),
+    ] {
+        let mut ws = agent(addr, &token);
+        assert_eq!(heard(&mut ws).as_deref(), Some("fast"));
+        for m in messages {
+            if ws.send(m).is_err() {
+                break;
+            }
+        }
+        assert_eq!(heard(&mut ws), None, "{what}");
+    }
+    // The hub is still well, and so is the normal way in.
+    assert_eq!(hub.report(&token, pack(&sample(1.0, 1, 1))).await.status(), 204);
 }

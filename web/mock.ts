@@ -90,8 +90,8 @@ function history(range: string, group: boolean, seed: number) {
     })
 }
 
-const listeners = new Set<ReadableStreamDefaultController>()
-const emit = (s: ServerSummary) => listeners.forEach((c) => c.enqueue(`event: server\ndata: ${JSON.stringify(s)}\n\n`))
+const listeners = new Map<ReadableStreamDefaultController, string | null>()
+const emit = (s: ServerSummary) => listeners.forEach((_, c) => c.enqueue(`event: server\ndata: ${JSON.stringify(s)}\n\n`))
 setInterval(() => {
   for (const s of servers) {
     if (s.status === 'pending' && now() - s.created_at > 8) Object.assign(s, summary(s.id, s.name, { created_at: s.created_at }))
@@ -100,7 +100,17 @@ setInterval(() => {
     s.cpu_pct = Math.min(99, Math.max(2, s.cpu_pct! + (Math.random() - 0.5) * 6))
     emit(s)
   }
-}, 4000)
+}, 10_000)
+setInterval(() => {
+  for (const s of servers) {
+    if (s.status !== 'online') continue
+    const { id, mem_used, mem_total, disk_used, disk_total, top } = s
+    const cpu_pct = Math.min(99, Math.max(2, s.cpu_pct! + (Math.random() - 0.5) * 6))
+    const live = { id, cpu_pct, mem_used, mem_total, disk_used, disk_total, top }
+    const full = { ...live, report: { ...report(s), interval_secs: 1, net_rx_bps: Math.round(Math.random() * 4e6), net_tx_bps: Math.round(Math.random() * 1e6) } }
+    listeners.forEach((chosen, c) => c.enqueue(`event: live\ndata: ${JSON.stringify(chosen === id ? full : live)}\n\n`))
+  }
+}, 1000)
 
 const fail = (status: number, code: string, message: string) => Response.json({ error: { code, message } }, { status })
 const none = () => new Response(null, { status: 204 })
@@ -144,7 +154,7 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
   }
   if (key === 'GET /events') {
     let own: ReadableStreamDefaultController
-    const stream = new ReadableStream({ start: (c) => (listeners.add((own = c)), c.enqueue(': hi\n\n')), cancel: () => void listeners.delete(own) })
+    const stream = new ReadableStream({ start: (c) => (listeners.set((own = c), url.searchParams.get('server')), c.enqueue(': hi\n\n')), cancel: () => void listeners.delete(own) })
     return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } })
   }
   if (key === 'GET /servers') return Response.json(servers)

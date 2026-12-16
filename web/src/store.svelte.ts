@@ -1,5 +1,5 @@
 import { api, message, setUnauthorizedHandler } from './api'
-import type { Me, ServerSummary } from './types'
+import type { Live, Me, ServerSummary } from './types'
 
 export const store = $state({
   me: null as Me | null,
@@ -10,6 +10,16 @@ export const store = $state({
   adding: false,
   now: Date.now() / 1000,
 })
+
+/** The last live sample per server, and when it came. */
+let samples = $state.raw<Record<string, Live & { at: number }>>({})
+const LIVE_MS = 3000
+
+/** The live report of the server given to watchServer, or undefined when none is coming in. `store.now` moves every 5 seconds. */
+export function liveReport(id: string) {
+  const sample = samples[id]
+  return sample && store.now * 1000 - sample.at < 10_000 ? sample.report : undefined
+}
 
 setInterval(() => (store.now = Date.now() / 1000), 5000)
 
@@ -34,8 +44,23 @@ export async function loadServers() {
   }
 }
 
+function putLive(live: Live) {
+  samples = { ...samples, [live.id]: { ...live, at: Date.now() } }
+  const known = store.servers?.find((s) => s.id === live.id)
+  if (known) putServer(known)
+}
+
 export function putServer(s: ServerSummary) {
   store.now = Date.now() / 1000
+  const sample = samples[s.id]
+  if (sample && Date.now() - sample.at < LIVE_MS) {
+    // A normal report holds averages, so it would make the live numbers jump.
+    const { report: _, at: __, ...numbers } = sample
+    s = { ...s, ...numbers }
+  } else if (sample) {
+    const { [s.id]: _, ...rest } = samples
+    samples = rest
+  }
   const list = store.servers
   if (!list) return // The first full list is still loading.
   const i = list.findIndex((x) => x.id === s.id)
@@ -51,6 +76,16 @@ export function dropServer(id: string) {
   store.servers = store.servers?.filter((s) => s.id !== id) ?? null
 }
 
+let watched = ''
+let reconnect = () => {}
+
+/** Asks for the live report of one server too. An empty id ends that. */
+export function watchServer(id: string) {
+  if (id === watched) return
+  watched = id
+  reconnect()
+}
+
 /**
  * Follows the hub until the returned function is called. Refetches after every reconnect, because events were missed.
  * Only a visible tab keeps the stream: over plain http a browser allows six connections per host, shared by all tabs.
@@ -59,7 +94,7 @@ export function follow(): () => void {
   let source: EventSource | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   const connect = () => {
-    const es = (source = new EventSource('/api/events'))
+    const es = (source = new EventSource(`/api/events${watched && `?server=${encodeURIComponent(watched)}`}`))
     es.onopen = () => {
       if (!store.live) loadServers()
       store.live = true
@@ -72,6 +107,7 @@ export function follow(): () => void {
       retry = setTimeout(connect, 5000)
     }
     es.addEventListener('server', (e) => putServer(JSON.parse(e.data)))
+    es.addEventListener('live', (e) => putLive(JSON.parse(e.data)))
   }
   const stop = () => {
     clearTimeout(retry)
@@ -84,9 +120,12 @@ export function follow(): () => void {
     connect()
   }
   document.addEventListener('visibilitychange', onVisibility)
+  reconnect = onVisibility
   onVisibility()
   return () => {
     stop()
+    reconnect = () => {}
+    samples = {}
     document.removeEventListener('visibilitychange', onVisibility)
     store.servers = null
     store.live = true

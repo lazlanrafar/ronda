@@ -4,7 +4,7 @@
   import ServerSettings from '../components/ServerSettings.svelte'
   import Status from '../components/Status.svelte'
   import { serverHref, type Page } from '../nav'
-  import { store } from '../store.svelte'
+  import { liveReport, store } from '../store.svelte'
   import type { ServerDetail } from '../types'
   import Alerts from './Alerts.svelte'
   import NotFound from './NotFound.svelte'
@@ -18,7 +18,7 @@
 
   const server = $derived(store.servers?.find((s) => s.id === id))
   const lastSeen = $derived(server?.last_seen)
-  const report = $derived(detail?.report)
+  const report = $derived(liveReport(id) ?? detail?.report)
   const known = $derived(!!server)
 
   // Every report changes last_seen, so the details follow the live events.

@@ -1,5 +1,9 @@
 //! Routes, errors and request rules. The contract is docs/contract.md.
-use crate::{alerts, apps, auth, db, disk, monitor, notify, App, Shared, VERSION};
+use crate::{
+    alerts, apps, auth, db, disk,
+    live::{self, Viewer},
+    monitor, notify, App, Shared, VERSION,
+};
 use axum::{
     body::to_bytes,
     extract::{FromRequest, Path, Query, Request, State},
@@ -168,6 +172,7 @@ pub fn router(app: Shared) -> Router {
     Router::new()
         .merge(browser)
         .route("/api/agent/report", post(report))
+        .route("/api/agent/live", get(live::connect))
         .route("/healthz", get(|| async { "ok" }))
         .route("/install.sh", get(|| async {
             ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], include_str!(concat!(env!("OUT_DIR"), "/agent.sh")))
@@ -230,14 +235,18 @@ async fn download(State(app): State<Shared>, Path(file): Path<String>) -> Respon
     (StatusCode::FOUND, [(header::LOCATION, url)]).into_response()
 }
 
-async fn report(State(app): State<Shared>, req: Request) -> Result<StatusCode, ApiError> {
-    let hash = req
-        .headers()
+/// The hash of the token in the Authorization header.
+pub fn agent_token(headers: &HeaderMap) -> Result<[u8; 32], ApiError> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(auth::sha256)
-        .ok_or_else(|| ApiError::unauthorized("invalid_token", "Send the agent token as a Bearer token."))?;
+        .ok_or_else(|| ApiError::unauthorized("invalid_token", "Send the agent token as a Bearer token."))
+}
+
+async fn report(State(app): State<Shared>, req: Request) -> Result<StatusCode, ApiError> {
+    let hash = agent_token(req.headers())?;
     // Before the body is read, so strangers cannot make the hub inflate anything.
     app.blocking(move |app| monitor::server_by_token(&app.conn(), &hash).map(drop)).await?;
     if req.headers().get(header::CONTENT_ENCODING).is_none_or(|v| v != "gzip") {
@@ -373,6 +382,7 @@ async fn delete_server(State(app): State<Shared>, Path(id): Path<String>) -> Res
         let conn = app.conn();
         monitor::server(&conn, id)?;
         conn.execute("DELETE FROM servers WHERE id = ?", [id])?;
+        live::disconnect(app, id);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -385,6 +395,7 @@ async fn rotate_token(State(app): State<Shared>, Path(id): Path<String>) -> Resu
         let conn = app.conn();
         let server = monitor::server(&conn, id)?;
         conn.execute("UPDATE servers SET token_hash = ? WHERE id = ?", params![auth::sha256(&token), id])?;
+        live::disconnect(app, id);
         Ok(Json(Enrolled { server: monitor::load_summary(&conn, server, app.now())?, install_command }))
     })
     .await
@@ -679,28 +690,38 @@ async fn test_webhook(State(app): State<Shared>) -> Result<StatusCode, ApiError>
 
 // ---- events
 
+#[derive(Deserialize)]
+struct EventQuery {
+    server: Option<String>,
+}
+
 /// A stream ends on shutdown and within a minute of its session ending; the browser then reconnects.
 async fn events(
     State(app): State<Shared>,
     Extension(auth::Session(session)): Extension<auth::Session>,
+    query: Result<Query<EventQuery>, axum::extract::rejection::QueryRejection>,
 ) -> (HeaderMap, Sse<impl Stream<Item = Result<Event, Infallible>>>) {
     let mut rx = app.events.subscribe();
     let mut stopping = app.stopping.subscribe();
     let mut recheck = tokio::time::interval(Duration::from_secs(60));
     recheck.reset();
-    let mut queue: VecDeque<Arc<str>> = VecDeque::new();
+    let chosen: Option<i64> = query.ok().and_then(|q| q.0.server?.parse().ok());
+    let viewer = Viewer::new(&app);
+    let mut queue: VecDeque<(&str, Arc<str>)> = VecDeque::new();
     let next = async move || loop {
-        if let Some(json) = queue.pop_front() {
-            return Some(Ok(Event::default().event("server").data(&*json)));
+        let _ = &viewer;
+        if let Some((name, json)) = queue.pop_front() {
+            return Some(Ok(Event::default().event(name).data(&*json)));
         }
         tokio::select! {
             event = rx.recv() => match event {
-                Ok(json) => queue.push_back(json),
+                Ok(live::Event::Server(json)) => queue.push_back(("server", json)),
+                Ok(live::Event::Live { id, brief, full }) => queue.push_back(("live", if chosen == Some(id) { full } else { brief })),
                 // A slow browser missed updates: send the current state of every server instead.
                 Err(RecvError::Lagged(_)) => {
                     rx = rx.resubscribe();
                     let all = app.blocking(summaries).await.ok()?;
-                    queue.extend(all.iter().filter_map(|s| serde_json::to_string(s).ok()).map(Arc::from));
+                    queue.extend(all.iter().filter_map(|s| serde_json::to_string(s).ok()).map(|json| ("server", json.into())));
                 }
                 Err(RecvError::Closed) => return None,
             },

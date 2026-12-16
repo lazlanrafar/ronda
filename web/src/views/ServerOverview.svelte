@@ -73,7 +73,7 @@
     <span class="grid h-36 w-full place-items-center border-b">
       <span class="grid gap-1 text-sm font-semibold"><span>{rate(report.net_rx_bps)} in</span><span>{rate(report.net_tx_bps)} out</span></span>
     </span>
-    <span class="grid w-full gap-0.5 px-2 pb-3"><span class="font-semibold">Network</span><span class="text-muted-ink">right now</span></span>
+    <span class="grid w-full gap-0.5 px-2 pb-3"><span class="font-semibold">Network</span><span class="text-muted-ink">{report.interval_secs > 1 ? `average of ${report.interval_secs} seconds` : 'every second'}</span></span>
   </button>
 </div>
 

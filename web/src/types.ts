@@ -41,6 +41,8 @@ export type ServerSummary = {
   thresholds: Thresholds
 }
 export type ServerDetail = { server: ServerSummary; report: Report | null; disk_usage: DiskUsage | null }
+/** Every second while the agent's live channel is open. The report comes only for the server named in /events?server=. */
+export type Live = Pick<ServerSummary, 'id' | 'cpu_pct' | 'mem_used' | 'mem_total' | 'disk_used' | 'disk_total' | 'top'> & { report?: Report }
 export type Enrolled = { server: ServerSummary; install_command: string }
 export type Range = '1h' | '24h' | '7d' | '30d'
 export type Point = { t: number; cpu: number; mem: number; disk: number; rx: number; tx: number }
