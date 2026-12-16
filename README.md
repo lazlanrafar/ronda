@@ -34,6 +34,6 @@ If the hub's server goes down, so do its alerts. Set a ping URL from a service s
 
 ## Develop
 
-`cargo test --workspace`, and in `web`: `bun install`, `bun run dev`. The API is in [docs/contract.md](docs/contract.md).
+Run `scripts/check.sh` before a push: it lints, tests and builds everything. For the UI, in `web`: `bun install`, `bun run dev`. The API is in [docs/contract.md](docs/contract.md).
 
 MIT licensed.
