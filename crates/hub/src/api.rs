@@ -2,9 +2,9 @@
 use crate::{
     alerts, apps,
     auth::{self, User},
-    db, disk,
+    db, deploy, deploy_api, deployer, disk,
     live::{self, Viewer},
-    monitor, notify, users, App, Shared, VERSION,
+    monitor, notify, projects, projects_api, users, App, Shared, VERSION,
 };
 use axum::{
     body::to_bytes,
@@ -169,6 +169,11 @@ pub fn router(app: Shared) -> Router {
         .route("/api/servers/{id}/history", get(history))
         .route("/api/servers/{id}/apps", get(list_apps))
         .route("/api/servers/{id}/growth", get(growth))
+        .route("/api/servers/{id}/deploy", get(deploy_api::overview))
+        .route("/api/projects", get(projects_api::list))
+        .route("/api/projects/{project}", get(projects_api::get))
+        .route("/api/deploy/apps/{app}", get(deploy_api::get))
+        .route("/api/deploy/apps/{app}/deploys", get(deploy_api::deploys))
         .route("/api/alerts", get(alert_log))
         .route("/api/events", get(events));
     let admins = Router::new()
@@ -177,6 +182,25 @@ pub fn router(app: Shared) -> Router {
         .route("/api/servers/{id}/rotate", post(rotate_token))
         .route("/api/servers/{id}/apps", put(watch_app))
         .route("/api/servers/{id}/mute", post(mute_server))
+        .route("/api/servers/{id}/deployer", post(deploy_api::set_deployer).delete(deploy_api::delete_deployer))
+        .route("/api/servers/{id}/deploy/activity", get(deploy_api::activity))
+        .route("/api/projects", post(projects_api::create))
+        .route("/api/projects/{project}", patch(projects_api::update).delete(projects_api::delete))
+        .route("/api/projects/{project}/shared", put(projects_api::set_shared))
+        .route("/api/projects/{project}/layout", patch(projects_api::layout))
+        .route("/api/projects/{project}/apps", post(projects_api::create_app))
+        .route("/api/projects/{project}/externals", post(projects_api::create_external))
+        .route("/api/projects/{project}/apply", post(projects_api::apply))
+        .route("/api/projects/{project}/discard", post(projects_api::discard))
+        .route("/api/projects/externals/{external}", patch(projects_api::update_external).delete(projects_api::delete_external))
+        .route("/api/projects/externals/{external}/env", put(projects_api::set_external_env))
+        .route("/api/deploy/apps/{app}", patch(deploy_api::update).delete(deploy_api::delete))
+        .route("/api/deploy/apps/{app}/env", put(deploy_api::set_env))
+        .route("/api/deploy/apps/{app}/files", put(deploy_api::set_files))
+        .route("/api/deploy/apps/{app}/deploys", post(deploy_api::deploy))
+        .route("/api/deploy/apps/{app}/action", post(deploy_api::action))
+        .route("/api/deploy/apps/{app}/token", post(deploy_api::set_token).delete(deploy_api::delete_token))
+        .route("/api/deploy/apps/{app}/logs", get(deployer::logs))
         .route("/api/mute", post(mute_all))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/test-telegram", post(test_telegram))
@@ -200,10 +224,12 @@ pub fn router(app: Shared) -> Router {
         .merge(browser)
         .route("/api/agent/report", post(report))
         .route("/api/agent/live", get(live::connect))
+        .route("/api/deployer/live", get(deployer::connect))
+        .route("/api/ci/deploy", post(deploy_api::ci_deploy))
+        .route("/api/ci/deploy/{deploy}", get(deploy_api::ci_wait))
         .route("/healthz", get(|| async { "ok" }))
-        .route("/install.sh", get(|| async {
-            ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], include_str!(concat!(env!("OUT_DIR"), "/agent.sh")))
-        }))
+        .route("/install.sh", get(|| async { script(include_str!(concat!(env!("OUT_DIR"), "/agent.sh"))) }))
+        .route("/install-deployer.sh", get(|| async { script(include_str!(concat!(env!("OUT_DIR"), "/deployer.sh"))) }))
         .route("/download/{file}", get(download))
         .fallback(web)
         .method_not_allowed_fallback(|| async {
@@ -214,6 +240,10 @@ pub fn router(app: Shared) -> Router {
 }
 
 // ---- public
+
+fn script(text: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], text)
+}
 
 #[derive(rust_embed::RustEmbed)]
 #[folder = "../../web/dist"]
@@ -242,14 +272,18 @@ async fn web(method: Method, uri: Uri) -> Response {
 }
 
 async fn download(State(app): State<Shared>, Path(file): Path<String>) -> Response {
-    const FILES: [&str; 4] = [
+    const FILES: [&str; 8] = [
         "temuku-agent-linux-amd64",
         "temuku-agent-linux-arm64",
         "temuku-agent-linux-amd64.sha256",
         "temuku-agent-linux-arm64.sha256",
+        "temuku-deployer-linux-amd64",
+        "temuku-deployer-linux-arm64",
+        "temuku-deployer-linux-amd64.sha256",
+        "temuku-deployer-linux-arm64.sha256",
     ];
     if !FILES.contains(&file.as_str()) {
-        return ApiError::not_found("This download does not exist. The agent runs on Linux, amd64 and arm64.").into_response();
+        return ApiError::not_found("This download does not exist. Agent and deployer run on Linux, amd64 and arm64.").into_response();
     }
     if let Some(dir) = app.config.agent_dir.clone() {
         let path = dir.join(&file);
@@ -286,7 +320,7 @@ async fn report(State(app): State<Shared>, req: Request) -> Result<StatusCode, A
 
 // ---- servers
 
-fn parse_id(id: &str) -> Result<i64, ApiError> {
+pub fn parse_id(id: &str) -> Result<i64, ApiError> {
     id.parse().map_err(|_| ApiError::not_found("This server does not exist."))
 }
 
@@ -304,11 +338,15 @@ struct Enrolled {
     install_command: String,
 }
 
-/// A new token and the command that holds it. The server's name must never be part of the command.
 fn enroll_command(app: &App) -> Result<(String, String), ApiError> {
+    install_command(app, "install.sh", "tmk")
+}
+
+/// A new token and the command that holds it. The server's name must never be part of the command.
+pub fn install_command(app: &App, script: &str, prefix: &str) -> Result<(String, String), ApiError> {
     let url = app.public_url()?;
-    let token = format!("tmk_{}", auth::random_hex(32));
-    let command = format!("curl -fsSL {url}/install.sh | sudo sh -s -- --hub {url} --token {token}");
+    let token = format!("{prefix}_{}", auth::random_hex(32));
+    let command = format!("curl -fsSL {url}/{script} | sudo sh -s -- --hub {url} --token {token}");
     Ok((token, command))
 }
 
@@ -404,6 +442,7 @@ async fn delete_server(State(app): State<Shared>, Path(id): Path<String>) -> Res
         monitor::server(&conn, id)?;
         conn.execute("DELETE FROM servers WHERE id = ?", [id])?;
         live::disconnect(app, id);
+        deployer::disconnect(app, id);
         app.access_changed();
         Ok(StatusCode::NO_CONTENT)
     })
@@ -768,12 +807,18 @@ async fn events(
             event = rx.recv() => match event {
                 Ok(live::Event::Server { id, json }) if allowed(id) => queue.push_back(("server", json)),
                 Ok(live::Event::Live { id, brief, full }) if allowed(id) => queue.push_back(("live", if chosen == Some(id) { full } else { brief })),
+                Ok(live::Event::Deploy { id, json }) if allowed(id) => queue.push_back(("deploy", json)),
+                Ok(live::Event::Project { id, json }) if allowed(id) => queue.push_back(("project", json)),
                 Ok(_) => {}
-                // A slow browser missed updates: send the current state of every server instead.
+                // A slow browser missed updates: send the current state of every server and app instead.
                 Err(RecvError::Lagged(_)) => {
                     rx = rx.resubscribe();
                     let all = app.blocking(move |app| summaries(app, user.viewer())).await.ok()?;
                     queue.extend(all.iter().filter_map(|s| serde_json::to_string(s).ok()).map(|json| ("server", json.into())));
+                    let apps = app.blocking(move |app| deploy::events(app, user.viewer())).await.ok()?;
+                    queue.extend(apps.into_iter().map(|json| ("deploy", json.into())));
+                    let projects = app.blocking(move |app| Ok(projects::events(&app.conn(), user.viewer())?)).await.ok()?;
+                    queue.extend(projects.into_iter().map(|json| ("project", json.into())));
                 }
                 Err(RecvError::Closed) => return None,
             },

@@ -97,6 +97,8 @@ From 0.3 or older: your account is now called `admin`. Log in with that name and
 
 Back up the hub's data before you update it: an older hub cannot open the data of a newer one. Stop the hub, then copy the volume or `/var/lib/temuku`.
 
+The copy must hold `temuku.key`, which is beside the database once you deploy apps. Env values and files are encrypted with it. Without it they cannot be read again, and the hub never makes a second one. Whoever has both files can read every value, so keep the copy as safe as the server. To keep the key somewhere else, set `TEMUKU_KEY_FILE` to its path, for example on a mounted secret, and back it up on its own.
+
 Update the hub first. It marks agents that are behind. The agent script is at `https://temuku.example.com/install.sh`:
 
 ```sh

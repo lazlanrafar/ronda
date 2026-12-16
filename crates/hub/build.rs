@@ -11,11 +11,13 @@ fn main() {
         )
         .expect("write placeholder index.html");
     }
-    let installer = fs::read_to_string("../../install/agent.sh").unwrap_or_else(|_| {
-        "#!/bin/sh\necho 'This hub was built without the agent installer.' >&2\nexit 1\n".into()
-    });
-    let out = Path::new(&env::var("OUT_DIR").expect("OUT_DIR")).join("agent.sh");
-    fs::write(out, installer).expect("write agent.sh");
+    let out = env::var("OUT_DIR").expect("OUT_DIR");
+    for file in ["agent.sh", "deployer.sh"] {
+        let source = format!("../../install/{file}");
+        let installer = fs::read_to_string(&source)
+            .unwrap_or_else(|_| "#!/bin/sh\necho 'This hub was built without this installer.' >&2\nexit 1\n".into());
+        fs::write(Path::new(&out).join(file), installer).expect("write the installer");
+        println!("cargo:rerun-if-changed={source}");
+    }
     println!("cargo:rerun-if-changed=../../web/dist");
-    println!("cargo:rerun-if-changed=../../install/agent.sh");
 }

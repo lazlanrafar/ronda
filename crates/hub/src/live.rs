@@ -39,6 +39,10 @@ pub enum Event {
     Server { id: i64, json: Arc<str> },
     /// `full` also holds the report, for the page of that one server.
     Live { id: i64, brief: Arc<str>, full: Arc<str> },
+    /// An app of the server `id` that Temuku deploys, as a viewer may see it.
+    Deploy { id: i64, json: Arc<str> },
+    /// Says which project of the server `id` has to be read again.
+    Project { id: i64, json: Arc<str> },
 }
 
 #[derive(Serialize)]

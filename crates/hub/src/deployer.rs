@@ -1,0 +1,394 @@
+//! The connection of each deployer. It carries jobs down and steps, results and logs up.
+//! Nothing here decides how a deploy ends: the database does, so a lost connection changes nothing.
+use crate::{
+    api::{self, ApiError},
+    auth::{self, User},
+    deploy, lock, App, Shared,
+};
+use axum::{
+    extract::{
+        ws::{rejection::WebSocketUpgradeRejection, CloseFrame, Message, WebSocket, WebSocketUpgrade},
+        Path, State,
+    },
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        Response,
+    },
+    Extension,
+};
+use futures_util::stream::{self, Stream};
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+use std::{collections::HashMap, convert::Infallible, time::Duration};
+use temuku_proto::deploy::{FromDeployer, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
+use tokio::{
+    sync::{
+        mpsc::{self, error::TrySendError},
+        oneshot,
+    },
+    time::{interval, timeout, Instant},
+};
+
+const READ_BUFFER: usize = 4096;
+const HELLO: Duration = Duration::from_secs(10);
+const PING: Duration = Duration::from_secs(20);
+const SILENCE: Duration = Duration::from_secs(60);
+const SEND: Duration = Duration::from_secs(10);
+/// Between two pings. Four log streams of 64 KB a second stay below it, and each other message costs a write.
+const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOG_MESSAGES: u32 = 5000;
+const MAX_CHANGES: u32 = 500;
+const MAX_STREAMS: usize = 4;
+const TAIL: u32 = 500;
+/// Of one log message. With the 16 messages that may wait for a browser this bounds the memory of a stream.
+const MAX_LOG: usize = 64 * 1024;
+
+/// Dropping it ends the connection.
+pub struct Link {
+    _end: oneshot::Sender<()>,
+    tell: mpsc::Sender<Tell>,
+}
+
+enum Tell {
+    /// Look again: at the queue, and for log streams that nobody reads any more.
+    Wake,
+    Logs { app: String, to: mpsc::Sender<Lines> },
+}
+
+pub enum Lines {
+    More(Vec<String>),
+    End(String),
+}
+
+pub fn connected(app: &App, server: i64) -> bool {
+    lock(&app.deployers).contains_key(&server)
+}
+
+/// Ends the connection, because its token is no longer good. Call it after the database changed.
+pub fn disconnect(app: &App, server: i64) {
+    lock(&app.deployers).remove(&server);
+}
+
+/// Says that the queue of a server changed. Without a connection the next one looks by itself.
+pub fn wake(app: &App, server: i64) {
+    if let Some(link) = lock(&app.deployers).get(&server) {
+        // When it is full, the connection will look at the queue anyway.
+        let _ = link.tell.try_send(Tell::Wake);
+    }
+}
+
+fn server_of(app: &App, hash: &[u8; 32]) -> Result<i64, ApiError> {
+    app.conn()
+        .prepare_cached("SELECT server_id FROM deployers WHERE token_hash = ?")?
+        .query_row(params![hash], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| ApiError::unauthorized("invalid_token", "The deployer token is unknown or revoked. Run the install command from the hub again."))
+}
+
+pub async fn connect(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    // Browsers always send an Origin with a WebSocket, deployers never do.
+    if headers.contains_key(header::ORIGIN) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "deployers_only", "Only deployers can use this address."));
+    }
+    let hash = api::agent_token(&headers)?;
+    let server = app.blocking(move |app| server_of(app, &hash)).await?;
+    let ws = ws.map_err(|_| ApiError::new(StatusCode::UPGRADE_REQUIRED, "websocket_required", "Open this address as a WebSocket."))?;
+    let ws = ws.read_buffer_size(READ_BUFFER).max_message_size(MAX_DEPLOY_MESSAGE).max_frame_size(MAX_DEPLOY_MESSAGE);
+    Ok(ws.on_upgrade(move |ws| serve(app, hash, server, ws)))
+}
+
+/// The part of `hello` that every protocol has.
+#[derive(Deserialize)]
+struct Hello {
+    protocol: u32,
+    version: String,
+}
+
+async fn serve(app: Shared, hash: [u8; 32], server: i64, mut ws: WebSocket) {
+    let bye = match timeout(HELLO, ws.recv()).await {
+        Ok(Some(Ok(Message::Text(text)))) => greet(&app, hash, server, &mut ws, text.to_string()).await,
+        _ => None,
+    };
+    let _ = timeout(SEND, ws.send(Message::Close(bye))).await;
+}
+
+/// Runs the connection after its first message. Returns what to say at the end.
+async fn greet(app: &Shared, hash: [u8; 32], server: i64, ws: &mut WebSocket, text: String) -> Option<CloseFrame> {
+    let hello: Hello = serde_json::from_str(&text).ok()?;
+    let same = hello.protocol == DEPLOY_PROTOCOL;
+    let (keep, mut ended) = oneshot::channel();
+    let (tell, mut told) = mpsc::channel(16);
+    if same {
+        // Dropping the link that was there ends the server's previous connection.
+        lock(&app.deployers).insert(server, Link { _end: keep, tell });
+    }
+    // After disconnect() can find this connection: the token may have just been revoked.
+    let known = app.blocking(move |app| {
+        let version = deploy::plain(&hello.version).chars().take(32).collect::<String>();
+        let known = app.conn().execute(
+            "UPDATE deployers SET protocol = ?, version = ?, last_seen = ? WHERE server_id = ? AND token_hash = ?",
+            params![hello.protocol, version, app.now(), server, hash],
+        )?;
+        if known == 0 {
+            return Err(ApiError::unauthorized("invalid_token", "revoked"));
+        }
+        if same {
+            welcome(app, server, &text)?;
+        }
+        Ok(())
+    });
+    if known.await.is_ok() && same {
+        follow(app, server, ws, &mut ended, &mut told).await;
+    }
+    drop((ended, told));
+    lock(&app.deployers).retain(|_, link| !link.tell.is_closed());
+    let seen = app.blocking(move |app| Ok(app.conn().execute("UPDATE deployers SET last_seen = ? WHERE server_id = ? AND token_hash = ?", params![app.now(), server, hash])?));
+    let _ = seen.await;
+    (!same).then(|| CloseFrame { code: 4000, reason: format!("The hub speaks protocol {DEPLOY_PROTOCOL}. Update the deployer.").into() })
+}
+
+/// Takes in what happened while there was no connection.
+fn welcome(app: &App, server: i64, text: &str) -> Result<(), ApiError> {
+    let Ok(FromDeployer::Hello { mut images, mut apps, mut results, .. }) = serde_json::from_str(text) else {
+        return Err(ApiError::bad("invalid_hello", "not a hello"));
+    };
+    images.retain(|i| i.len() <= 210 && !i.contains(char::is_control));
+    images.truncate(200);
+    let images = serde_json::to_string(&images).map_err(|e| ApiError::internal("images", e))?;
+    app.conn().execute("UPDATE deployers SET images = ? WHERE server_id = ?", params![images, server])?;
+    results.truncate(2 * deploy::MAX_APPS);
+    apps.truncate(2 * deploy::MAX_APPS);
+    let highest = results.iter().map(|r| r.job).chain(apps.iter().filter_map(|a| a.job)).max().unwrap_or_default();
+    deploy::skip_used_jobs(&app.conn(), highest)?;
+    for result in results {
+        deploy::done(app, server, result)?;
+    }
+    deploy::states(app, server, &apps, true)
+}
+
+struct Tail {
+    to: mpsc::Sender<Lines>,
+    dropped: usize,
+}
+
+/// Returns when the connection should end.
+async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut oneshot::Receiver<()>, told: &mut mpsc::Receiver<Tell>) {
+    let mut stopping = app.stopping.subscribe();
+    let mut ping = interval(PING);
+    let mut heard = Instant::now();
+    let (mut log_bytes, mut log_messages, mut changes) = (0, 0, 0);
+    let mut streams: HashMap<u32, Tail> = HashMap::new();
+    let mut next_stream = 0;
+    // The first look also repeats what runs: the deployer may have missed it.
+    let (mut look, mut again) = (true, true);
+    loop {
+        if std::mem::take(&mut look) {
+            let again = std::mem::take(&mut again);
+            let Ok(jobs) = app.blocking(move |app| deploy::next_jobs(app, server, again)).await else { return };
+            for job in jobs {
+                if !send(ws, job).await {
+                    return;
+                }
+            }
+        }
+        let gone: Vec<u32> = streams.iter().filter(|(_, t)| t.to.is_closed()).map(|(id, _)| *id).collect();
+        for stream in gone {
+            streams.remove(&stream);
+            if !say(ws, &ToDeployer::StopLogs { stream }).await {
+                return;
+            }
+        }
+        let message = tokio::select! {
+            _ = &mut *ended => return,
+            _ = async { let _ = stopping.wait_for(|s| *s).await; } => return,
+            _ = ping.tick() => {
+                if heard.elapsed() > SILENCE || !matches!(timeout(SEND, ws.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) {
+                    return;
+                }
+                (log_bytes, log_messages, changes) = (0, 0, 0);
+                continue;
+            }
+            tell = told.recv() => {
+                match tell {
+                    Some(Tell::Wake) => look = true,
+                    Some(Tell::Logs { to, .. }) if streams.len() >= MAX_STREAMS => {
+                        let _ = to.try_send(Lines::End("Four log windows are already open for this server. Close one and try again.".into()));
+                    }
+                    Some(Tell::Logs { app, to }) => {
+                        next_stream += 1;
+                        streams.insert(next_stream, Tail { to, dropped: 0 });
+                        if !say(ws, &ToDeployer::Logs { stream: next_stream, app, tail: TAIL }).await {
+                            return;
+                        }
+                    }
+                    None => return,
+                }
+                continue;
+            }
+            message = ws.recv() => message,
+        };
+        heard = Instant::now();
+        let text = match message {
+            Some(Ok(Message::Text(text))) => text,
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                changes += 1;
+                if changes > MAX_CHANGES {
+                    return;
+                }
+                continue;
+            }
+            _ => return,
+        };
+        let Ok(message) = serde_json::from_str::<FromDeployer>(&text) else { return };
+        if let FromDeployer::Log { .. } = message {
+            log_bytes += text.len();
+            log_messages += 1;
+        } else {
+            changes += 1;
+        }
+        if log_bytes > MAX_LOG_BYTES || log_messages > MAX_LOG_MESSAGES || changes > MAX_CHANGES {
+            return;
+        }
+        let stored = match message {
+            FromDeployer::Log { stream, lines } => {
+                if let Some(tail) = streams.get_mut(&stream) {
+                    pass_on(tail, lines);
+                }
+                continue;
+            }
+            FromDeployer::LogEnd { stream, reason } => {
+                if let Some(tail) = streams.remove(&stream) {
+                    let _ = tail.to.try_send(Lines::End(deploy::plain(&reason)));
+                }
+                continue;
+            }
+            FromDeployer::Hello { .. } => return,
+            FromDeployer::Step { job, step } => app.blocking(move |app| deploy::step(app, server, job, step)).await,
+            FromDeployer::Done(result) => {
+                look = true;
+                app.blocking(move |app| deploy::done(app, server, result)).await
+            }
+            FromDeployer::Apps { mut apps } => {
+                apps.truncate(2 * deploy::MAX_APPS);
+                app.blocking(move |app| deploy::states(app, server, &apps, false)).await
+            }
+        };
+        // The deployer says its results again when it comes back, so none is lost.
+        if stored.is_err() {
+            return;
+        }
+    }
+}
+
+/// Hands lines to the browser. One that reads slowly loses lines and never holds up a job.
+fn pass_on(tail: &mut Tail, lines: Vec<String>) {
+    let (mut kept, mut bytes, all) = (Vec::new(), 0, lines.len());
+    for line in lines {
+        bytes += line.len();
+        if bytes > MAX_LOG {
+            break;
+        }
+        kept.push(line);
+    }
+    let mut lost = all - kept.len();
+    if tail.dropped > 0 {
+        kept.insert(0, format!("[{} lines are missing here]", tail.dropped));
+    }
+    let count = kept.len() - usize::from(tail.dropped > 0);
+    match tail.to.try_send(Lines::More(kept)) {
+        Ok(()) => tail.dropped = 0,
+        Err(TrySendError::Full(_)) => lost += count,
+        // The loop sees that and stops the stream.
+        Err(TrySendError::Closed(_)) => {}
+    }
+    tail.dropped += lost;
+}
+
+async fn say(ws: &mut WebSocket, message: &ToDeployer) -> bool {
+    match serde_json::to_string(message) {
+        Ok(text) => send(ws, text).await,
+        Err(_) => false,
+    }
+}
+
+/// A peer that does not read must not hold the task.
+async fn send(ws: &mut WebSocket, text: String) -> bool {
+    matches!(timeout(SEND, ws.send(Message::Text(text.into()))).await, Ok(Ok(())))
+}
+
+// ---- logs for a browser
+
+pub fn offline() -> ApiError {
+    ApiError::conflict("deployer_offline", "The deployer of this server is not connected.")
+}
+
+/// One open log window. Dropping it ends the stream on the server too.
+pub struct Window {
+    lines: mpsc::Receiver<Lines>,
+    tell: mpsc::Sender<Tell>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.lines.close();
+        let _ = self.tell.try_send(Tell::Wake);
+    }
+}
+
+pub fn open_logs(app: &App, user: User, id: &str) -> Result<Window, ApiError> {
+    if !user.admin {
+        return Err(ApiError::admin_only());
+    }
+    let row = deploy::find(&app.conn(), user, id)?;
+    let tell = lock(&app.deployers).get(&row.server_id).map(|link| link.tell.clone()).ok_or_else(offline)?;
+    let (to, lines) = mpsc::channel(16);
+    tell.try_send(Tell::Logs { app: row.slug, to }).map_err(|_| offline())?;
+    Ok(Window { lines, tell })
+}
+
+/// Ends when the session ends or the user is no longer an admin.
+pub async fn logs(
+    State(app): State<Shared>,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+) -> Result<(HeaderMap, Sse<impl Stream<Item = Result<Event, Infallible>>>), ApiError> {
+    let mut stopping = app.stopping.subscribe();
+    let mut access = app.access.subscribe();
+    let mut window = Some(app.blocking(move |app| open_logs(app, user, &id)).await?);
+    let mut recheck = tokio::time::interval(Duration::from_secs(60));
+    recheck.reset();
+    let next = async move || loop {
+        let open = window.as_mut()?;
+        tokio::select! {
+            lines = open.lines.recv() => {
+                let end = match lines {
+                    Some(Lines::More(lines)) => {
+                        let json = serde_json::to_string(&lines).ok()?;
+                        return Some(Ok(Event::default().event("log").data(json)));
+                    }
+                    Some(Lines::End(reason)) => reason,
+                    None => "The deployer lost its connection.".into(),
+                };
+                window = None;
+                return Some(Ok(Event::default().event("end").data(end)));
+            }
+            _ = access.changed() => {}
+            _ = recheck.tick() => {}
+            () = async { let _ = stopping.wait_for(|s| *s).await; } => return None,
+        }
+        let session = user.session;
+        let still = app.blocking(move |app| Ok(auth::user_of(&app.conn(), session)?)).await;
+        if !matches!(still, Ok(Some(user)) if user.admin) {
+            return None;
+        }
+    };
+    let stream = stream::unfold(next, |mut next| async move { next().await.map(|event| (event, next)) });
+    // Nginx would otherwise hold events back.
+    let headers = HeaderMap::from_iter([(HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"))]);
+    Ok((headers, Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))))
+}

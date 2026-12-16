@@ -209,6 +209,105 @@ CREATE VIEW visible AS
   SELECT user_id, server_id FROM user_servers
   UNION
   SELECT u.user_id, s.server_id FROM user_server_groups u JOIN server_group_servers s ON s.group_id = u.group_id;
+",
+"
+-- Recognises the key file that the encrypted columns below need.
+ALTER TABLE settings ADD COLUMN key_check BLOB;
+CREATE TABLE deployers (
+  server_id INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+  token_hash BLOB NOT NULL UNIQUE,
+  protocol INTEGER,
+  version TEXT,
+  images TEXT NOT NULL DEFAULT '[]',
+  last_seen INTEGER
+);
+CREATE TABLE projects (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  -- The shared variables, like those of a service.
+  secrets BLOB,
+  env_keys TEXT NOT NULL DEFAULT '[]',
+  refs TEXT NOT NULL DEFAULT '[]',
+  UNIQUE (server_id, name)
+);
+-- What an app and an external service have in common. Each one has a row with the same id in deploy_apps or externals.
+CREATE TABLE services (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  x INTEGER NOT NULL DEFAULT 0,
+  y INTEGER NOT NULL DEFAULT 0,
+  -- Encrypted env values and files. Their names and references are kept apart, so that showing them needs no key.
+  secrets BLOB,
+  env_keys TEXT NOT NULL DEFAULT '[]',
+  refs TEXT NOT NULL DEFAULT '[]',
+  UNIQUE (project_id, name)
+);
+CREATE TABLE externals (
+  id INTEGER PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
+  icon TEXT NOT NULL,
+  container TEXT,
+  -- From the last report of the server.
+  status TEXT NOT NULL DEFAULT 'unknown'
+);
+CREATE TABLE deploy_apps (
+  id INTEGER PRIMARY KEY REFERENCES services(id) ON DELETE CASCADE,
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  -- The name of the app for the deployer. Never changes.
+  slug TEXT NOT NULL,
+  image TEXT NOT NULL,
+  -- The tag that the next deploy brings.
+  tag TEXT,
+  config TEXT NOT NULL,
+  file_paths TEXT NOT NULL DEFAULT '[]',
+  -- What the next deploy would change. Worked out when something in the project changes, not when somebody looks.
+  changes TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'new',
+  -- The deploy that serves now, as the deployer says.
+  current_id INTEGER,
+  token_hash BLOB UNIQUE,
+  token_expires_at INTEGER,
+  token_last_used INTEGER,
+  UNIQUE (server_id, slug)
+);
+CREATE TABLE deploy_domains (
+  server_id INTEGER NOT NULL,
+  domain TEXT NOT NULL,
+  app_id INTEGER NOT NULL REFERENCES deploy_apps(id) ON DELETE CASCADE,
+  PRIMARY KEY (server_id, domain)
+) WITHOUT ROWID;
+CREATE INDEX deploy_domains_app ON deploy_domains (app_id);
+-- The id is the job number on the server, so it must never be used twice.
+CREATE TABLE deploys (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  app_id INTEGER NOT NULL REFERENCES deploy_apps(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  tag TEXT NOT NULL,
+  digest TEXT,
+  status TEXT NOT NULL DEFAULT 'queued',
+  step TEXT,
+  message TEXT NOT NULL DEFAULT '',
+  warnings TEXT NOT NULL DEFAULT '[]',
+  by TEXT NOT NULL,
+  -- Encrypted: what the deployer gets, and the config it was made from. Empty once nobody can go back to it.
+  spec BLOB,
+  created_at INTEGER NOT NULL,
+  started_at INTEGER,
+  finished_at INTEGER
+);
+CREATE INDEX deploys_app ON deploys (app_id, id);
+CREATE UNIQUE INDEX deploys_queued ON deploys (app_id) WHERE status = 'queued';
+CREATE UNIQUE INDEX deploys_running ON deploys (app_id) WHERE status = 'running';
+CREATE TABLE deploy_activity (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  at INTEGER NOT NULL,
+  by TEXT NOT NULL,
+  app TEXT,
+  what TEXT NOT NULL
+);
+CREATE INDEX deploy_activity_server ON deploy_activity (server_id, id);
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

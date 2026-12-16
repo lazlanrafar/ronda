@@ -2,7 +2,7 @@
 //! Each URL holds a secret, so errors here never include one.
 use crate::{api::ApiError, App};
 use axum::http::Uri;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -53,6 +53,16 @@ pub fn telegram_settings(app: &App) -> Result<Option<(String, String)>, ApiError
 
 pub fn webhook_url(app: &App) -> Result<Option<String>, ApiError> {
     Ok(app.conn().query_row("SELECT webhook_url FROM settings WHERE webhook_url <> ''", [], |r| r.get(0)).optional()?)
+}
+
+/// Puts a message into the outbox of every channel that is set up, in the caller's transaction. Returns how many that are.
+pub fn queue(conn: &Connection, event: &Value, now: i64) -> rusqlite::Result<usize> {
+    conn.prepare_cached(
+        "INSERT INTO outbox (channel, event, next_at)
+         SELECT 'telegram', ?1, ?2 FROM settings WHERE telegram_token <> '' AND telegram_chat_id <> ''
+         UNION ALL SELECT 'webhook', ?1, ?2 FROM settings WHERE webhook_url <> ''",
+    )?
+    .execute(params![event.to_string(), now])
 }
 
 /// The body in the form the receiver knows, told apart by its host.

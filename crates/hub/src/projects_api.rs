@@ -1,0 +1,313 @@
+//! The routes of docs/projects.md. They parse and answer; the work is in projects.rs.
+use crate::{
+    api::{parse_id, ApiError, Body},
+    auth::User,
+    deploy::{self, Deploy, DeployApp},
+    deploy_api::{quietly, text, EnvChange},
+    monitor,
+    projects::{self, External, Owner, Summary, View},
+    App, Shared,
+};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Extension, Json,
+};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+pub async fn list(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<Json<Vec<Summary>>, ApiError> {
+    app.blocking(move |app| projects::summaries(app, user).map(Json)).await
+}
+
+pub async fn get(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<View>, ApiError> {
+    app.blocking(move |app| projects::read(app, user, &id).map(Json)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewProject {
+    server_id: String,
+    name: String,
+}
+
+pub async fn create(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<NewProject>) -> Result<Json<View>, ApiError> {
+    app.blocking(move |app| {
+        let server = parse_id(&body.server_id)?;
+        let name = body.name.trim();
+        let id = {
+            let mut conn = app.conn();
+            let tx = conn.transaction()?;
+            monitor::server(&tx, server)?;
+            let id = projects::create(&tx, server, name)?;
+            deploy::note(&tx, server, Some(name), &deploy::actor(&tx, user)?, "project added", app.now())?;
+            tx.commit()?;
+            id
+        };
+        projects::changed(app, server, id);
+        projects::read(app, user, &id.to_string()).map(Json)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Name {
+    name: String,
+}
+
+pub async fn update(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Name>) -> Result<Json<View>, ApiError> {
+    app.blocking(move |app| {
+        let name = body.name.trim();
+        let project = {
+            let mut conn = app.conn();
+            let tx = conn.transaction()?;
+            let project = projects::find(&tx, user, &id)?;
+            if name != project.name {
+                projects::set_title(&tx, &project, name)?;
+                deploy::note(&tx, project.server_id, Some(name), &deploy::actor(&tx, user)?, &format!("project renamed, before: {}", project.name), app.now())?;
+            }
+            tx.commit()?;
+            project
+        };
+        projects::changed(app, project.server_id, project.id);
+        projects::read(app, user, &id).map(Json)
+    })
+    .await
+}
+
+pub async fn delete(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Name>) -> Result<StatusCode, ApiError> {
+    app.blocking(move |app| {
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let project = projects::find(&tx, user, &id)?;
+        if body.name != project.name {
+            return Err(ApiError::bad("wrong_name", "Type the name of the project to delete it."));
+        }
+        projects::delete(&tx, &project)?;
+        deploy::note(&tx, project.server_id, Some(&project.name), &deploy::actor(&tx, user)?, "project deleted", app.now())?;
+        tx.commit()?;
+        projects::changed(app, project.server_id, project.id);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+pub async fn set_shared(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Value>) -> Result<Json<View>, ApiError> {
+    let change: EnvChange = quietly(body)?;
+    app.blocking(move |app| {
+        let find = |conn: &_| projects::find(conn, user, &id).map(|p| (p.server_id, p.id, Owner::Shared(p.id), p.name));
+        change_env(app, user, change, find)?;
+        projects::read(app, user, &id).map(Json)
+    })
+    .await
+}
+
+/// Changes variables that are not those of an app, and tells everybody whose deploy they have an effect on.
+fn change_env(
+    app: &App,
+    user: User,
+    change: EnvChange,
+    find: impl Fn(&rusqlite::Connection) -> Result<(i64, i64, Owner, String), ApiError>,
+) -> Result<(), ApiError> {
+    let mut conn = app.conn();
+    let tx = conn.transaction()?;
+    let (server, project, owner, title) = find(&tx)?;
+    let mut secrets = projects::secrets(app, &tx, owner)?;
+    let mut different = Vec::new();
+    if let Some(what) = projects::edit("env", &mut secrets.env, change.set, &change.remove) {
+        projects::set_secrets(app, &tx, owner, &secrets)?;
+        different = projects::refresh(app, &tx, project)?;
+        let by = deploy::actor(&tx, user)?;
+        deploy::note(&tx, server, Some(&title), &by, &what, app.now())?;
+        deploy::tell(&tx, server, Some(&title), &by, &what, "env", app.now())?;
+    }
+    tx.commit()?;
+    for id in different {
+        deploy::publish(app, &conn, id)?;
+    }
+    projects::changed(app, server, project);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    services: Vec<Spot>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spot {
+    id: String,
+    x: i64,
+    y: i64,
+}
+
+pub async fn layout(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Layout>) -> Result<StatusCode, ApiError> {
+    app.blocking(move |app| {
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let project = projects::find(&tx, user, &id)?;
+        for spot in &body.services {
+            projects::place(&tx, project.id, &spot.id, spot.x, spot.y)?;
+        }
+        tx.commit()?;
+        projects::changed(app, project.server_id, project.id);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+pub async fn create_app(
+    State(app): State<Shared>,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Body(mut body): Body<Map<String, Value>>,
+) -> Result<Json<DeployApp>, ApiError> {
+    app.blocking(move |app| {
+        let (name, image) = (text(&mut body, "name")?.unwrap_or_default(), text(&mut body, "image")?.unwrap_or_default());
+        let tag = text(&mut body, "tag")?;
+        let mut place = |key: &str| match body.remove(key) {
+            None => Ok(0),
+            Some(n) => n.as_i64().ok_or_else(|| ApiError::bad("invalid_place", "Use whole numbers from -20000 to 20000 for x and y.")),
+        };
+        let (x, y) = (place("x")?, place("y")?);
+        let config = deploy::Config::default().with(body, &[])?;
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let project = projects::find(&tx, user, &id)?;
+        let id = projects::add_service(&tx, project.id, &name, x, y)?;
+        deploy::create(&tx, &project, id, &name, &image, tag.as_deref(), &config)?;
+        let different = projects::refresh(app, &tx, project.id)?;
+        deploy::note(&tx, project.server_id, Some(&format!("{}/{name}", project.name)), &deploy::actor(&tx, user)?, &format!("app added with the image {image}"), app.now())?;
+        tx.commit()?;
+        for other in different.into_iter().filter(|other| *other != id) {
+            deploy::publish(app, &conn, other)?;
+        }
+        deploy::publish(app, &conn, id)?;
+        // References to this name are no longer broken.
+        projects::changed(app, project.server_id, project.id);
+        drop(conn);
+        deploy::read(app, user, &id.to_string()).map(Json)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewExternal {
+    name: String,
+    icon: String,
+    container: Option<String>,
+    #[serde(default)]
+    x: i64,
+    #[serde(default)]
+    y: i64,
+}
+
+pub async fn create_external(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<NewExternal>) -> Result<Json<External>, ApiError> {
+    app.blocking(move |app| {
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let project = projects::find(&tx, user, &id)?;
+        let id = projects::add_service(&tx, project.id, body.name.trim(), body.x, body.y)?;
+        projects::set_external(&tx, project.server_id, id, &body.icon, body.container.as_deref())?;
+        let different = projects::refresh(app, &tx, project.id)?;
+        let row = projects::find_external(&tx, app.now(), user, &id.to_string())?;
+        deploy::note(&tx, project.server_id, Some(&row.title()), &deploy::actor(&tx, user)?, "external service added", app.now())?;
+        tx.commit()?;
+        shown(app, &conn, row, &different)
+    })
+    .await
+}
+
+fn shown(app: &App, conn: &rusqlite::Connection, row: projects::ExternalRow, different: &[i64]) -> Result<Json<External>, ApiError> {
+    for id in different {
+        deploy::publish(app, conn, *id)?;
+    }
+    projects::changed(app, row.server_id, row.project_id);
+    let names = projects::names(conn, row.project_id)?;
+    Ok(Json(row.view(&names, true)))
+}
+
+pub async fn update_external(
+    State(app): State<Shared>,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Body(mut body): Body<Map<String, Value>>,
+) -> Result<Json<External>, ApiError> {
+    app.blocking(move |app| {
+        let (name, icon) = (text(&mut body, "name")?, text(&mut body, "icon")?);
+        let clear = body.contains_key("container");
+        let container = text(&mut body, "container")?;
+        if let Some(key) = body.keys().next() {
+            return Err(ApiError::bad("invalid_body", format!("An external service has no field {}.", deploy::plain(key))));
+        }
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let row = projects::find_external(&tx, app.now(), user, &id)?;
+        let mut different = Vec::new();
+        let by = deploy::actor(&tx, user)?;
+        if let Some(name) = name.filter(|name| *name != row.name) {
+            projects::rename(app, &tx, row.project_id, row.id, &row.name, &name)?;
+            different = projects::refresh(app, &tx, row.project_id)?;
+            deploy::note(&tx, row.server_id, Some(&row.title()), &by, &format!("renamed to {name}"), app.now())?;
+        }
+        if icon.is_some() || clear {
+            let old = row.linked();
+            let container = if clear { container } else { old.1 };
+            projects::set_external(&tx, row.server_id, row.id, icon.as_deref().unwrap_or(&old.0), container.as_deref())?;
+            deploy::note(&tx, row.server_id, Some(&row.title()), &by, "settings changed", app.now())?;
+        }
+        let row = projects::find_external(&tx, app.now(), user, &id)?;
+        tx.commit()?;
+        shown(app, &conn, row, &different)
+    })
+    .await
+}
+
+pub async fn set_external_env(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Value>) -> Result<Json<External>, ApiError> {
+    let change: EnvChange = quietly(body)?;
+    app.blocking(move |app| {
+        change_env(app, user, change, |conn| {
+            let row = projects::find_external(conn, app.now(), user, &id)?;
+            Ok((row.server_id, row.project_id, Owner::Service(row.id), row.title()))
+        })?;
+        let conn = app.conn();
+        let row = projects::find_external(&conn, app.now(), user, &id)?;
+        let names = projects::names(&conn, row.project_id)?;
+        Ok(Json(row.view(&names, true)))
+    })
+    .await
+}
+
+pub async fn delete_external(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    app.blocking(move |app| {
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let row = projects::find_external(&tx, app.now(), user, &id)?;
+        projects::check_unused(&tx, row.project_id, row.id, &row.name)?;
+        tx.execute("DELETE FROM services WHERE id = ?", [row.id])?;
+        deploy::note(&tx, row.server_id, Some(&row.title()), &deploy::actor(&tx, user)?, "external service deleted", app.now())?;
+        tx.commit()?;
+        projects::changed(app, row.server_id, row.project_id);
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chosen {
+    apps: Option<Vec<String>>,
+}
+
+pub async fn apply(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Chosen>) -> Result<(StatusCode, Json<Vec<Deploy>>), ApiError> {
+    let deploys = app.blocking(move |app| projects::apply(app, user, &id, body.apps.as_deref())).await?;
+    Ok((StatusCode::ACCEPTED, Json(deploys)))
+}
+
+pub async fn discard(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Chosen>) -> Result<Json<View>, ApiError> {
+    app.blocking(move |app| projects::discard(app, user, &id, body.apps.as_deref()).map(Json)).await
+}

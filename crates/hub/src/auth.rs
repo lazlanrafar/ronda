@@ -104,10 +104,10 @@ impl Limiter {
 }
 
 /// A place in the queue of one user. Dropping it frees the place, also when the browser hangs up.
-struct Place<'a>(&'a App, i64);
+pub struct Place<'a>(&'a App, i64);
 
 impl<'a> Place<'a> {
-    fn take(app: &'a App, user: i64) -> Result<Self, ApiError> {
+    pub fn take(app: &'a App, user: i64) -> Result<Self, ApiError> {
         let mut limiter = crate::lock(&app.limiter);
         let waiting = limiter.waiting.entry(user).or_default();
         if *waiting >= MAX_WAITING {

@@ -1,4 +1,6 @@
 //! The report an agent sends to the hub. Data flows one way: the hub can only ask for a faster pace, see `LIVE_FAST`.
+pub mod deploy;
+
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: u32 = 1;

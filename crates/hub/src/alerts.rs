@@ -5,7 +5,7 @@ use crate::{
     api::ApiError,
     disk,
     monitor::{self, fullest_disk, label, pct, size, Server},
-    App,
+    notify, App,
 };
 use temuku_proto::Report;
 use rusqlite::{params, types::Value as Sql, Connection, OptionalExtension};
@@ -221,14 +221,7 @@ fn tell(conn: &Connection, group: &[Due], now: i64) -> Result<(), ApiError> {
         "message": message,
         "at": first.resolved_at.unwrap_or(first.opened_at),
     });
-    let queued = conn
-        .prepare_cached(
-            "INSERT INTO outbox (channel, event, next_at)
-             SELECT 'telegram', ?1, ?2 FROM settings WHERE telegram_token <> '' AND telegram_chat_id <> ''
-             UNION ALL SELECT 'webhook', ?1, ?2 FROM settings WHERE webhook_url <> ''",
-        )?
-        .execute(params![event.to_string(), now])?;
-    let state = if queued > 0 { SENT } else { SKIPPED };
+    let state = if notify::queue(conn, &event, now)? > 0 { SENT } else { SKIPPED };
     for d in group {
         if opened {
             conn.prepare_cached("UPDATE alerts SET open_state = ?, message = ? WHERE id = ?")?.execute(params![state, message, d.id])?;
@@ -240,7 +233,7 @@ fn tell(conn: &Connection, group: &[Due], now: i64) -> Result<(), ApiError> {
 }
 
 /// Discord takes 2000 characters.
-fn clip(text: String) -> String {
+pub fn clip(text: String) -> String {
     if text.chars().count() > 1500 { text.chars().take(1500).chain(['…']).collect() } else { text }
 }
 

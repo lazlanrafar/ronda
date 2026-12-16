@@ -16,6 +16,9 @@ use std::{
 };
 use tower::ServiceExt;
 
+mod deploy;
+mod projects;
+
 const PASSWORD: &str = "correct horse battery";
 
 struct Hub {
@@ -36,6 +39,7 @@ impl Hub {
             data_dir: std::env::temp_dir().join(format!("temuku-test-{}", auth::random_hex(8))),
             public_url: "https://temuku.test".into(),
             agent_dir: None,
+            key_file: None,
         };
         Hub { app: App::new(config, now()).unwrap(), cookie: String::new() }
     }
@@ -161,7 +165,7 @@ async fn code(res: Response<Body>) -> String {
 fn published(events: &mut tokio::sync::broadcast::Receiver<live::Event>) -> String {
     match events.try_recv().unwrap() {
         live::Event::Server { json, .. } => json.to_string(),
-        live::Event::Live { .. } => panic!("expected a stored report"),
+        _ => panic!("expected a stored report"),
     }
 }
 
@@ -386,7 +390,7 @@ async fn alerts_open_once_and_resolve() {
     assert_eq!(hub.json("GET", "/api/servers", Value::Null).await[0]["alerts"], json!(["cpu"]));
 
     // A hub that restarts with the same data says nothing new, and gives agents time to come back.
-    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, listen: hub.app.config.listen };
+    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, key_file: None, listen: hub.app.config.listen };
     let restarted = App::new(config, t0 + 5000).unwrap();
     alerts::tick(&restarted, t0 + 5119).unwrap();
     assert_eq!(hub.messages().len(), 3);
@@ -436,7 +440,7 @@ async fn settings_and_telegram() {
             seen
         })
     });
-    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, listen: hub.app.config.listen };
+    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, key_file: None, listen: hub.app.config.listen };
     let mut app = App::new(config, 0).unwrap();
     Arc::get_mut(&mut app).unwrap().telegram_api = format!("http://{addr}");
     app.conn().execute(r#"INSERT INTO outbox (event, next_at) VALUES ('{"message":"hello"}', 100)"#, []).unwrap();
@@ -572,7 +576,7 @@ async fn upgrades_a_v0_1_0_database() {
     .unwrap();
     drop(old);
 
-    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir, public_url: "https://temuku.test".into(), agent_dir: None };
+    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir, public_url: "https://temuku.test".into(), agent_dir: None, key_file: None };
     let hub = Hub { app: App::new(config, t0 - 1000).unwrap(), cookie: "temuku_session=session".into() };
     let servers = hub.json("GET", "/api/servers", Value::Null).await;
     assert_eq!((&servers[0]["alerts"], &servers[0]["status"]), (&json!(["disk"]), &json!("online")));
@@ -763,7 +767,7 @@ async fn watched_apps() {
     }
     assert_eq!(hub.messages().len(), 4, "290 seconds since it came back");
     // A restarted hub goes on where the old one stopped.
-    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, listen: hub.app.config.listen };
+    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, key_file: None, listen: hub.app.config.listen };
     let restarted = App::new(config, t).unwrap();
     for _ in 0..2 {
         t += 10;
@@ -1114,6 +1118,11 @@ const EVERYONE: &[(&str, &str)] = &[
     ("GET", "/api/servers/{id}/history"),
     ("GET", "/api/servers/{id}/apps"),
     ("GET", "/api/servers/{id}/growth"),
+    ("GET", "/api/servers/{id}/deploy"),
+    ("GET", "/api/projects"),
+    ("GET", "/api/projects/{project}"),
+    ("GET", "/api/deploy/apps/{app}"),
+    ("GET", "/api/deploy/apps/{app}/deploys"),
     ("GET", "/api/alerts"),
     ("GET", "/api/events"),
 ];
@@ -1124,6 +1133,30 @@ const ADMINS: &[(&str, &str)] = &[
     ("POST", "/api/servers/{id}/rotate"),
     ("PUT", "/api/servers/{id}/apps"),
     ("POST", "/api/servers/{id}/mute"),
+    ("POST", "/api/servers/{id}/deployer"),
+    ("DELETE", "/api/servers/{id}/deployer"),
+    ("GET", "/api/servers/{id}/deploy/activity"),
+    ("POST", "/api/projects"),
+    ("PATCH", "/api/projects/{project}"),
+    ("DELETE", "/api/projects/{project}"),
+    ("PUT", "/api/projects/{project}/shared"),
+    ("PATCH", "/api/projects/{project}/layout"),
+    ("POST", "/api/projects/{project}/apps"),
+    ("POST", "/api/projects/{project}/externals"),
+    ("POST", "/api/projects/{project}/apply"),
+    ("POST", "/api/projects/{project}/discard"),
+    ("PATCH", "/api/projects/externals/{external}"),
+    ("DELETE", "/api/projects/externals/{external}"),
+    ("PUT", "/api/projects/externals/{external}/env"),
+    ("PATCH", "/api/deploy/apps/{app}"),
+    ("DELETE", "/api/deploy/apps/{app}"),
+    ("PUT", "/api/deploy/apps/{app}/env"),
+    ("PUT", "/api/deploy/apps/{app}/files"),
+    ("POST", "/api/deploy/apps/{app}/deploys"),
+    ("POST", "/api/deploy/apps/{app}/action"),
+    ("POST", "/api/deploy/apps/{app}/token"),
+    ("DELETE", "/api/deploy/apps/{app}/token"),
+    ("GET", "/api/deploy/apps/{app}/logs"),
     ("POST", "/api/mute"),
     ("GET", "/api/settings"),
     ("PUT", "/api/settings"),
@@ -1147,6 +1180,9 @@ const PUBLIC: &[(&str, &str)] = &[
     ("POST", "/api/link/accept"),
     ("POST", "/api/agent/report"),
     ("GET", "/api/agent/live"),
+    ("GET", "/api/deployer/live"),
+    ("POST", "/api/ci/deploy"),
+    ("GET", "/api/ci/deploy/{deploy}"),
 ];
 
 /// Reads the router's source, so that a new path cannot be added without saying who may call it.
@@ -1178,11 +1214,11 @@ async fn who_may_call_what() {
     let stranger = hub.with("temuku_session=forged");
 
     for (method, path) in [EVERYONE, ADMINS].concat() {
-        let res = stranger.call(method, &path.replace("{id}", &mine), Value::Null).await;
+        let res = stranger.call(method, &path.replace("{id}", &mine).replace("{app}", "1").replace("{project}", "1").replace("{external}", "1"), Value::Null).await;
         assert_eq!((res.status().as_u16(), code(res).await.as_str()), (401, "unauthenticated"), "{method} {path}");
     }
     for (method, path) in ADMINS {
-        let res = viewer.call(method, &path.replace("{id}", &mine), Value::Null).await;
+        let res = viewer.call(method, &path.replace("{id}", &mine).replace("{app}", "1").replace("{project}", "1").replace("{external}", "1"), Value::Null).await;
         assert_eq!((res.status().as_u16(), code(res).await.as_str()), (403, "admin_only"), "{method} {path}");
     }
     let query = |path: &str| if path.ends_with("/history") { format!("{path}?range=1h") } else { path.to_owned() };

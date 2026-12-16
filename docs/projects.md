@@ -5,28 +5,29 @@ A project is one canvas of services on one server. Services use each other's var
 ## Model
 
 - **Project**: belongs to one server, has a name (`check::name`, at most 20 characters, unique per server), shared variables and services.
-- **App**: what deployer.md calls an app, now inside a project. `name` is unique in the project. The deployer knows it as `PROJECT-NAME` (`slug`), which is also its host name for the other containers. The slug never changes, also when the project gets another title, and is unique per server.
+- **App**: what deployer.md calls an app, now inside a project. `name` is unique in the project. The deployer knows it as `PROJECT-NAME` (`slug`), which is also its host name for the other containers. It has at most 40 characters and is unique per server: `a-b` with `c` and `a` with `b-c` would be the same, so the second one gets `name_taken`. The slug never changes, also when the project or the app gets another name, and stays taken until the app is deleted.
 - **External service**: a database or another service that runs already, for example in Coolify. It has a name, an icon and variables. Temuku never starts, stops or changes it.
-- Names share one space per project. `shared` is reserved.
+- Names share one space per project. `shared` is reserved. A server has at most 50 projects, a project at most 50 services.
+- The history and the messages name an app or an external service as `PROJECT/NAME`.
 
 All services of a server are on one Docker network, so projects are not shielded from each other there.
 
 ## References
 
-An env value of an app, an external service or the shared variables may hold `${SERVICE.KEY}` or `${shared.KEY}`, alone or inside a longer text. `$${` gives a plain `${`. Everything else, such as `${HOME}` or `$5`, stays as it is.
+An env value of an app, an external service or the shared variables may hold `${SERVICE.KEY}` or `${shared.KEY}`, alone or inside a longer text. `$${` gives a plain `${`. Everything else, such as `${HOME}` or `$5`, stays as it is. Files hold no references.
 
 - `SERVICE` is the name of a service in the same project, never of another project.
-- Every app also offers `HOST` (its slug), `PORT` and `DOMAIN` (its first domain without `*`). They can be referenced, they are not put into the container, and an env value of the same name wins.
+- Every app also offers `HOST` (its slug), `PORT` and `DOMAIN` (its first domain that has no `*`). They can be referenced, they are not put into the container, and an env value of the same name wins.
 - References are followed, at most 10 deep. What an inserted value holds was resolved where it is stored, so text that comes out of it is never read as a reference again.
-- Saving a reference to something that does not exist is allowed and shown as broken. A deploy with a broken reference or a circle is refused: 409 `broken_reference`, with the key and the reference, never a value.
-- Renaming a service rewrites the references to it, in the same transaction. Deleting one that others use answers 409 `in_use` with their names.
+- Saving a reference to something that does not exist is allowed and shown as broken. A deploy with a broken reference or a circle is refused: 409 `broken_reference`, with the key and the reference, never a value. The reference can be one further down the chain.
+- Renaming a service rewrites the references to it, in the same transaction. That includes the configs of earlier deploys, so that a rollback and `discard` find the service. Deleting one that others use, an app too, answers 409 `in_use` with their names; `shared` can be one of them.
 - The hub resolves them when it makes the deploy. The deployer gets plain values, as before. The deploy keeps the values of that moment, so a rollback does not change when Postgres gets a new password.
 
 ## Changes wait until they are applied
 
-Saving changes nothing on the server. A service with changes since its current deploy is `pending`. That includes a changed value in another service that it references. `POST .../apply` deploys every pending app of the project, or the ones that are named, with the tag it wants (`tag` in its config). It checks all of them first and starts none when one is refused.
+Saving changes nothing on the server. A service with changes since its current deploy is `pending`. That includes a changed value in another service that it references, also through a third one, and an app that was never deployed. `POST .../apply` deploys every pending app of the project, or the ones that are named, with the tag it wants (`tag` in its config). It checks all of them first and starts none when one is refused; the message names the app. Without a wanted tag an app is refused with 409 `no_tag`. A deploy that already waits or runs with the same content is returned, not started again. When nothing waits the answer is `[]`.
 
-`changes` names what is different, without values: `env:KEY`, `file:PATH`, `image`, `tag`, `port`, `domains`, and so on as in `AppConfig`, or `new`. For env it says `added`, `changed` or `removed`, and shows the text only when it is exactly one reference. `POST .../discard` brings back the config of the current deploy, references included. It is refused for an app that was never deployed.
+`changes` names what is different, without values: `env:KEY`, `file:PATH`, `image`, `tag`, `port`, `domains`, and so on as in `AppConfig`, or `new`. For env it says `added`, `changed` or `removed`, and shows the text only when it is exactly one reference. When only the value behind a reference changed, it says `changed` with the same text twice. `POST .../discard` brings back the config of the current deploy, references included. It is refused with 409 `not_deployed` for a named app that was never deployed; without names such apps stay as they are. A changed value in another service is no change of this app, so it keeps waiting. A rollback does not change the wanted tag or the config.
 
 ## Hub
 
@@ -51,11 +52,11 @@ Who sees the server sees its projects. Everything that changes something is for 
 
 `POST /api/servers/{id}/deploy/apps` is gone: an app is always made in a project. `PATCH /api/deploy/apps/{id}` also takes `name`, `image` and `tag`. A changed image is checked like a new one. A deploy with `{tag}`, by a person or CI, also sets the wanted `tag`. The event stream gets `project` with `{server_id, project_id}` on every change of a project that is not the `deploy` of one app; the browser then reads the project again.
 
-`container` is the name under which the agent reports the container of an external service. Its state comes from there: `running`, `down`, or `unknown` without a container or a report.
+`container` is the name under which the agent reports the container of an external service, or the name of its app: Coolify gives a container a new name with each deploy. Its state comes from there: `running`, `down`, or `unknown` without a container, without a report, or when the server is silent.
 
 ```ts
 type Ref = { key: string; service: string; service_id: string | null; target: string; broken: boolean; alone: boolean }
-  // `key` uses `${service.target}`. service_id is null for `shared` and for a broken one. alone: the value is only this reference
+  // `key` uses `${service.target}`. service_id is null for `shared` and for a broken one. broken: the service or the variable does not exist. alone: the value is only this reference
 type Change = { what: string; how: 'added' | 'changed' | 'removed'; before: string | null; after: string | null }
   // before and after only for settings that are no secret, and for a reference that stands alone
 type ProjectSummary = { id: string; server_id: string; name: string
@@ -66,7 +67,7 @@ type External = { id: string; project_id: string; name: string; icon: 'postgres'
   container: string | null; status: 'running' | 'down' | 'unknown'; x: number; y: number
   env_keys: string[]; refs: Ref[] }                        // both empty for a viewer
 // added to DeployApp: project_id: string; slug: string; x: number; y: number; volumes: string[]; uses: string[]
-//   `uses`: ids of the services it references, also for a viewer, because the lines show no secret
+//   `uses`: ids of the services it references, also for a viewer, because the lines show no secret. A line stays when only the variable is missing
 // added to AppConfig: tag: string | null; refs: Ref[]; changes: Change[]
 ```
 

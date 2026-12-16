@@ -1,5 +1,5 @@
 //! Server state: ingesting reports and summaries.
-use crate::{alerts, api::ApiError, apps, auth::User, disk, App};
+use crate::{alerts, api::ApiError, apps, auth::User, disk, projects, App};
 use flate2::read::GzDecoder;
 use temuku_proto::{Group, Report, PROTOCOL};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -179,7 +179,7 @@ pub fn load_summary(conn: &Connection, server: Server, now: i64) -> Result<Summa
     summary(conn, server, report.as_ref(), now)
 }
 
-fn older(version: &str, than: &str) -> bool {
+pub fn older(version: &str, than: &str) -> bool {
     let parse = |v: &str| v.split(['.', '-']).take(3).map(|n| n.parse().unwrap_or(0)).collect::<Vec<u32>>();
     parse(version) < parse(than)
 }
@@ -314,9 +314,11 @@ pub fn ingest(app: &App, token_hash: &[u8; 32], mut report: Report, now: i64) ->
     server.last_seen = Some(now);
     tx.prepare_cached("UPDATE servers SET last_seen = ?, groups_at = ?, disk_mount = ?, disk_since = ?, disk_full_days = ? WHERE id = ?")?
         .execute(params![now, server.groups_at, server.disk_mount, server.disk_since, server.disk_full_days, id])?;
+    let projects = projects::watch(&tx, id, &report)?;
     let summary = summary(&tx, server, Some(&report), now)?;
     tx.commit()?;
     app.publish(&summary);
+    projects.into_iter().for_each(|project| projects::changed(app, id, project));
     Ok(())
 }
 

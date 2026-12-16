@@ -4,13 +4,20 @@ mod api;
 mod apps;
 mod auth;
 mod db;
+mod deploy;
+mod deploy_api;
+mod deployer;
 mod disk;
 mod live;
 mod monitor;
 mod notify;
+mod projects;
+mod projects_api;
+mod references;
 #[cfg(test)]
 mod tests;
 mod users;
+mod vault;
 
 use api::ApiError;
 use rusqlite::Connection;
@@ -34,6 +41,8 @@ pub struct Config {
     /// Scheme and host without a trailing slash; empty when not set.
     pub public_url: String,
     pub agent_dir: Option<PathBuf>,
+    /// The key of the encrypted columns. `temuku.key` in the data folder when not set.
+    pub key_file: Option<PathBuf>,
 }
 
 pub struct App {
@@ -45,6 +54,9 @@ pub struct App {
     pub viewers: watch::Sender<usize>,
     /// The live connection of each server. Dropping the sender ends it.
     pub agents: Mutex<HashMap<i64, oneshot::Sender<()>>>,
+    pub deployers: Mutex<HashMap<i64, deployer::Link>>,
+    /// Says that a deploy ended, so that those who wait for one look again.
+    pub deployed: watch::Sender<()>,
     pub stopping: watch::Sender<bool>,
     /// Says that a session ended or that somebody may see other servers now, so event streams look again.
     pub access: watch::Sender<()>,
@@ -67,6 +79,8 @@ impl App {
             events: broadcast::channel(256).0,
             viewers: watch::channel(0).0,
             agents: Mutex::default(),
+            deployers: Mutex::default(),
+            deployed: watch::channel(()).0,
             stopping: watch::channel(false).0,
             access: watch::channel(()).0,
             limiter: Mutex::default(),
@@ -160,6 +174,7 @@ fn config() -> Result<Config, String> {
         data_dir: var("TEMUKU_DATA_DIR").unwrap_or_else(|| "./data".into()).into(),
         public_url: public_url(&var("TEMUKU_PUBLIC_URL").unwrap_or_default())?,
         agent_dir: var("TEMUKU_AGENT_DIR").map(Into::into),
+        key_file: var("TEMUKU_KEY_FILE").map(Into::into),
     })
 }
 
@@ -212,6 +227,9 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if app.config.public_url.is_empty() {
         eprintln!("TEMUKU_PUBLIC_URL is not set: servers cannot be added until it is.");
     }
+    if let Err(e) = vault::check(&app) {
+        eprintln!("{}", e.message);
+    }
     spawn_background(&app)?;
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(16).enable_all().build()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(app.config.listen).await?;
@@ -246,6 +264,7 @@ fn spawn_background(app: &Shared) -> std::io::Result<()> {
         let mut maintained = 0;
         loop {
             log("alerts", alerts::tick(&ticker, now()));
+            log("deploys", deploy::tick(&ticker, now()));
             if (now() - maintained).abs() >= 600 {
                 maintained = now();
                 log("rollup", db::maintain(&ticker.db, now()).map_err(Into::into));

@@ -1,0 +1,504 @@
+//! Projects: references, what waits to be applied, and external services.
+use super::{deploy::*, *};
+
+/// A server with a deployer and an empty project `p`.
+async fn project(hub: &Hub) -> (String, String, String) {
+    let (server, token) = server(hub).await;
+    let project = project_on(hub, &server).await;
+    (server, token, project)
+}
+
+async fn external(hub: &Hub, project: &str, name: &str, env: Value) -> String {
+    let made = hub.json("POST", &format!("/api/projects/{project}/externals"), json!({ "name": name, "icon": "postgres" })).await;
+    let id = made["id"].as_str().unwrap().to_owned();
+    hub.json("PUT", &format!("/api/projects/externals/{id}/env"), json!({ "set": env })).await;
+    id
+}
+
+async fn set_env(hub: &Hub, app: &str, set: Value) -> Value {
+    hub.json("PUT", &format!("/api/deploy/apps/{app}/env"), json!({ "set": set })).await
+}
+
+async fn read_project(hub: &Hub, id: &str) -> Value {
+    hub.json("GET", &format!("/api/projects/{id}"), Value::Null).await
+}
+
+/// Deploys a tag and lets it succeed.
+async fn deployed(hub: &Hub, ws: &mut Agent, app: &str, tag: &str) -> (String, Value) {
+    let job = ask(hub, app, json!({ "tag": tag })).await;
+    let run = hear(ws);
+    say(ws, done(&job, true));
+    until(hub, app, "/current/id", job.clone()).await;
+    (job, run["action"].clone())
+}
+
+/// The names of what waits for an app.
+fn waits(app: &Value) -> Vec<String> {
+    let list = app["config"]["changes"].as_array().unwrap();
+    assert_eq!(app["config"]["pending"], !list.is_empty());
+    list.iter().map(|c| format!("{} {}", c["what"].as_str().unwrap(), c["how"].as_str().unwrap())).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn services_use_each_other() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token, p) = project(&hub).await;
+    let db = external(&hub, &p, "postgres", json!({ "PASS": SECRET, "URL": "postgres://u:${postgres.PASS}@${shared.DB_HOST}/x" })).await;
+    hub.json("PUT", &format!("/api/projects/{p}/shared"), json!({ "set": { "DB_HOST": "10.0.0.5", "ENV": "live" } })).await;
+    let (web, api) = (app_on(&hub, &server, "web").await, app_on(&hub, &server, "api").await);
+    set_env(&hub, &api, json!({ "PORT": "9999", "DATABASE_URL": "${postgres.URL}", "SELF": "${api.HOST}" })).await;
+    let seen = set_env(&hub, &web, json!({ "API": "http://${api.HOST}:${api.PORT}", "DSN": "${postgres.URL}", "SITE": "https://${web.DOMAIN}", "HOME_DIR": "${HOME}", "RAW": "$${api.HOST}" })).await;
+    let refs: Vec<_> = seen["config"]["refs"].as_array().unwrap().iter().map(|r| format!("{} {}.{} {}", r["key"], r["service"], r["target"], r["alone"]).replace('"', "")).collect();
+    assert_eq!(refs, ["API api.HOST false", "API api.PORT false", "DSN postgres.URL true", "SITE web.DOMAIN false"]);
+    assert!(seen["config"]["refs"].as_array().unwrap().iter().all(|r| r["broken"] == false));
+    let mut uses = [db.clone(), api.clone()];
+    uses.sort_by_key(|id| id.parse::<i64>().unwrap());
+    assert_eq!(seen["uses"], json!(uses), "not itself, and not the shared variables");
+    assert_eq!((&seen["slug"], &seen["project_id"]), (&json!("p-web"), &json!(p)));
+
+    let mut ws = connect(addr, &token);
+    let (_, run) = deployed(&hub, &mut ws, &web, "v1").await;
+    assert_eq!(
+        run["env"],
+        json!({ "API": "http://p-api:9999", "DSN": format!("postgres://u:{SECRET}@10.0.0.5/x"), "SITE": "https://web.example.com", "HOME_DIR": "${HOME}", "RAW": "${api.HOST}" })
+    );
+
+    // A viewer gets the lines and the volumes, and no name of a variable.
+    hub.json("PATCH", &format!("/api/deploy/apps/{web}"), json!({ "volumes": [{ "name": "data", "path": "/data" }] })).await;
+    let (_, viewer) = hub.join("viewer", "viewer", &[], &[&server]).await;
+    let view = viewer.json("GET", &format!("/api/projects/{p}"), Value::Null).await;
+    let seen = view["apps"].as_array().unwrap().iter().find(|a| a["id"] == web).unwrap();
+    assert_eq!((&seen["uses"], &seen["volumes"], &seen["config"], &view["shared"]), (&json!(uses), &json!(["data"]), &Value::Null, &Value::Null));
+    assert_eq!((&view["externals"][0]["env_keys"], &view["externals"][0]["refs"]), (&json!([]), &json!([])));
+    for hidden in ["DSN", "DATABASE_URL", "PASS", "DB_HOST", "${"] {
+        assert!(!view.to_string().contains(hidden), "{hidden}");
+    }
+    let list = viewer.json("GET", "/api/projects", Value::Null).await;
+    assert_eq!((&list[0]["pending"], list[0]["services"].as_array().unwrap().len()), (&json!(2), 3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secrets_of_a_project_stay_inside() {
+    let hub = Hub::ready().await;
+    hub.telegram();
+    let addr = listen(&hub).await;
+    let (server, token, p) = project(&hub).await;
+    let mut events = hub.app.events.subscribe();
+    let db = external(&hub, &p, "postgres", json!({ "PASS": SECRET, "URL": format!("pg://{SECRET}@${{postgres.HOST}}") })).await;
+    let web = app_on(&hub, &server, "web").await;
+    let mut answers = String::new();
+    answers += &hub.json("PUT", &format!("/api/projects/{p}/shared"), json!({ "set": { "KEY": SECRET, "MIX": format!("{SECRET}${{postgres.PASS}}") } })).await.to_string();
+    answers += &set_env(&hub, &web, json!({ "MIX": format!("{SECRET}${{postgres.PASS}}"), "ONLY": "${postgres.PASS}", "BAD": format!("{SECRET}${{postgres.GONE}}") })).await.to_string();
+    // Broken twice, and neither answer says more than names.
+    for (path, body) in [(format!("/api/deploy/apps/{web}/deploys"), json!({ "tag": "v1" })), (format!("/api/projects/{p}/apply"), json!({ "apps": [web] }))] {
+        hub.json("PATCH", &format!("/api/deploy/apps/{web}"), json!({ "tag": "v1" })).await;
+        let refused = read(hub.call("POST", &path, body).await).await;
+        assert_eq!(refused["error"]["code"], "broken_reference");
+        assert!(refused["error"]["message"].as_str().unwrap().contains("BAD needs ${postgres.GONE}"), "{refused}");
+        answers += &refused.to_string();
+    }
+    answers += &hub.json("PUT", &format!("/api/deploy/apps/{web}/env"), json!({ "remove": ["BAD"] })).await.to_string();
+    for (path, body) in [
+        (format!("/api/projects/{p}/shared"), json!({ "set": { "A": [SECRET] } })),
+        (format!("/api/projects/{p}/shared"), json!({ "set": { "1": SECRET } })),
+        (format!("/api/projects/externals/{db}/env"), json!({ "set": SECRET })),
+    ] {
+        let res = hub.call("PUT", &path, body).await;
+        assert_eq!(res.status(), 400);
+        answers += &read(res).await.to_string();
+    }
+    let mut ws = connect(addr, &token);
+    deployed(&hub, &mut ws, &web, "v1").await;
+    answers += &set_env(&hub, &web, json!({ "MIX": format!("{SECRET}-2"), "ONLY": SECRET })).await.to_string();
+    hub.json("PUT", &format!("/api/projects/externals/{db}/env"), json!({ "set": { "PASS": format!("{SECRET}-3") } })).await;
+    hub.json("PATCH", &format!("/api/projects/externals/{db}"), json!({ "name": "pg" })).await;
+    answers += &hub.json("POST", &format!("/api/projects/{p}/discard"), json!({})).await.to_string();
+    for path in ["/api/projects".into(), format!("/api/projects/{p}"), format!("/api/servers/{server}/deploy"), format!("/api/servers/{server}/deploy/activity"), format!("/api/deploy/apps/{web}/deploys")] {
+        answers += &hub.json("GET", &path, Value::Null).await.to_string();
+    }
+    answers += &hub.messages().join("\n");
+    while let Ok(event) = events.try_recv() {
+        if let live::Event::Deploy { json, .. } | live::Event::Project { json, .. } = event {
+            assert!(!json.contains("ONLY"), "{json}");
+            answers += &json;
+        }
+    }
+    assert!(answers.contains("${pg.PASS}") && answers.contains("MIX"));
+    assert!(!answers.contains(SECRET));
+    assert!(hub.messages().iter().any(|m| m.contains("p/postgres: env changed: set PASS, URL")), "{:?}", hub.messages());
+    for file in std::fs::read_dir(&hub.app.config.data_dir).unwrap() {
+        let bytes = std::fs::read(file.unwrap().path()).unwrap();
+        assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_is_named() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token, p) = project(&hub).await;
+    let mut ws = connect(addr, &token);
+    let db = external(&hub, &p, "postgres", json!({ "URL": "pg://one" })).await;
+    let (web, api, alone) = (app_on(&hub, &server, "web").await, app_on(&hub, &server, "api").await, app_on(&hub, &server, "alone").await);
+    set_env(&hub, &api, json!({ "DATABASE_URL": "${postgres.URL}" })).await;
+    // Through a second service.
+    set_env(&hub, &web, json!({ "DSN": "${api.DATABASE_URL}", "MODE": "a", "GOES": "x" })).await;
+    set_env(&hub, &alone, json!({ "A": "1" })).await;
+    assert_eq!(waits(&app(&hub, &web).await), ["new added"]);
+    for id in [&web, &api, &alone] {
+        deployed(&hub, &mut ws, id, "v1").await;
+        assert!(waits(&app(&hub, id).await).is_empty());
+    }
+    // Moving a card is nothing that waits.
+    assert_eq!(hub.call("PATCH", &format!("/api/projects/{p}/layout"), json!({ "services": [{ "id": web, "x": -40, "y": 20000 }, { "id": db, "x": 1, "y": 2 }] })).await.status(), 204);
+    let seen = read_project(&hub, &p).await;
+    assert_eq!((&seen["externals"][0]["x"], &seen["externals"][0]["y"]), (&json!(1), &json!(2)));
+    assert!(seen["apps"].as_array().unwrap().iter().all(|a| waits(a).is_empty()));
+
+    hub.json("PUT", &format!("/api/projects/externals/{db}/env"), json!({ "set": { "URL": "pg://two" } })).await;
+    let seen = app(&hub, &web).await;
+    assert_eq!(waits(&seen), ["env:DSN changed"], "the text is the same, the value is not");
+    let same = json!("${api.DATABASE_URL}");
+    assert_eq!((&seen["config"]["changes"][0]["before"], &seen["config"]["changes"][0]["after"]), (&same, &same));
+    assert_eq!((waits(&app(&hub, &api).await), waits(&app(&hub, &alone).await).len()), (vec!["env:DATABASE_URL changed".into()], 0));
+    hub.json("PUT", &format!("/api/projects/externals/{db}/env"), json!({ "set": { "URL": "pg://one" } })).await;
+    assert!(waits(&app(&hub, &web).await).is_empty(), "back to what is deployed");
+
+    // Reading needs no key at all, so it decrypts nothing.
+    let key = hub.app.config.data_dir.join("temuku.key");
+    let kept = std::fs::read(&key).unwrap();
+    std::fs::remove_file(&key).unwrap();
+    for path in ["/api/projects".into(), format!("/api/projects/{p}"), format!("/api/servers/{server}/deploy"), format!("/api/deploy/apps/{web}")] {
+        hub.json("GET", &path, Value::Null).await;
+    }
+    std::fs::write(&key, kept).unwrap();
+
+    hub.json("PUT", &format!("/api/deploy/apps/{web}/env"), json!({ "set": { "MODE": "b", "DSN": "${postgres.URL}", "NEW": "n" }, "remove": ["GOES"] })).await;
+    hub.json("PUT", &format!("/api/deploy/apps/{web}/files"), json!({ "set": [{ "path": "/etc/x", "content": "y" }] })).await;
+    let body = json!({ "image": "ghcr.io/acme/web", "tag": "v2", "port": 4000, "domains": [], "volumes": [{ "name": "data", "path": "/data" }], "memory_mb": 64 });
+    let seen = hub.json("PATCH", &format!("/api/deploy/apps/{web}"), body).await;
+    assert_eq!(
+        waits(&seen),
+        [
+            "image changed", "tag changed", "domains removed", "memory_mb added", "port changed", "volumes added",
+            "env:DSN changed", "env:GOES removed", "env:MODE changed", "env:NEW added", "file:/etc/x added",
+        ]
+    );
+    let change = |what: &str| seen["config"]["changes"].as_array().unwrap().iter().find(|c| c["what"] == what).unwrap().clone();
+    assert_eq!(change("tag"), json!({ "what": "tag", "how": "changed", "before": "v1", "after": "v2" }));
+    assert_eq!(change("domains"), json!({ "what": "domains", "how": "removed", "before": "web.example.com", "after": null }));
+    assert_eq!(change("volumes")["after"], "data:/data");
+    assert_eq!(change("env:DSN"), json!({ "what": "env:DSN", "how": "changed", "before": "${api.DATABASE_URL}", "after": "${postgres.URL}" }));
+    assert_eq!(change("env:MODE"), json!({ "what": "env:MODE", "how": "changed", "before": null, "after": null }));
+
+    // Everything comes back as it is deployed.
+    let seen = hub.json("POST", &format!("/api/projects/{p}/discard"), json!({ "apps": [web] })).await;
+    let seen = seen["apps"].as_array().unwrap().iter().find(|a| a["id"] == web).unwrap().clone();
+    assert!(waits(&seen).is_empty());
+    assert_eq!((&seen["image"], &seen["domains"], &seen["config"]["tag"], &seen["config"]["port"]), (&json!("ghcr.io/acme/shop"), &json!(["web.example.com"]), &json!("v1"), &json!(3000)));
+    assert_eq!((&seen["config"]["env_keys"], &seen["config"]["file_paths"]), (&json!(["DSN", "GOES", "MODE"]), &json!([])));
+    let (_, run) = deployed(&hub, &mut ws, &web, "v1").await;
+    assert_eq!(run["env"], json!({ "DSN": "pg://one", "MODE": "a", "GOES": "x" }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_takes_all_or_nothing() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token, p) = project(&hub).await;
+    let (web, api) = (app_on(&hub, &server, "web").await, app_on(&hub, &server, "api").await);
+    let apply = async |body: Value| hub.call("POST", &format!("/api/projects/{p}/apply"), body).await;
+    let tag = async |app: &str, tag: Value| hub.json("PATCH", &format!("/api/deploy/apps/{app}"), json!({ "tag": tag })).await;
+    tag(&api, json!("v1")).await;
+    let refused = read(apply(json!({})).await).await;
+    assert_eq!((&refused["error"]["code"], refused["error"]["message"].as_str().unwrap().starts_with("web: ")), (&json!("no_tag"), true));
+    tag(&web, json!("v1")).await;
+    set_env(&hub, &web, json!({ "A": "${web.B}", "B": "${web.A}" })).await;
+    assert_eq!(code(apply(json!({})).await).await, "broken_reference", "a circle");
+    assert_eq!(count(&hub, "SELECT count(*) FROM deploys"), 0, "api is not started either");
+    let ci_token = token_of(&hub, &web).await;
+    assert_eq!(code(ci(&hub, "POST", "/api/ci/deploy", &ci_token, json!({ "tag": "v9" })).await).await, "broken_reference");
+    assert_eq!(app(&hub, &web).await["config"]["tag"], "v1", "a refused deploy wants nothing");
+    set_env(&hub, &web, json!({ "A": "1" })).await;
+
+    let mut ws = connect(addr, &token);
+    let res = apply(json!({})).await;
+    assert_eq!(res.status(), 202);
+    let jobs = read(res).await;
+    assert_eq!(jobs.as_array().unwrap().len(), 2);
+    let mut runs = [hear(&mut ws), hear(&mut ws)];
+    runs.sort_by_key(|run| run["app"].to_string());
+    assert_eq!((&runs[0]["app"], &runs[1]["app"], &runs[1]["action"]["tag"]), (&json!("p-api"), &json!("p-web"), &json!("v1")));
+    // Pressing it twice starts nothing twice.
+    assert_eq!(ids(&read(apply(json!({})).await).await), ids(&jobs));
+    for run in &runs {
+        say(&mut ws, done(&run["job"].to_string(), true));
+    }
+    for id in [&web, &api] {
+        until(&hub, id, "/latest/status", "succeeded").await;
+    }
+    assert_eq!(read(apply(json!({})).await).await, json!([]), "nothing waits");
+
+    // A deploy of a tag makes it the wanted one, also by CI. A rollback does not.
+    let res = ci(&hub, "POST", "/api/ci/deploy", &ci_token, json!({ "tag": "v2" })).await;
+    assert_eq!(res.status(), 202);
+    let run = hear(&mut ws);
+    say(&mut ws, done(&run["job"].to_string(), true));
+    let seen = until(&hub, &web, "/current/tag", "v2").await;
+    assert_eq!((&seen["config"]["tag"], waits(&seen).len()), (&json!("v2"), 0));
+    let first = runs[1]["job"].to_string();
+    let back = ask(&hub, &web, json!({ "rollback_to": first })).await;
+    hear(&mut ws);
+    say(&mut ws, done(&back, true));
+    let seen = until(&hub, &web, "/current/id", back).await;
+    assert_eq!((&seen["config"]["tag"], waits(&seen)), (&json!("v2"), vec!["tag changed".into()]));
+
+    // Only apps of this project, and discard only what was deployed.
+    let (other, _) = super::deploy::server(&hub).await;
+    let foreign = app_on(&hub, &other, "web").await;
+    for what in ["apply", "discard"] {
+        for id in [foreign.as_str(), "999", "x"] {
+            assert_eq!(hub.call("POST", &format!("/api/projects/{p}/{what}"), json!({ "apps": [web, id] })).await.status(), 404, "{what} {id}");
+        }
+    }
+    let fresh = app_on(&hub, &server, "fresh").await;
+    assert_eq!(code(hub.call("POST", &format!("/api/projects/{p}/discard"), json!({ "apps": [fresh] })).await).await, "not_deployed");
+    let seen = hub.json("POST", &format!("/api/projects/{p}/discard"), json!({})).await;
+    assert_eq!(seen["apps"].as_array().unwrap().len(), 3, "without names the new one stays as it is");
+    assert_eq!(app(&hub, &web).await["config"]["tag"], "v1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_keeps_the_values_of_its_time() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token, p) = project(&hub).await;
+    let mut ws = connect(addr, &token);
+    let db = external(&hub, &p, "postgres", json!({ "PASS": "old" })).await;
+    let web = app_on(&hub, &server, "web").await;
+    set_env(&hub, &web, json!({ "DB": "${postgres.PASS}" })).await;
+    let (first, _) = deployed(&hub, &mut ws, &web, "v1").await;
+    hub.json("PUT", &format!("/api/projects/externals/{db}/env"), json!({ "set": { "PASS": "new" } })).await;
+    let (_, run) = deployed(&hub, &mut ws, &web, "v2").await;
+    assert_eq!(run["env"]["DB"], "new");
+
+    // The service gets another name in between, and earlier deploys follow.
+    hub.json("PATCH", &format!("/api/projects/externals/{db}"), json!({ "name": "pg" })).await;
+    assert!(waits(&app(&hub, &web).await).is_empty(), "a name changes nothing on the server");
+    let back = ask(&hub, &web, json!({ "rollback_to": first })).await;
+    assert_eq!(hear(&mut ws)["action"]["env"]["DB"], "old");
+    say(&mut ws, done(&back, true));
+    let seen = until(&hub, &web, "/current/id", back).await;
+    assert_eq!(waits(&seen), ["tag changed", "env:DB changed"]);
+    let seen = hub.json("POST", &format!("/api/projects/{p}/discard"), json!({})).await;
+    assert_eq!((&seen["apps"][0]["config"]["refs"][0]["service"], &seen["apps"][0]["config"]["refs"][0]["broken"]), (&json!("pg"), &json!(false)));
+    // The new password itself is no change of this app, so it cannot be taken back here.
+    assert_eq!(waits(&app(&hub, &web).await), ["env:DB changed"]);
+}
+
+#[tokio::test]
+async fn names_and_slugs() {
+    let hub = Hub::ready().await;
+    let (server, _) = super::deploy::server(&hub).await;
+    let (other, _) = super::deploy::server(&hub).await;
+    let project = async |server: &str, name: &str| hub.call("POST", "/api/projects", json!({ "server_id": server, "name": name })).await;
+    let id = async |res: Response<Body>| read(res).await["id"].as_str().unwrap().to_owned();
+    let new = |p: &str, name: &str| {
+        let path = format!("/api/projects/{p}/apps");
+        let body = json!({ "name": name, "image": "ghcr.io/acme/x", "x": 5, "y": -5, "tag": "v1" });
+        let hub = &hub;
+        async move { hub.call("POST", &path, body).await }
+    };
+    let (ab, a) = (id(project(&server, "a-b").await).await, id(project(&server, "a").await).await);
+    let first = read(new(&ab, "c").await).await;
+    assert_eq!((&first["slug"], &first["x"], &first["y"], &first["config"]["tag"]), (&json!("a-b-c"), &json!(5), &json!(-5), &json!("v1")));
+    assert_eq!(code(new(&a, "b-c").await).await, "name_taken", "the deployer would mix them up");
+    assert_eq!(count(&hub, "SELECT count(*) FROM services"), 1, "nothing of a refused app stays");
+    let far = id(project(&other, "a").await).await;
+    assert_eq!(new(&far, "b-c").await.status(), 200, "another server");
+
+    assert_eq!(code(project(&server, "a").await).await, "name_taken");
+    for bad in ["", "A", "a b", "-a", "a;reboot", &"a".repeat(21), "shared."] {
+        assert_eq!(code(project(&server, bad).await).await, "invalid_name", "{bad}");
+    }
+    let (bare, _) = hub.enroll().await;
+    assert_eq!(code(project(&bare, "x").await).await, "no_deployer");
+    assert_eq!(project("999", "x").await.status(), 404);
+
+    // Apps and external services share their names.
+    let externals = format!("/api/projects/{ab}/externals");
+    for (name, expected) in [("c", "name_taken"), ("shared", "invalid_name"), ("../x", "invalid_name")] {
+        assert_eq!(code(hub.call("POST", &externals, json!({ "name": name, "icon": "redis" })).await).await, expected);
+        assert_eq!(code(new(&ab, name).await).await, expected);
+    }
+    assert_eq!(code(new(&ab, &"x".repeat(37)).await).await, "invalid_name", "too long together");
+    assert_eq!(code(hub.call("POST", &externals, json!({ "name": "d", "icon": "<svg>" })).await).await, "invalid_icon");
+    assert_eq!(code(hub.call("POST", &externals, json!({ "name": "d", "icon": "redis", "container": "a\nb" })).await).await, "invalid_container");
+    assert_eq!(code(hub.call("POST", &externals, json!({ "name": "d", "icon": "redis", "x": 20_001 })).await).await, "invalid_place");
+    assert_eq!(hub.call("POST", &externals, json!({ "name": "d", "icon": "redis", "x": 1.5 })).await.status(), 400);
+
+    // New titles change no slug, and the old slug stays taken.
+    let c = first["id"].as_str().unwrap();
+    hub.json("PATCH", &format!("/api/projects/{ab}"), json!({ "name": "new" })).await;
+    let seen = hub.json("PATCH", &format!("/api/deploy/apps/{c}"), json!({ "name": "web" })).await;
+    assert_eq!((&seen["name"], &seen["slug"]), (&json!("web"), &json!("a-b-c")));
+    let again = id(project(&server, "a-b").await).await;
+    assert_eq!(code(new(&again, "c").await).await, "name_taken");
+    for body in [json!({ "name": "shared" }), json!({ "name": 5 }), json!({ "image": "shop" }), json!({ "tag": "a b" })] {
+        assert_eq!(hub.call("PATCH", &format!("/api/deploy/apps/{c}"), body.clone()).await.status(), 400, "{body}");
+    }
+
+    // A project goes when its apps are gone, with its external services.
+    let path = format!("/api/projects/{ab}");
+    hub.json("POST", &externals, json!({ "name": "d", "icon": "redis" })).await;
+    assert_eq!(code(hub.call("DELETE", &path, json!({ "name": "a-b" })).await).await, "wrong_name");
+    assert_eq!(code(hub.call("DELETE", &path, json!({ "name": "new" })).await).await, "has_apps");
+    assert_eq!(hub.call("DELETE", &format!("/api/deploy/apps/{c}"), json!({ "name": "web" })).await.status(), 204);
+    assert_eq!(hub.call("DELETE", &path, json!({ "name": "new" })).await.status(), 204);
+    assert_eq!(count(&hub, "SELECT (SELECT count(*) FROM externals) + (SELECT count(*) FROM services)"), 1, "only the app of the other server");
+}
+
+#[tokio::test]
+async fn who_is_used_stays_and_keeps_its_users() {
+    let hub = Hub::ready().await;
+    let (server, _, p) = project(&hub).await;
+    let (web, api) = (app_on(&hub, &server, "web").await, app_on(&hub, &server, "api").await);
+    let db = external(&hub, &p, "postgres", json!({ "URL": "x" })).await;
+    set_env(&hub, &web, json!({ "A": "x${postgres.URL}", "API": "${api.HOST}", "ME": "${web.HOST}" })).await;
+    hub.json("PUT", &format!("/api/projects/{p}/shared"), json!({ "set": { "B": "${postgres.URL}" } })).await;
+    let refused = read(hub.call("DELETE", &format!("/api/projects/externals/{db}"), Value::Null).await).await;
+    assert_eq!(refused["error"]["code"], "in_use");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("shared, web"), "{refused}");
+    assert_eq!(code(hub.call("DELETE", &format!("/api/deploy/apps/{api}"), json!({ "name": "api" })).await).await, "in_use");
+
+    // A new name goes into every reference, and only there.
+    let seen = hub.json("PATCH", &format!("/api/deploy/apps/{api}"), json!({ "name": "backend" })).await;
+    assert_eq!(seen["slug"], "p-api");
+    hub.json("PATCH", &format!("/api/projects/externals/{db}"), json!({ "name": "pg", "icon": "other" })).await;
+    let seen = read_project(&hub, &p).await;
+    let refs = |of: &Value| of.as_array().unwrap().iter().map(|r| format!("{}.{} {}", r["service"], r["target"], r["broken"]).replace('"', "")).collect::<Vec<_>>();
+    let web_now = seen["apps"].as_array().unwrap().iter().find(|a| a["id"] == web).unwrap();
+    assert_eq!(refs(&web_now["config"]["refs"]), ["pg.URL false", "backend.HOST false", "web.HOST false"]);
+    assert_eq!(refs(&seen["shared"]["refs"]), ["pg.URL false"]);
+    assert_eq!(code(hub.call("PATCH", &format!("/api/projects/externals/{db}"), json!({ "name": "web" })).await).await, "name_taken");
+    assert_eq!(hub.call("PATCH", &format!("/api/projects/externals/{db}"), json!({ "status": "running" })).await.status(), 400);
+
+    // A missing variable is shown, and the line stays.
+    hub.json("PUT", &format!("/api/projects/externals/{db}/env"), json!({ "remove": ["URL"] })).await;
+    let seen = app(&hub, &web).await;
+    let broken = &seen["config"]["refs"][0];
+    assert_eq!((&broken["broken"], &broken["service_id"], seen["uses"].as_array().unwrap().len()), (&json!(true), &Value::Null, 2));
+
+    // Nothing uses them any more. An app may always go when only it uses itself.
+    hub.json("PUT", &format!("/api/deploy/apps/{web}/env"), json!({ "remove": ["A", "API"] })).await;
+    hub.json("PUT", &format!("/api/projects/{p}/shared"), json!({ "remove": ["B"] })).await;
+    assert_eq!(hub.call("DELETE", &format!("/api/projects/externals/{db}"), Value::Null).await.status(), 204);
+    for (id, name) in [(&api, "backend"), (&web, "web")] {
+        assert_eq!(hub.call("DELETE", &format!("/api/deploy/apps/{id}"), json!({ "name": name })).await.status(), 204);
+    }
+}
+
+#[tokio::test]
+async fn foreign_projects_look_like_missing_ones() {
+    let hub = Hub::ready().await;
+    let (mine, _, _) = project(&hub).await;
+    let (_, _, other_project) = {
+        let (server, token) = super::deploy::server(&hub).await;
+        let p = project_on(&hub, &server).await;
+        (server, token, p)
+    };
+    let other_db = external(&hub, &other_project, "postgres", json!({ "A": "1" })).await;
+    let my_project = project_on(&hub, &mine).await;
+    let (_, viewer) = hub.join("viewer", "viewer", &[], &[&mine]).await;
+    assert_eq!(ids(&viewer.json("GET", "/api/projects", Value::Null).await), [my_project.as_str()]);
+    assert_eq!(ids(&hub.json("GET", "/api/projects", Value::Null).await).len(), 2);
+    let hidden = viewer.call("GET", &format!("/api/projects/{other_project}"), Value::Null).await;
+    assert_eq!(hidden.status(), 404);
+    assert_eq!(read(hidden).await, read(viewer.call("GET", "/api/projects/999", Value::Null).await).await);
+
+    for (method, path) in ADMINS.iter().filter(|(_, p)| p.contains("{project}") || p.contains("{external}")) {
+        let body = match *path {
+            p if p.ends_with("/apps") => json!({ "name": "x", "image": "ghcr.io/acme/x" }),
+            p if p.ends_with("/externals") => json!({ "name": "x", "icon": "redis" }),
+            p if p.ends_with("/layout") => json!({ "services": [] }),
+            p if p.ends_with("/apply") || p.ends_with("/discard") => json!({}),
+            p if p.ends_with("/env") || p.ends_with("/shared") => json!({ "set": { "A": "1" } }),
+            _ => json!({ "name": "x" }),
+        };
+        for id in ["999", "x"] {
+            let res = hub.call(method, &path.replace("{project}", id).replace("{external}", id), body.clone()).await;
+            assert_eq!(res.status(), 404, "{method} {path} {id}");
+        }
+    }
+    // A service of another project cannot be moved from here, nor is an app an external service.
+    let moved = hub.call("PATCH", &format!("/api/projects/{my_project}/layout"), json!({ "services": [{ "id": other_db, "x": 9, "y": 9 }] })).await;
+    assert_eq!(moved.status(), 404);
+    assert_eq!(read_project(&hub, &other_project).await["externals"][0]["x"], 0);
+    for place in [json!({ "id": other_db, "x": 20_001, "y": 0 }), json!({ "id": other_db, "x": 0, "y": 0.5 }), json!({ "id": other_db, "x": 0 })] {
+        assert_eq!(hub.call("PATCH", &format!("/api/projects/{other_project}/layout"), json!({ "services": [place] })).await.status(), 400);
+    }
+    let shop = app_on(&hub, &mine, "shop").await;
+    assert_eq!(hub.call("DELETE", &format!("/api/projects/externals/{shop}"), Value::Null).await.status(), 404);
+    // A reference never leaves its project, whatever it names.
+    let seen = set_env(&hub, &shop, json!({ "A": "${postgres.A}" })).await;
+    assert_eq!((&seen["config"]["refs"][0]["broken"], &seen["uses"]), (&json!(true), &json!([])));
+}
+
+#[tokio::test]
+async fn an_external_service_is_only_watched() {
+    let hub = Hub::ready().await;
+    let (server, agent) = hub.enroll().await;
+    hub.json("POST", &format!("/api/servers/{server}/deployer"), Value::Null).await;
+    let p = project_on(&hub, &server).await;
+    let start = now();
+    let add = async |name: &str, container: Value| hub.json("POST", &format!("/api/projects/{p}/externals"), json!({ "name": name, "icon": "postgres", "container": container })).await;
+    assert_eq!(add("a", json!("postgres")).await["status"], "unknown", "no report yet");
+    hub.at(start, &agent, &sample(1.0, 1, 1)).await;
+    let state = async |name: &str| read_project(&hub, &p).await["externals"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap()["status"].as_str().unwrap().to_owned();
+    assert_eq!(state("a").await, "running");
+    assert_eq!(add("b", json!("web")).await["status"], "running", "Coolify names the container anew, the app stays");
+    assert_eq!(add("c", json!("gone")).await["status"], "down");
+    assert_eq!(add("d", json!(" ")).await["container"], Value::Null);
+    assert_eq!(state("d").await, "unknown");
+
+    let mut events = hub.app.events.subscribe();
+    let mut changes = || {
+        let mut found = 0;
+        while let Ok(event) = events.try_recv() {
+            found += usize::from(matches!(event, live::Event::Project { .. }));
+        }
+        found
+    };
+    hub.at(start + 10, &agent, &sample(1.0, 1, 1)).await;
+    assert_eq!(changes(), 0, "the same as before");
+    let mut report = sample(1.0, 1, 1);
+    report.groups.retain(|g| g.name != "postgres");
+    hub.at(start + 20, &agent, &report).await;
+    assert_eq!(changes(), 1);
+    assert_eq!(state("a").await, "down");
+    hub.clock(start + 1000);
+    assert_eq!(state("b").await, "unknown", "a silent server says nothing about its containers");
+    assert_eq!(hub.json("GET", "/api/projects", Value::Null).await[0]["services"][0]["status"], "unknown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_deploy_keeps_its_config() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token, p) = project(&hub).await;
+    let web = app_on(&hub, &server, "web").await;
+    set_env(&hub, &web, json!({ "A": "1" })).await;
+    let mut ws = connect(addr, &token);
+    let job = ask(&hub, &web, json!({ "tag": "v1" })).await;
+    hear(&mut ws);
+    crate::deploy::tick(&hub.app, now() + 31 * 60).unwrap();
+    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-web", "status": "running", "job": job.parse::<i64>().unwrap() }] }));
+    let seen = until(&hub, &web, "/current/id", job).await;
+    assert!(waits(&seen).is_empty(), "{seen}");
+    assert_eq!(waits(&set_env(&hub, &web, json!({ "A": "2" })).await), ["env:A changed"]);
+    hub.json("POST", &format!("/api/projects/{p}/discard"), json!({})).await;
+    assert!(waits(&app(&hub, &web).await).is_empty());
+    deployed(&hub, &mut ws, &web, "v2").await;
+    assert_eq!(count(&hub, "SELECT count(*) FROM deploys WHERE spec IS NOT NULL"), 1, "now nobody needs it");
+}
