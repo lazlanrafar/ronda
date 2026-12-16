@@ -1,1 +1,220 @@
-fn main() {}
+//! The hub: takes reports from agents, keeps history, serves the web app and sends alerts.
+mod api;
+mod auth;
+mod db;
+mod monitor;
+mod notify;
+#[cfg(test)]
+mod tests;
+
+use api::ApiError;
+use rusqlite::Connection;
+use std::{
+    env,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
+    process::ExitCode,
+    sync::{Arc, Mutex, MutexGuard},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{broadcast, watch, Semaphore};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub struct Config {
+    pub listen: SocketAddr,
+    pub data_dir: PathBuf,
+    /// Scheme and host without a trailing slash; empty when not set.
+    pub public_url: String,
+    pub agent_dir: Option<PathBuf>,
+}
+
+pub struct App {
+    pub config: Config,
+    // shortcut: one connection for everything, add a reader pool when history queries hold up reports.
+    db: Mutex<Connection>,
+    pub events: broadcast::Sender<Arc<str>>,
+    pub stopping: watch::Sender<bool>,
+    pub limiter: Mutex<auth::Limiter>,
+    pub hashing: Semaphore,
+    pub setup_code: String,
+    pub started: i64,
+    pub telegram_api: String,
+}
+
+pub type Shared = Arc<App>;
+
+impl App {
+    pub fn new(config: Config, started: i64) -> Result<Shared, Box<dyn std::error::Error>> {
+        Ok(Arc::new(App {
+            db: Mutex::new(db::open(&config.data_dir)?),
+            config,
+            events: broadcast::channel(256).0,
+            stopping: watch::channel(false).0,
+            limiter: Mutex::default(),
+            hashing: Semaphore::new(1),
+            setup_code: auth::random_hex(8),
+            started,
+            telegram_api: "https://api.telegram.org".into(),
+        }))
+    }
+
+    pub fn conn(&self) -> MutexGuard<'_, Connection> {
+        lock(&self.db)
+    }
+
+    /// Runs database or other slow work off the async threads.
+    pub async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&App) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let app = self.clone();
+        tokio::task::spawn_blocking(move || f(&app)).await.map_err(|e| ApiError::internal("blocking task", e))?
+    }
+
+    pub fn publish(&self, summary: &monitor::Summary) {
+        if let Ok(json) = serde_json::to_string(summary) {
+            // An error only means that no browser is listening.
+            let _ = self.events.send(json.into());
+        }
+    }
+}
+
+/// A panic while the lock was held rolled its transaction back, so the value is still good.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The URL ends up in a shell command, so only plain scheme, host and port are allowed.
+fn public_url(value: &str) -> Result<String, String> {
+    let url = value.trim().trim_end_matches('/').to_ascii_lowercase();
+    let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    match host {
+        _ if url.is_empty() => Ok(url),
+        Some(h) if !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)) => Ok(url),
+        _ => Err("RONDA_PUBLIC_URL must look like https://ronda.example.com, without a path".into()),
+    }
+}
+
+fn config() -> Result<Config, String> {
+    let var = |name: &str| env::var(name).ok().filter(|v| !v.is_empty());
+    Ok(Config {
+        listen: var("RONDA_LISTEN")
+            .unwrap_or_else(|| "0.0.0.0:8090".into())
+            .parse()
+            .map_err(|_| "RONDA_LISTEN must look like 0.0.0.0:8090")?,
+        data_dir: var("RONDA_DATA_DIR").unwrap_or_else(|| "./data".into()).into(),
+        public_url: public_url(&var("RONDA_PUBLIC_URL").unwrap_or_default())?,
+        agent_dir: var("RONDA_AGENT_DIR").map(Into::into),
+    })
+}
+
+fn main() -> ExitCode {
+    let arg = env::args().nth(1);
+    let result = match arg.as_deref() {
+        None => serve(),
+        Some("--version" | "-V") => {
+            println!("ronda-hub {VERSION}");
+            Ok(())
+        }
+        Some("healthcheck") => healthcheck(),
+        Some("reset-password") => reset_password(),
+        Some(_) => Err("usage: ronda-hub [healthcheck | reset-password | --version]".into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ronda-hub: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
+    let mut addr = config()?.listen;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() });
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(3))).proxy(None).build().into();
+    agent.get(format!("http://{addr}/healthz")).call()?;
+    Ok(())
+}
+
+fn reset_password() -> Result<(), Box<dyn std::error::Error>> {
+    let mut conn = db::open(&config()?.data_dir)?;
+    eprintln!("Type the new password (at least {} characters) and press Enter:", auth::MIN_PASSWORD);
+    let mut password = String::new();
+    std::io::stdin().read_line(&mut password)?;
+    auth::reset_password(&mut conn, password.trim_end_matches(['\r', '\n'])).map_err(|e| e.message)?;
+    eprintln!("The password is changed, two-factor login is off and every session is logged out.");
+    Ok(())
+}
+
+fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let app = App::new(config()?, now())?;
+    if app.conn().query_row("SELECT count(*) FROM admin", [], |r| r.get::<_, i64>(0))? == 0 {
+        println!("Setup code: {}", app.setup_code);
+    }
+    if app.config.public_url.is_empty() {
+        eprintln!("RONDA_PUBLIC_URL is not set: servers cannot be added until it is.");
+    }
+    spawn_background(&app)?;
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(16).enable_all().build()?.block_on(async {
+        let listener = tokio::net::TcpListener::bind(app.config.listen).await?;
+        println!("ronda-hub {VERSION} listens on {}", listener.local_addr()?);
+        let mut stopping = app.stopping.subscribe();
+        let server = axum::serve(listener, api::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(async move {
+                let _ = stopping.wait_for(|s| *s).await;
+            });
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let shutdown = async {
+            tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+            // Ends the event streams too. A connection that is still busy after 5 seconds is cut.
+            app.stopping.send_replace(true);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+        tokio::select! { r = async { server.await } => r, () = shutdown => Ok(()) }
+    })?;
+    Ok(())
+}
+
+/// Plain threads: both do blocking work, and a slow Telegram must not delay the offline check.
+fn spawn_background(app: &Shared) -> std::io::Result<()> {
+    const TICK: Duration = Duration::from_secs(5);
+    let log = |what: &str, r: Result<(), ApiError>| {
+        if let Err(e) = r {
+            eprintln!("{what}: {}", e.message);
+        }
+    };
+    let ticker = app.clone();
+    thread::Builder::new().name("ticker".into()).spawn(move || {
+        let mut maintained = 0;
+        loop {
+            log("offline check", monitor::check_offline(&ticker, now()));
+            if (now() - maintained).abs() >= 600 {
+                maintained = now();
+                log("rollup", db::maintain(&ticker.db, now()).map_err(Into::into));
+            }
+            thread::sleep(TICK);
+        }
+    })?;
+    let sender = app.clone();
+    thread::Builder::new().name("sender".into()).spawn(move || {
+        let mut pinged = 0;
+        loop {
+            log("telegram", notify::drain_outbox(&sender, now()));
+            if (now() - pinged).abs() >= 60 {
+                pinged = now();
+                log("ping", notify::ping(&sender));
+            }
+            thread::sleep(TICK);
+        }
+    })?;
+    Ok(())
+}

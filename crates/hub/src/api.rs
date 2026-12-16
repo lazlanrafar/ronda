@@ -1,0 +1,559 @@
+//! Routes, errors and request rules. The contract is docs/contract.md.
+use crate::{auth, db, monitor, notify, now, App, Shared, VERSION};
+use axum::{
+    body::to_bytes,
+    extract::{FromRequest, Path, Query, Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
+    middleware::{self, Next},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{get, patch, post},
+    Extension, Json, Router,
+};
+use futures_util::stream::{self, Stream};
+use rusqlite::params;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{collections::VecDeque, convert::Infallible, fmt::Display, sync::Arc, time::Duration};
+use tokio::sync::broadcast::error::RecvError;
+
+// ---- errors
+
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self { status, code, message: message.into() }
+    }
+    pub fn bad(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, message)
+    }
+    pub fn unauthorized(code: &'static str, message: &str) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, code, message)
+    }
+    pub fn conflict(code: &'static str, message: &str) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+    pub fn not_found(message: &str) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", message)
+    }
+    pub fn too_large(message: &str) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", message)
+    }
+    pub fn internal(what: &str, e: impl Display) -> Self {
+        eprintln!("{what}: {e}");
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "The hub could not finish this request. Look at the hub log.")
+    }
+    pub fn counts_as_failed_attempt(&self) -> bool {
+        self.status == StatusCode::UNAUTHORIZED && self.code != "totp_required"
+    }
+}
+
+impl From<rusqlite::Error> for ApiError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::internal("database", e)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = serde_json::json!({ "error": { "code": self.code, "message": self.message } });
+        (self.status, Json(body)).into_response()
+    }
+}
+
+// ---- request rules
+
+async fn read_body(req: Request, limit: usize, too_large: &str) -> Result<axum::body::Bytes, ApiError> {
+    tokio::time::timeout(Duration::from_secs(30), to_bytes(req.into_body(), limit))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "timeout", "The request body took too long."))?
+        // The only other failure is a connection that broke, and nobody reads that answer.
+        .map_err(|_| ApiError::too_large(too_large))
+}
+
+/// A JSON body of at most 64 KB.
+pub struct Body<T>(pub T);
+
+impl<T: DeserializeOwned> FromRequest<Shared> for Body<T> {
+    type Rejection = ApiError;
+    async fn from_request(req: Request, _: &Shared) -> Result<Self, ApiError> {
+        let bytes = read_body(req, 64 * 1024, "The request is larger than 64 KB.").await?;
+        serde_json::from_slice(&bytes).map(Body).map_err(|e| ApiError::bad("invalid_body", format!("The request body is not valid: {e}.")))
+    }
+}
+
+/// A foreign page cannot send JSON or a custom header without a preflight, which the hub never answers.
+async fn csrf(State(app): State<Shared>, req: Request, next: Next) -> Response {
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        let h = req.headers();
+        let text = |name: HeaderName| h.get(name).and_then(|v| v.to_str().ok());
+        let json = text(header::CONTENT_TYPE)
+            .is_some_and(|v| v.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/json"));
+        if !json && !h.contains_key("x-ronda") {
+            return ApiError::new(StatusCode::FORBIDDEN, "csrf", "Send Content-Type: application/json or an X-Ronda header.").into_response();
+        }
+        if h.contains_key(header::ORIGIN) {
+            let origin = text(header::ORIGIN).unwrap_or_default();
+            let public = app.config.public_url.as_str();
+            let same = if public.is_empty() {
+                let host = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"));
+                host.is_some() && host == text(header::HOST)
+            } else {
+                // Browsers leave the default port out.
+                let port = if public.starts_with("https://") { ":443" } else { ":80" };
+                origin == public.strip_suffix(port).unwrap_or(public)
+            };
+            if !same {
+                return ApiError::new(StatusCode::FORBIDDEN, "wrong_origin", "Open Ronda at the address in RONDA_PUBLIC_URL.").into_response();
+            }
+        }
+    }
+    let mut res = next.run(req).await;
+    res.headers_mut().entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    res
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    for (name, value) in [
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; \
+             object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        res.headers_mut().insert(name, HeaderValue::from_static(value));
+    }
+    res
+}
+
+// ---- router
+
+pub fn router(app: Shared) -> Router {
+    let private = Router::new()
+        .route("/api/logout", post(auth::logout))
+        .route("/api/totp/start", post(auth::totp_start))
+        .route("/api/totp/enable", post(auth::totp_enable))
+        .route("/api/totp/disable", post(auth::totp_disable))
+        .route("/api/servers", get(list_servers).post(create_server))
+        .route("/api/servers/{id}", patch(update_server).get(get_server).delete(delete_server))
+        .route("/api/servers/{id}/rotate", post(rotate_token))
+        .route("/api/servers/{id}/history", get(history))
+        .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/settings/test-telegram", post(test_telegram))
+        .route("/api/events", get(events))
+        .route_layer(middleware::from_fn_with_state(app.clone(), auth::require_session));
+    let browser = Router::new()
+        .route("/api/me", get(auth::me))
+        .route("/api/setup", post(auth::setup))
+        .route("/api/login", post(auth::login))
+        .merge(private)
+        .route_layer(middleware::from_fn_with_state(app.clone(), csrf));
+    Router::new()
+        .merge(browser)
+        .route("/api/agent/report", post(report))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/install.sh", get(|| async {
+            ([(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")], include_str!(concat!(env!("OUT_DIR"), "/agent.sh")))
+        }))
+        .route("/download/{file}", get(download))
+        .fallback(web)
+        .method_not_allowed_fallback(|| async {
+            ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "This path does not take that method.")
+        })
+        .layer(middleware::from_fn(security_headers))
+        .with_state(app)
+}
+
+// ---- public
+
+#[derive(rust_embed::RustEmbed)]
+#[folder = "../../web/dist"]
+struct Web;
+
+async fn web(method: Method, uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    if path == "api" || path.starts_with("api/") {
+        return ApiError::not_found("This API path does not exist.").into_response();
+    }
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "This path takes only GET.").into_response();
+    }
+    let (file, cache) = match Web::get(path) {
+        // Vite puts a hash of the content in every name below assets/.
+        Some(file) if path.starts_with("assets/") => (Some(file), "public, max-age=31536000, immutable"),
+        Some(file) => (Some(file), "no-cache"),
+        None => (Web::get("index.html"), "no-cache"),
+    };
+    let Some(file) = file else { return ApiError::not_found("The web app is not part of this build.").into_response() };
+    let mime = match file.metadata.mimetype() {
+        m if m.starts_with("text/") => format!("{m}; charset=utf-8"),
+        m => m.to_owned(),
+    };
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, cache.into())], file.data).into_response()
+}
+
+async fn download(State(app): State<Shared>, Path(file): Path<String>) -> Response {
+    const FILES: [&str; 4] = [
+        "ronda-agent-linux-amd64",
+        "ronda-agent-linux-arm64",
+        "ronda-agent-linux-amd64.sha256",
+        "ronda-agent-linux-arm64.sha256",
+    ];
+    if !FILES.contains(&file.as_str()) {
+        return ApiError::not_found("This download does not exist. The agent runs on Linux, amd64 and arm64.").into_response();
+    }
+    if let Some(dir) = app.config.agent_dir.clone() {
+        let path = dir.join(&file);
+        let bytes = app.blocking(move |_| Ok(std::fs::read(path).ok())).await;
+        if let Ok(Some(bytes)) = bytes {
+            return ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response();
+        }
+    }
+    let url = format!("{}/releases/download/v{VERSION}/{file}", env!("CARGO_PKG_REPOSITORY"));
+    (StatusCode::FOUND, [(header::LOCATION, url)]).into_response()
+}
+
+async fn report(State(app): State<Shared>, req: Request) -> Result<StatusCode, ApiError> {
+    let hash = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(auth::sha256)
+        .ok_or_else(|| ApiError::unauthorized("invalid_token", "Send the agent token as a Bearer token."))?;
+    // Before the body is read, so strangers cannot make the hub inflate anything.
+    app.blocking(move |app| monitor::server_by_token(&app.conn(), &hash).map(drop)).await?;
+    if req.headers().get(header::CONTENT_ENCODING).is_none_or(|v| v != "gzip") {
+        return Err(ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "gzip_required", "Send the report with Content-Encoding: gzip."));
+    }
+    let body = read_body(req, 1024 * 1024, "The report is larger than 1 MB.").await?;
+    app.blocking(move |app| monitor::ingest(app, &hash, monitor::inflate(&body)?, now())).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- servers
+
+fn parse_id(id: &str) -> Result<i64, ApiError> {
+    id.parse().map_err(|_| ApiError::not_found("This server does not exist."))
+}
+
+fn clean_name(name: &str) -> Result<String, ApiError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.contains(char::is_control) {
+        return Err(ApiError::bad("invalid_name", "Use a name of 1 to 64 characters."));
+    }
+    Ok(name.into())
+}
+
+#[derive(Serialize)]
+struct Enrolled {
+    server: monitor::Summary,
+    install_command: String,
+}
+
+/// A new token and the command that holds it. The server's name must never be part of the command.
+fn enroll_command(app: &App) -> Result<(String, String), ApiError> {
+    let url = &app.config.public_url;
+    if url.is_empty() {
+        return Err(ApiError::conflict(
+            "public_url_missing",
+            "Set RONDA_PUBLIC_URL on the hub, for example https://ronda.example.com, and restart it.",
+        ));
+    }
+    let token = format!("rnd_{}", auth::random_hex(32));
+    let command = format!("curl -fsSL {url}/install.sh | sudo sh -s -- --hub {url} --token {token}");
+    Ok((token, command))
+}
+
+async fn list_servers(State(app): State<Shared>) -> Result<Json<Vec<monitor::Summary>>, ApiError> {
+    app.blocking(|app| {
+        let conn = app.conn();
+        let servers = monitor::servers(&conn)?;
+        Ok(Json(servers.into_iter().map(|s| monitor::load_summary(&conn, s)).collect::<Result<_, _>>()?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct NewServer {
+    name: String,
+}
+
+async fn create_server(State(app): State<Shared>, Body(body): Body<NewServer>) -> Result<Json<Enrolled>, ApiError> {
+    app.blocking(move |app| {
+        let name = clean_name(&body.name)?;
+        let (token, install_command) = enroll_command(app)?;
+        let conn = app.conn();
+        conn.execute("INSERT INTO servers (name, token_hash, created_at) VALUES (?, ?, ?)", params![name, auth::sha256(&token), now()])?;
+        let server = monitor::load_summary(&conn, monitor::server(&conn, conn.last_insert_rowid())?)?;
+        Ok(Json(Enrolled { server, install_command }))
+    })
+    .await
+}
+
+async fn get_server(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = parse_id(&id)?;
+    app.blocking(move |app| {
+        let conn = app.conn();
+        let server = monitor::server(&conn, id)?;
+        let report = monitor::latest_report(&conn, id)?;
+        let disk_usage = monitor::latest_disk_usage(&conn, id)?;
+        let server = monitor::summary(&conn, server, report.as_ref())?;
+        Ok(Json(serde_json::json!({ "server": server, "report": report, "disk_usage": disk_usage })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ServerPatch {
+    name: Option<String>,
+    thresholds: Option<monitor::Thresholds>,
+}
+
+async fn update_server(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Body(body): Body<ServerPatch>,
+) -> Result<Json<monitor::Summary>, ApiError> {
+    let id = parse_id(&id)?;
+    app.blocking(move |app| {
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let mut server = monitor::server(&tx, id)?;
+        if let Some(name) = &body.name {
+            server.name = clean_name(name)?;
+        }
+        let report = monitor::latest_report(&tx, id)?;
+        if let Some(t) = body.thresholds {
+            if ![t.cpu, t.mem, t.disk].iter().all(|p| (1.0..=100.0).contains(p)) || !(30..=86_400).contains(&t.offline_secs) {
+                return Err(ApiError::bad(
+                    "invalid_thresholds",
+                    "Use 1 to 100 for cpu, mem and disk, and 30 to 86400 seconds for offline_secs.",
+                ));
+            }
+            server.thresholds = t;
+            if let Some(report) = &report {
+                monitor::evaluate(&tx, &server, report, now(), 0.0)?;
+            }
+        }
+        let t = &server.thresholds;
+        tx.execute(
+            "UPDATE servers SET name = ?, cpu_limit = ?, mem_limit = ?, disk_limit = ?, offline_secs = ? WHERE id = ?",
+            params![server.name, t.cpu, t.mem, t.disk, t.offline_secs, id],
+        )?;
+        let summary = monitor::summary(&tx, server, report.as_ref())?;
+        tx.commit()?;
+        app.publish(&summary);
+        Ok(Json(summary))
+    })
+    .await
+}
+
+async fn delete_server(State(app): State<Shared>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    let id = parse_id(&id)?;
+    app.blocking(move |app| {
+        let conn = app.conn();
+        monitor::server(&conn, id)?;
+        conn.execute("DELETE FROM servers WHERE id = ?", [id])?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+async fn rotate_token(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Enrolled>, ApiError> {
+    let id = parse_id(&id)?;
+    app.blocking(move |app| {
+        let (token, install_command) = enroll_command(app)?;
+        let conn = app.conn();
+        let server = monitor::server(&conn, id)?;
+        conn.execute("UPDATE servers SET token_hash = ? WHERE id = ?", params![auth::sha256(&token), id])?;
+        Ok(Json(Enrolled { server: monitor::load_summary(&conn, server)?, install_command }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    range: String,
+    group: Option<String>,
+}
+
+/// cpu, mem and disk are percentages, rx and tx bytes per second.
+#[derive(Serialize)]
+struct Point {
+    t: i64,
+    cpu: f64,
+    mem: f64,
+    disk: f64,
+    rx: f64,
+    tx: f64,
+}
+
+#[derive(Serialize)]
+struct GroupPoint {
+    t: i64,
+    cpu: f64,
+    mem_bytes: i64,
+}
+
+async fn history(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    query: Result<Query<HistoryQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    let bad_range = || ApiError::bad("invalid_range", "Use a range of 1h, 24h, 7d or 30d.");
+    let Query(q) = query.map_err(|_| bad_range())?;
+    // The bucket keeps raw ranges at about 400 points.
+    let (range, suffix, bucket) = match q.range.as_str() {
+        "1h" => (db::HOUR, "", 9),
+        "24h" => (db::DAY, "", 216),
+        "7d" => (7 * db::DAY, "_hourly", db::HOUR),
+        "30d" => (30 * db::DAY, "_hourly", db::HOUR),
+        _ => return Err(bad_range()),
+    };
+    app.blocking(move |app| {
+        let conn = app.conn();
+        monitor::server(&conn, id)?;
+        let from = now() - range;
+        let Some(group) = q.group else {
+            let points: Vec<Point> = conn
+                .prepare_cached(&format!(
+                    "SELECT min(t), avg(cpu), avg(mem), avg(disk), avg(rx), avg(tx) FROM samples{suffix}
+                     WHERE server_id = ? AND t >= ? GROUP BY t / ? ORDER BY 1"
+                ))?
+                .query_map(params![id, from, bucket], |r| {
+                    Ok(Point { t: r.get(0)?, cpu: r.get(1)?, mem: r.get(2)?, disk: r.get(3)?, rx: r.get(4)?, tx: r.get(5)? })
+                })?
+                .collect::<Result<_, _>>()?;
+            return Ok(Json(points).into_response());
+        };
+        let points: Vec<GroupPoint> = conn
+            .prepare_cached(&format!(
+                "SELECT min(t), avg(cpu), avg(mem) FROM group_samples{suffix}
+                 WHERE group_id = (SELECT id FROM groups WHERE server_id = ? AND name = ?) AND t >= ? GROUP BY t / ? ORDER BY 1"
+            ))?
+            .query_map(params![id, group, from, bucket], |r| {
+                Ok(GroupPoint { t: r.get(0)?, cpu: r.get(1)?, mem_bytes: r.get::<_, f64>(2)? as i64 })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Json(points).into_response())
+    })
+    .await
+}
+
+// ---- settings
+
+#[derive(Serialize)]
+struct Settings {
+    telegram_token_set: bool,
+    telegram_chat_id: String,
+    ping_url: String,
+}
+
+fn load_settings(app: &App) -> Result<Json<Settings>, ApiError> {
+    Ok(Json(app.conn().query_row("SELECT telegram_token <> '', telegram_chat_id, ping_url FROM settings", [], |r| {
+        Ok(Settings { telegram_token_set: r.get(0)?, telegram_chat_id: r.get(1)?, ping_url: r.get(2)? })
+    })?))
+}
+
+async fn get_settings(State(app): State<Shared>) -> Result<Json<Settings>, ApiError> {
+    app.blocking(load_settings).await
+}
+
+#[derive(Deserialize)]
+struct NewSettings {
+    telegram_token: Option<String>,
+    telegram_chat_id: String,
+    ping_url: String,
+}
+
+async fn put_settings(State(app): State<Shared>, Body(body): Body<NewSettings>) -> Result<Json<Settings>, ApiError> {
+    let token = body.telegram_token.map(|t| t.trim().to_owned());
+    // The token becomes part of a URL path.
+    let token_ok = |t: &str| t.len() <= 128 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b":_-".contains(&b));
+    if token.as_deref().is_some_and(|t| !token_ok(t)) {
+        return Err(ApiError::bad("invalid_telegram_token", "Copy the whole bot token from BotFather, like 123456:ABC-def."));
+    }
+    let chat_id = body.telegram_chat_id.trim().to_owned();
+    if chat_id.len() > 64 || chat_id.contains(char::is_whitespace) {
+        return Err(ApiError::bad("invalid_chat_id", "Use the numeric chat id or the @name of a channel."));
+    }
+    let ping_url = body.ping_url.trim().to_owned();
+    let url_ok = ping_url.parse::<Uri>().is_ok_and(|u| matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some_and(|h| !h.is_empty()));
+    if !ping_url.is_empty() && (ping_url.len() > 2048 || !url_ok) {
+        return Err(ApiError::bad("invalid_ping_url", "Use a ping URL that starts with http:// or https://."));
+    }
+    app.blocking(move |app| {
+        app.conn().execute(
+            "UPDATE settings SET telegram_token = coalesce(?, telegram_token), telegram_chat_id = ?, ping_url = ?",
+            params![token, chat_id, ping_url],
+        )?;
+        load_settings(app)
+    })
+    .await
+}
+
+async fn test_telegram(State(app): State<Shared>) -> Result<StatusCode, ApiError> {
+    app.blocking(|app| {
+        let Some((token, chat_id)) = notify::telegram_settings(app)? else {
+            return Err(ApiError::conflict("telegram_not_set", "Save a bot token and a chat id first."));
+        };
+        notify::send_telegram(&app.telegram_api, &token, &chat_id, "Ronda: this is a test message.")
+            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "telegram_failed", format!("{e}. Check the bot token and the chat id.")))?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+// ---- events
+
+/// A stream ends on shutdown and within a minute of its session ending; the browser then reconnects.
+async fn events(
+    State(app): State<Shared>,
+    Extension(auth::Session(session)): Extension<auth::Session>,
+) -> (HeaderMap, Sse<impl Stream<Item = Result<Event, Infallible>>>) {
+    let mut rx = app.events.subscribe();
+    let mut stopping = app.stopping.subscribe();
+    let mut recheck = tokio::time::interval(Duration::from_secs(60));
+    recheck.reset();
+    let mut queue: VecDeque<Arc<str>> = VecDeque::new();
+    let next = async move || loop {
+        if let Some(json) = queue.pop_front() {
+            return Some(Ok(Event::default().event("server").data(&*json)));
+        }
+        tokio::select! {
+            event = rx.recv() => match event {
+                Ok(json) => queue.push_back(json),
+                // A slow browser missed updates: send the current state of every server instead.
+                Err(RecvError::Lagged(_)) => {
+                    rx = rx.resubscribe();
+                    let all = app.blocking(|app| {
+                        let conn = app.conn();
+                        let servers = monitor::servers(&conn)?;
+                        servers.into_iter().map(|s| monitor::load_summary(&conn, s)).collect::<Result<Vec<_>, _>>()
+                    }).await.ok()?;
+                    queue.extend(all.iter().filter_map(|s| serde_json::to_string(s).ok()).map(Arc::from));
+                }
+                Err(RecvError::Closed) => return None,
+            },
+            _ = recheck.tick() => if !auth::session_valid(&app, session).await.unwrap_or(false) { return None },
+            () = async { let _ = stopping.wait_for(|s| *s).await; } => return None,
+        }
+    };
+    let stream = stream::unfold(next, |mut next| async move { next().await.map(|event| (event, next)) });
+    // Nginx would otherwise hold events back.
+    let headers = HeaderMap::from_iter([(HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"))]);
+    (headers, Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
