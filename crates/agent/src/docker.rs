@@ -122,6 +122,10 @@ impl Container {
     pub fn meta(&self) -> Meta {
         let name = self.name();
         let label = |k: &str| self.labels.as_ref()?.get(k).filter(|v| !v.is_empty()).cloned();
+        // An app that temuku-deployer runs. Every hub knows this kind, and watches it like an app of Coolify.
+        if let Some(app) = label("temuku.app") {
+            return Meta { kind: GroupKind::Coolify, name, project: Some("Temuku".into()), app: Some(app) };
+        }
         if label("coolify.managed").as_deref() != Some("true") {
             return Meta { kind: GroupKind::Container, name, project: None, app: None };
         }
@@ -155,6 +159,12 @@ mod tests {
 
         let m = meta(r#"{"Id":"a","Names":["/x"],"Labels":{"coolify.managed":"true"}}"#);
         assert_eq!((m.kind, m.app.as_deref()), (GroupKind::Coolify, Some("x")));
+    }
+
+    #[test]
+    fn deployed_apps_keep_their_name_over_versions() {
+        let m = meta(r#"{"Id":"a","Names":["/temuku-shop-12"],"Labels":{"temuku.app":"shop","temuku.job":"12","temuku.managed":"true"}}"#);
+        assert_eq!((m.kind, m.project.as_deref(), m.app.as_deref()), (GroupKind::Coolify, Some("Temuku"), Some("shop")));
     }
 
     #[test]

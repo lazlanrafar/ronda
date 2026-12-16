@@ -1030,13 +1030,26 @@ version = "0.5.0"
 dependencies = [
  "flate2",
  "libc",
- "rustls",
  "serde",
  "serde_json",
+ "temuku-link",
  "temuku-proto",
  "tungstenite",
  "ureq",
- "webpki-roots",
+]
+
+[[package]]
+name = "temuku-deployer"
+version = "0.5.0"
+dependencies = [
+ "data-encoding",
+ "libc",
+ "rustls",
+ "serde",
+ "serde_json",
+ "temuku-link",
+ "temuku-proto",
+ "tungstenite",
 ]
 
 [[package]]
@@ -1049,6 +1062,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hmac",
+ "ring",
  "rusqlite",
  "rust-embed",
  "serde",
@@ -1063,10 +1077,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "temuku-link"
+version = "0.5.0"
+dependencies = [
+ "rustls",
+ "tungstenite",
+ "webpki-roots",
+]
+
+[[package]]
 name = "temuku-proto"
 version = "0.5.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]

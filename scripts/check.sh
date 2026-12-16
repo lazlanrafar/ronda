@@ -5,6 +5,6 @@ cd "$(dirname "$0")/.."
 (cd web && bun install --frozen-lockfile && bun run check && bun test && bun run build)
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-sh -n install/agent.sh && sh -n install/hub.sh
-docker run --rm -v "$PWD/install:/mnt:ro" koalaman/shellcheck:stable agent.sh hub.sh
-echo "all checks passed"
+for f in install/*.sh scripts/*.sh; do sh -n "$f"; done
+docker run --rm -v "$PWD/install:/mnt:ro" koalaman/shellcheck:stable agent.sh hub.sh deployer.sh
+echo "all checks passed (changes to the deployer also need scripts/test-deployer.sh)"

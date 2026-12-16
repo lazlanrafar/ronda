@@ -1,0 +1,43 @@
+mod config;
+mod docker;
+mod job;
+mod live;
+mod login;
+mod logs;
+mod route;
+mod state;
+mod web;
+
+use std::{env, process::ExitCode, sync::Arc};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn start() -> Result<(), String> {
+    let cfg = config::Config::from_env()?;
+    // The mode of every file is set where it is written. A stricter mask would hide the files of an app from it.
+    unsafe { libc::umask(0o022) };
+    state::private_dir(&cfg.state).map_err(|e| format!("{} cannot be used: {e}", cfg.state.display()))?;
+    let hub = live::Outbox::new().map_err(|e| e.to_string())?;
+    let (url, token) = (cfg.hub.clone(), cfg.token.clone());
+    eprintln!("temuku-deployer {VERSION} started for {url}, images: {}", if cfg.images.is_empty() { "none".into() } else { cfg.images.join(", ") });
+    let deployer = Arc::new(job::Deployer::new(cfg, hub));
+    deployer.recover();
+    temuku_link::stay(&url, &token, &live::DOOR, "connection to the hub", |ws, tcp| live::follow(ws, tcp, &deployer))
+}
+
+fn main() -> ExitCode {
+    match env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => println!("temuku-deployer {VERSION}"),
+        Some(_) => {
+            eprintln!("usage: temuku-deployer [--version]");
+            return ExitCode::from(2);
+        }
+        None => {
+            if let Err(e) = start() {
+                eprintln!("temuku-deployer: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}

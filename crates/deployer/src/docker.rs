@@ -1,0 +1,480 @@
+//! The Docker API on its socket, only the calls a deploy needs and only with typed fields.
+//! HTTP/1.0 keeps the answers unchunked. Values in a path passed `check`, so they need no escaping.
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use temuku_proto::deploy::check;
+
+pub const APP: &str = "temuku.app";
+pub const JOB: &str = "temuku.job";
+pub const MANAGED: &str = "temuku.managed";
+const SOCKET: &str = "/var/run/docker.sock";
+const QUICK: Duration = Duration::from_secs(30);
+const MAX_BODY: u64 = 16 << 20;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    /// Docker answered, so this is certain.
+    Refused { status: u16, message: String },
+    /// Nobody knows what happened. Never a reason to remove something.
+    Unreachable(String),
+}
+
+impl Error {
+    pub fn missing(&self) -> bool {
+        matches!(self, Error::Refused { status: 404, .. })
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::Refused { message, .. } => write!(f, "Docker says: {message}"),
+            Error::Unreachable(e) => write!(f, "Docker does not answer ({e})"),
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Unreachable(e.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Docker's own words, short and on one line.
+fn clean(message: &str) -> String {
+    message.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect::<String>().trim().to_string()
+}
+
+struct Answer {
+    status: u16,
+    body: BufReader<UnixStream>,
+}
+
+fn open(method: &str, path: &str, headers: &str, body: Option<Vec<u8>>, timeout: Duration) -> Result<Answer> {
+    let mut s = UnixStream::connect(SOCKET)?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(QUICK))?;
+    let body = body.unwrap_or_default();
+    write!(s, "{method} /v1.44{path} HTTP/1.0\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n", body.len())?;
+    s.write_all(&body)?;
+    let mut body = BufReader::with_capacity(32 * 1024, s);
+    let mut line = String::new();
+    body.by_ref().take(1024).read_line(&mut line)?;
+    let status = line.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| Error::Unreachable("no HTTP answer".into()))?;
+    loop {
+        let mut line = String::new();
+        if body.by_ref().take(64 * 1024).read_line(&mut line)? == 0 || line == "\r\n" {
+            break;
+        }
+    }
+    if status >= 400 {
+        #[derive(Deserialize)]
+        struct Message {
+            message: String,
+        }
+        let mut text = String::new();
+        body.take(64 * 1024).read_to_string(&mut text)?;
+        let message = serde_json::from_str(&text).map_or(text, |m: Message| m.message);
+        return Err(Error::Refused { status, message: clean(&message) });
+    }
+    Ok(Answer { status, body })
+}
+
+fn json<T: DeserializeOwned>(answer: Answer) -> Result<T> {
+    let mut bytes = Vec::new();
+    answer.body.take(MAX_BODY).read_to_end(&mut bytes)?;
+    serde_json::from_slice(&bytes).map_err(|e| Error::Unreachable(format!("an answer that cannot be read: {e}")))
+}
+
+fn get<T: DeserializeOwned>(path: &str) -> Result<T> {
+    json(open("GET", path, "", None, QUICK)?)
+}
+
+fn send(method: &str, path: &str, body: Option<Vec<u8>>, timeout: Duration) -> Result<u16> {
+    Ok(open(method, path, "", body, timeout)?.status)
+}
+
+fn bytes(body: &impl Serialize) -> Result<Vec<u8>> {
+    serde_json::to_vec(body).map_err(|e| Error::Unreachable(e.to_string()))
+}
+
+// ---- images
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Info {
+    pub docker_root_dir: PathBuf,
+}
+
+pub fn info() -> Result<Info> {
+    get("/info")
+}
+
+/// Asks the registry which digest a tag has now. Nothing is downloaded.
+pub fn resolve(image: &str, tag: &str, login: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Distribution {
+        descriptor: Descriptor,
+    }
+    #[derive(Deserialize)]
+    struct Descriptor {
+        digest: String,
+    }
+    let found: Distribution = json(open("GET", &format!("/distribution/{image}:{tag}/json"), &auth(login), None, Duration::from_secs(60))?)?;
+    let digest = found.descriptor.digest;
+    if check::digest(&digest) { Ok(digest) } else { Err(Error::Unreachable("the registry named no digest".into())) }
+}
+
+fn auth(login: &str) -> String {
+    if login.is_empty() { String::new() } else { format!("X-Registry-Auth: {login}\r\n") }
+}
+
+/// By digest only, so no tag is left behind and the image can be removed by what we recorded.
+pub fn pull(image: &str, digest: &str, login: &str, deadline: Instant) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Progress {
+        error: Option<String>,
+    }
+    let silent = Duration::from_secs(120);
+    let mut body = open("POST", &format!("/images/create?fromImage={image}&tag={digest}"), &auth(login), None, silent)?.body;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if body.by_ref().take(1 << 20).read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        if let Ok(Progress { error: Some(e) }) = serde_json::from_str(&line) {
+            return Err(Error::Refused { status: 500, message: clean(&e) });
+        }
+        if Instant::now() > deadline {
+            return Err(Error::Refused { status: 504, message: "the download took too long".into() });
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Image {
+    pub config: Option<ImageConfig>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ImageConfig {
+    pub volumes: Option<BTreeMap<String, serde::de::IgnoredAny>>,
+}
+
+pub fn image(image: &str, digest: &str) -> Result<Image> {
+    get(&format!("/images/{image}@{digest}/json"))
+}
+
+pub fn remove_image(image: &str, digest: &str) -> Result<()> {
+    send("DELETE", &format!("/images/{image}@{digest}"), None, Duration::from_secs(120)).map(drop)
+}
+
+// ---- containers
+
+/// Everything we ever send to create a container. What is not here cannot be asked for.
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Create {
+    pub image: String,
+    pub env: Vec<String>,
+    pub labels: BTreeMap<String, String>,
+    pub stop_timeout: u32,
+    pub host_config: HostConfig,
+    pub networking_config: Networking,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct HostConfig {
+    pub network_mode: String,
+    pub restart_policy: RestartPolicy,
+    pub memory: u64,
+    pub nano_cpus: u64,
+    pub pids_limit: u32,
+    pub cap_drop: [&'static str; 1],
+    pub cap_add: [&'static str; 7],
+    pub security_opt: [&'static str; 1],
+    pub log_config: LogConfig,
+    pub mounts: Vec<Mount>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RestartPolicy {
+    pub name: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct LogConfig {
+    pub r#type: &'static str,
+    pub config: LogLimits,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct LogLimits {
+    pub max_size: &'static str,
+    pub max_file: &'static str,
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct Mount {
+    /// "volume", or "bind" for a file that the deployer wrote.
+    pub r#type: &'static str,
+    pub source: String,
+    pub target: String,
+    pub read_only: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Networking {
+    pub endpoints_config: BTreeMap<String, Endpoint>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Endpoint {
+    pub aliases: Vec<String>,
+}
+
+pub fn create(name: &str, container: &Create) -> Result<()> {
+    send("POST", &format!("/containers/create?name={name}"), Some(bytes(container)?), QUICK).map(drop)
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "PascalCase")]
+pub struct Container {
+    pub restart_count: u32,
+    pub state: State,
+    pub network_settings: NetworkSettings,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "PascalCase")]
+pub struct State {
+    pub running: bool,
+    pub restarting: bool,
+    pub exit_code: i64,
+    pub started_at: String,
+    pub health: Option<Health>,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "PascalCase")]
+pub struct Health {
+    pub status: String,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "PascalCase")]
+pub struct NetworkSettings {
+    pub networks: Option<HashMap<String, Attached>>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Attached {
+    #[serde(rename = "IPAddress")]
+    pub ip: String,
+    #[serde(rename = "DNSNames")]
+    pub names: Option<Vec<String>>,
+}
+
+/// None when it does not exist, which is certain.
+pub fn inspect(name: &str) -> Result<Option<Container>> {
+    match get(&format!("/containers/{name}/json")) {
+        Ok(c) => Ok(Some(c)),
+        Err(e) if e.missing() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Listed {
+    pub id: String,
+    pub names: Option<Vec<String>>,
+    pub labels: Option<HashMap<String, String>>,
+    pub state: String,
+    pub status: String,
+}
+
+impl Listed {
+    pub fn label(&self, key: &str) -> Option<&str> {
+        self.labels.as_ref()?.get(key).map(String::as_str)
+    }
+    pub fn name(&self) -> &str {
+        self.names.iter().flatten().next().map_or("", |n| n.trim_start_matches('/'))
+    }
+}
+
+/// Every container on the server, to look at only.
+pub fn list() -> Result<Vec<Listed>> {
+    get("/containers/json?all=1")
+}
+
+/// The containers that we made.
+pub fn ours() -> Result<Vec<Listed>> {
+    // {"label":["temuku.managed=true"]}
+    get("/containers/json?all=1&filters=%7B%22label%22%3A%5B%22temuku.managed%3Dtrue%22%5D%7D")
+}
+
+pub fn find(app: &str, job: i64) -> Result<Option<Listed>> {
+    let job = job.to_string();
+    Ok(ours()?.into_iter().find(|c| c.label(APP) == Some(app) && c.label(JOB) == Some(&job)))
+}
+
+/// Docker changes the name in its DNS too, while the container runs.
+pub fn rename(id: &str, name: &str) -> Result<()> {
+    send("POST", &format!("/containers/{id}/rename?name={name}"), None, QUICK).map(drop)
+}
+
+pub fn start(name: &str) -> Result<()> {
+    send("POST", &format!("/containers/{name}/start"), None, QUICK).map(drop)
+}
+
+/// SIGTERM, and SIGKILL after `secs`. The container keeps its data and can be started again.
+pub fn stop(name: &str, secs: u32) -> Result<()> {
+    send("POST", &format!("/containers/{name}/stop?t={secs}"), None, Duration::from_secs(secs as u64) + QUICK).map(drop)
+}
+
+pub fn restart(name: &str, secs: u32) -> Result<()> {
+    send("POST", &format!("/containers/{name}/restart?t={secs}"), None, Duration::from_secs(secs as u64) + QUICK).map(drop)
+}
+
+pub fn set_restart(name: &str, policy: &'static str) -> Result<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Update {
+        restart_policy: RestartPolicy,
+    }
+    send("POST", &format!("/containers/{name}/update"), Some(bytes(&Update { restart_policy: RestartPolicy { name: policy } })?), QUICK).map(drop)
+}
+
+/// With the unnamed volumes of the container, never a named one. Fine when it is already gone.
+pub fn remove(name: &str) -> Result<()> {
+    match send("DELETE", &format!("/containers/{name}?force=1&v=1"), None, Duration::from_secs(60)) {
+        Err(e) if e.missing() => Ok(()),
+        other => other.map(drop),
+    }
+}
+
+// ---- volumes
+
+/// Makes sure the volume exists and is one that we made: another one could hide a folder of the server.
+pub fn volume(name: &str, app: &str) -> Result<()> {
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Volume {
+        name: String,
+        driver: String,
+        labels: Option<BTreeMap<String, String>>,
+        #[serde(skip_serializing)]
+        options: Option<BTreeMap<String, String>>,
+    }
+    let labels = BTreeMap::from([(APP.into(), app.into()), (MANAGED.into(), "true".into())]);
+    let wanted = Volume { name: name.into(), driver: "local".into(), labels: Some(labels), options: None };
+    let found: Volume = match get(&format!("/volumes/{name}")) {
+        Err(e) if e.missing() => json(open("POST", "/volumes/create", "", Some(bytes(&wanted)?), QUICK)?)?,
+        found => found?,
+    };
+    if found.labels == wanted.labels && found.driver == "local" && found.options.is_none_or(|o| o.is_empty()) {
+        Ok(())
+    } else {
+        Err(Error::Refused { status: 409, message: format!("the volume {name} exists and was not made by Temuku") })
+    }
+}
+
+// ---- logs
+
+/// The stream, and a handle that ends it from another thread.
+pub fn logs(name: &str, tail: u32, follow: bool) -> Result<(impl Read, UnixStream)> {
+    let answer = open("GET", &format!("/containers/{name}/logs?stdout=1&stderr=1&follow={}&tail={tail}", follow as u8), "", None, QUICK)?;
+    let handle = answer.body.get_ref().try_clone()?;
+    if follow {
+        // A quiet app is not an error.
+        handle.set_read_timeout(None)?;
+    }
+    Ok((Frames { from: answer.body, left: 0 }, handle))
+}
+
+/// Takes out the 8 byte headers that Docker puts between the pieces of stdout and stderr.
+struct Frames<R> {
+    from: BufReader<R>,
+    left: usize,
+}
+
+impl<R: Read> Read for Frames<R> {
+    /// Waits for the first piece only, then adds what is already here: an app can write thousands of short lines.
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut done = 0;
+        while done < buf.len() {
+            if self.left == 0 {
+                if done > 0 && self.from.buffer().len() < 8 {
+                    break;
+                }
+                let mut header = [0; 8];
+                match self.from.read_exact(&mut header) {
+                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                    other => other?,
+                }
+                self.left = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+                continue;
+            }
+            if done > 0 && self.from.buffer().is_empty() {
+                break;
+            }
+            let max = (buf.len() - done).min(self.left);
+            let n = self.from.read(&mut buf[done..done + max])?;
+            if n == 0 {
+                break;
+            }
+            self.left -= n;
+            done += n;
+        }
+        Ok(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_frames_are_joined() {
+        let mut raw = Vec::new();
+        for part in ["hel", "", "lo\nwor", "ld\n"] {
+            raw.extend([1, 0, 0, 0]);
+            raw.extend((part.len() as u32).to_be_bytes());
+            raw.extend(part.as_bytes());
+        }
+        let mut all = Frames { from: BufReader::new(&raw[..]), left: 0 };
+        let mut buf = [0; 64];
+        assert_eq!(all.read(&mut buf).unwrap(), 12, "one read takes every piece that is here");
+        assert_eq!(&buf[..12], b"hello\nworld\n");
+        let mut text = String::new();
+        Frames { from: BufReader::with_capacity(9, &raw[..]), left: 0 }.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hello\nworld\n");
+    }
+
+    #[test]
+    fn messages_stay_short_and_on_one_line() {
+        assert_eq!(clean("a\nb\r\n"), "a b");
+        assert_eq!(clean(&"x".repeat(5000)).len(), 300);
+    }
+}

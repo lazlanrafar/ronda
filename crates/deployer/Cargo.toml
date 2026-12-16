@@ -1,0 +1,18 @@
+[package]
+name = "temuku-deployer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+temuku-link.workspace = true
+temuku-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+data-encoding = "2"
+
+[dev-dependencies]
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }

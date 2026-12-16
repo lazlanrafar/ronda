@@ -16,10 +16,10 @@ ARG TARGETARCH
 RUN cargo build --release --locked \
  && mkdir -p /out/agents /out/data \
  && cp target/release/temuku-hub /out/ \
- && cp target/release/temuku-agent /out/agents/temuku-agent-linux-$TARGETARCH \
- && cd /out/agents && sha256sum temuku-agent-linux-$TARGETARCH > temuku-agent-linux-$TARGETARCH.sha256
+ && cd /out/agents \
+ && for p in agent deployer; do f=temuku-$p-linux-$TARGETARCH; cp /src/target/release/temuku-$p $f && sha256sum $f > $f.sha256 || exit 1; done
 
-# The agent for the other architecture comes from the GitHub release of the same version.
+# The programs for the other architecture come from the GitHub release of the same version.
 FROM scratch
 COPY --from=build /out/temuku-hub /temuku-hub
 COPY --from=build /out/agents /agents

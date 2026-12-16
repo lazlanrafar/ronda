@@ -1,0 +1,267 @@
+//! One file per app in the folder that Traefik watches. JSON is valid YAML, so a serializer writes it and no value
+//! can break out of its place. Traefik also runs these files as Go templates: `check` lets no `{{` through.
+use crate::{config::Config, docker::Listed, state::replace, web};
+use serde_json::{json, Map, Value};
+use std::{
+    fs, io,
+    path::PathBuf,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+use temuku_proto::deploy::Spec;
+
+/// Traefik reads a change at once, but waits 2 seconds between two of them.
+pub const CONFIRM: Duration = Duration::from_secs(15);
+const PROBE: Duration = Duration::from_secs(5);
+
+fn file(cfg: &Config, name: &str) -> PathBuf {
+    cfg.routes.join(format!("temuku-{name}.yml"))
+}
+
+/// Beside the watched folder, because any event inside it starts a reload.
+fn tmp(cfg: &Config, name: &str) -> PathBuf {
+    cfg.routes.parent().unwrap_or(&cfg.routes).join(format!(".temuku-{name}.tmp"))
+}
+
+/// The address used for the proof. A wildcard gets a name below it.
+pub fn proof_host(domain: &str) -> String {
+    domain.strip_prefix("*.").map_or(domain.into(), |d| format!("temuku.{d}"))
+}
+
+/// Versions that replace each other at once have a name each. One that has to stop first hands its name on, after the
+/// check: a request that Traefik holds keeps asking for the name it started with.
+pub fn container(app: &str, job: i64, single: bool) -> String {
+    if single { format!("temuku-{app}-live") } else { format!("temuku-{app}-{job}") }
+}
+
+pub fn proof_path(job: i64) -> String {
+    format!("/.well-known/temuku/{job}")
+}
+
+/// The server is a name on the shared network, never an address: Docker hands addresses out again.
+pub fn render(cfg: &Config, app: &str, job: i64, single: bool, port: u16, spec: &Spec, reached: &[String]) -> String {
+    let (plain, main) = match &cfg.entrypoints[..] {
+        [one] => (None, one),
+        [http, https, ..] => (Some(http), https),
+        [] => unreachable!("the settings name an entrypoint"),
+    };
+    let tls = plain.is_some() || cfg.proxy.iter().any(|p| p.tls);
+    let mut routers = Map::new();
+    let mut add = |name: String, rule: &str, on: &str, service: &str, priority: u32, middleware: Option<&str>, tls: Option<Value>| {
+        let mut r = json!({ "rule": rule, "entryPoints": [on], "service": service });
+        if priority > 0 {
+            r["priority"] = priority.into();
+        }
+        if let Some(m) = middleware {
+            r["middlewares"] = json!([m]);
+        }
+        if let Some(t) = tls {
+            r["tls"] = t;
+        }
+        routers.insert(format!("temuku-{app}-{name}"), r);
+    };
+    let service = format!("temuku-{app}");
+    let (retry, https) = (format!("{service}-retry"), format!("{service}-https"));
+    let mut hosts = vec![];
+    for (i, domain) in spec.domains.iter().enumerate() {
+        // A wildcard comes last: its longer rule would else win over the exact name of another app.
+        let (rule, priority, cert) = match domain.strip_prefix("*.") {
+            Some(d) => (
+                format!("HostRegexp(`^[a-z0-9-]+\\.{}$`)", d.replace('.', "\\.")),
+                5,
+                json!({ "certResolver": cfg.wildcard_resolver, "domains": [{ "main": domain }] }),
+            ),
+            None if !cfg.cert_resolver.is_empty() && reached.contains(domain) => (format!("Host(`{domain}`)"), 0, json!({ "certResolver": cfg.cert_resolver })),
+            None => (format!("Host(`{domain}`)"), 0, json!({})),
+        };
+        add(format!("{i}"), &rule, main, &service, priority, Some(&retry), tls.then_some(cert));
+        if let Some(plain) = plain {
+            add(format!("{i}-http"), &rule, plain, "noop@internal", priority, Some(&https), None);
+        }
+        hosts.push(rule);
+    }
+    let hosts = hosts.join(" || ");
+    if !spec.blocked_paths.is_empty() {
+        let paths: Vec<_> = spec.blocked_paths.iter().map(|p| p.trim_end_matches('/')).map(|p| format!("Path(`{p}`) || PathPrefix(`{p}/`)")).collect();
+        add("blocked".into(), &format!("({hosts}) && ({})", paths.join(" || ")), main, "noop@internal", 100_000, None, tls.then(|| json!({})));
+    }
+    let proof = format!("Host(`{}`) && Path(`{}`)", proof_host(&spec.domains[0]), proof_path(job));
+    add("proof".into(), &proof, main, "noop@internal", 1_000_000, None, tls.then(|| json!({})));
+    if let Some(plain) = plain {
+        add("proof-http".into(), &proof, plain, "noop@internal", 1_000_000, None, None);
+    }
+    // An app that stops before its next version starts: hold the requests in the meantime.
+    let retry_for = if single { json!({ "attempts": 30, "initialInterval": "500ms" }) } else { json!({ "attempts": 3, "initialInterval": "100ms" }) };
+    let mut middlewares = json!({ &retry: { "retry": retry_for } });
+    if plain.is_some() {
+        middlewares[&https] = json!({ "redirectScheme": { "scheme": "https", "permanent": true } });
+    }
+    let servers = json!([{ "url": format!("http://{}:{port}", container(app, job, single)) }]);
+    let mut all = json!({ "http": { "routers": routers, "middlewares": middlewares, "services": { &service: { "loadBalancer": { "servers": servers } } } } });
+    if single {
+        // A request on a connection that was open before is not tried again when the app stops. So keep none open.
+        all["http"]["serversTransports"] = json!({ &service: { "maxIdleConnsPerHost": -1 } });
+        all["http"]["services"][&service]["loadBalancer"]["serversTransport"] = json!(service);
+    }
+    format!("{all:#}\n")
+}
+
+pub fn read(cfg: &Config, app: &str) -> io::Result<Option<String>> {
+    match fs::read_to_string(file(cfg, app)) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// None takes the route away.
+pub fn write(cfg: &Config, app: &str, content: Option<&str>) -> io::Result<()> {
+    // Traefik ignores a configuration that became empty, so the last route would stay for ever.
+    let base = cfg.routes.join("temuku.yml");
+    let keep = "{ \"http\": { \"middlewares\": { \"temuku-base\": { \"retry\": { \"attempts\": 1 } } } } }\n";
+    if fs::read(&base).ok().as_deref() != Some(keep.as_bytes()) {
+        replace(&base, &cfg.routes.parent().unwrap_or(&cfg.routes).join(".temuku.tmp"), keep.as_bytes(), 0o644)?;
+    }
+    match content {
+        Some(text) => replace(&file(cfg, app), &tmp(cfg, app), text.as_bytes(), 0o644),
+        None => match fs::remove_file(file(cfg, app)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// True when every entrypoint answers the proof of this job, so the file that holds it is the one in use.
+pub fn confirmed(cfg: &Config, domain: &str, job: i64) -> bool {
+    cfg.proxy.iter().all(|p| web::get(&p.address, p.tls, &proof_host(domain), &proof_path(job), PROBE) == Ok(418))
+}
+
+pub fn confirm(cfg: &Config, domain: &str, job: i64, wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    loop {
+        if confirmed(cfg, domain, job) {
+            return true;
+        }
+        if Instant::now() > until {
+            return false;
+        }
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// True when no entrypoint uses the route of this job. False also means "cannot tell".
+pub fn gone(cfg: &Config, domain: &str, job: i64) -> bool {
+    let answers = cfg.proxy.iter().map(|p| web::get(&p.address, p.tls, &proof_host(domain), &proof_path(job), PROBE));
+    answers.into_iter().all(|a| a.as_ref().map_or_else(|e| e == web::CLOSED, |status| *status != 418))
+}
+
+/// Does the name lead here from outside? Only then may Traefik ask for a certificate: every failed try counts
+/// against the limit of Let's Encrypt. Works behind a proxy like Cloudflare too, where the address would differ.
+pub fn reaches_us(domain: &str, job: i64) -> bool {
+    [(80, false), (443, true)].iter().any(|(port, tls)| web::get(&format!("{domain}:{port}"), *tls, domain, &proof_path(job), PROBE) == Ok(418))
+}
+
+/// Who serves one of these domains already, in words.
+pub fn taken(cfg: &Config, app: &str, domains: &[String], containers: &[Listed]) -> io::Result<Option<String>> {
+    let named = |text: &str| domains.iter().find(|d| text.to_ascii_lowercase().contains(&format!("`{d}`"))).cloned();
+    for c in containers.iter().filter(|c| c.state == "running" && c.label("traefik.enable") != Some("false")) {
+        let rules = c.labels.iter().flatten().filter(|(k, _)| k.starts_with("traefik.") && k.ends_with(".rule"));
+        if let Some(d) = rules.filter_map(|(_, rule)| named(rule)).next() {
+            return Ok(Some(format!("{d} is already served by the container {}", c.name())));
+        }
+    }
+    for path in foreign(cfg)?.into_iter().filter(|p| *p != file(cfg, app)) {
+        if let Some(d) = fs::read_to_string(&path).ok().and_then(|t| named(&t)) {
+            return Ok(Some(format!("{d} is already served by {}", path.display())));
+        }
+    }
+    Ok(None)
+}
+
+/// Every route file in the folder, newest first.
+fn foreign(cfg: &Config) -> io::Result<Vec<PathBuf>> {
+    let mut files: Vec<_> = fs::read_dir(&cfg.routes)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "yml" || x == "yaml" || x == "toml"))
+        .map(|p| (fs::metadata(&p).and_then(|m| m.modified()).ok(), p))
+        .collect();
+    files.sort_by(|a, b| b.cmp(a));
+    Ok(files.into_iter().map(|(_, p)| p).collect())
+}
+
+/// Traefik takes no change at all while one file in the folder is broken. It does not tell us which one.
+pub fn suspects(cfg: &Config) -> String {
+    let ours = |p: &PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("temuku"));
+    let names: Vec<_> = foreign(cfg).unwrap_or_default().into_iter().filter(|p| !ours(p)).take(3).map(|p| p.display().to_string()).collect();
+    if names.is_empty() {
+        return "Look at the log of Traefik.".into();
+    }
+    format!("One broken file in its folder blocks every change. Changed last: {}. The log of Traefik names the broken one.", names.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::tests::config;
+
+    pub fn spec(domains: &[&str]) -> Spec {
+        serde_json::from_value(json!({
+            "image": "ghcr.io/acme/shop", "tag": "v1", "digest": null, "port": 80, "domains": domains, "blocked_paths": ["/internal/"], "env": {}, "files": [],
+            "volumes": [], "health_path": null, "health_secs": 60, "single": false, "drain_secs": 10, "stop_secs": 30, "memory_mb": null, "milli_cpus": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn one_server_by_name_and_certificates_only_when_reached() {
+        let cfg = config(&[("TEMUKU_CERT_RESOLVER", "le"), ("TEMUKU_WILDCARD_RESOLVER", "dns")]).unwrap();
+        let text = render(&cfg, "shop", 12, false, 80, &spec(&["a.test", "b.test", "*.c.test"]), &["b.test".into()]);
+        assert!(!text.contains("{{"));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let r = &v["http"]["routers"];
+        assert_eq!(v["http"]["services"]["temuku-shop"]["loadBalancer"]["servers"], json!([{ "url": "http://temuku-shop-12:80" }]));
+        assert_eq!((&r["temuku-shop-0"]["tls"], &r["temuku-shop-1"]["tls"]), (&json!({}), &json!({ "certResolver": "le" })));
+        assert_eq!(r["temuku-shop-2"]["rule"], "HostRegexp(`^[a-z0-9-]+\\.c\\.test$`)");
+        assert_eq!(r["temuku-shop-2"]["tls"]["certResolver"], "dns");
+        assert_eq!(r["temuku-shop-0-http"]["entryPoints"], json!(["http"]));
+        assert_eq!(r["temuku-shop-proof"]["rule"], "Host(`a.test`) && Path(`/.well-known/temuku/12`)");
+        assert!(r["temuku-shop-blocked"]["rule"].as_str().unwrap().ends_with("&& (Path(`/internal`) || PathPrefix(`/internal/`))"));
+
+        let one = config(&[("TEMUKU_ENTRYPOINTS", "web"), ("TEMUKU_PROXY", "http://127.0.0.1:80")]).unwrap();
+        let v: Value = serde_json::from_str(&render(&one, "shop", 1, true, 80, &spec(&["a.test"]), &[])).unwrap();
+        assert_eq!(v["http"]["services"]["temuku-shop"]["loadBalancer"]["servers"][0]["url"], "http://temuku-shop-live:80");
+        assert!(v["http"]["routers"]["temuku-shop-0"]["tls"].is_null() && v["http"]["routers"]["temuku-shop-0-http"].is_null());
+    }
+
+    #[test]
+    fn files_replace_each_other_and_domains_have_one_owner() {
+        let root = std::env::temp_dir().join(format!("temuku-routes-{}", std::process::id()));
+        fs::create_dir_all(root.join("dynamic")).unwrap();
+        let cfg = config(&[("TEMUKU_ROUTES", root.join("dynamic").to_str().unwrap())]).unwrap();
+        write(&cfg, "shop", Some("one")).unwrap();
+        write(&cfg, "shop", Some("two")).unwrap();
+        assert_eq!(read(&cfg, "shop").unwrap().as_deref(), Some("two"));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "nothing is left beside the folder");
+        write(&cfg, "shop", None).unwrap();
+        write(&cfg, "shop", None).unwrap();
+        assert!(read(&cfg, "shop").unwrap().is_none() && root.join("dynamic/temuku.yml").exists());
+
+        fs::write(root.join("dynamic/other.yaml"), "rule: Host(`A.test`)").unwrap();
+        write(&cfg, "shop", Some("Host(`b.test`)")).unwrap();
+        let listed: Vec<Listed> = serde_json::from_value(json!([
+            { "Id": "x", "Names": ["/web-1"], "Labels": { "traefik.http.routers.x.rule": "Host(`c.test`) && PathPrefix(`/`)" }, "State": "running", "Status": "Up" },
+            { "Id": "x", "Names": ["/web-2"], "Labels": { "traefik.http.routers.x.rule": "Host(`d.test`)" }, "State": "exited", "Status": "Exited" },
+        ]))
+        .unwrap();
+        let taken = |app: &str, d: &str| taken(&cfg, app, &[d.into()], &listed).unwrap();
+        assert!(taken("shop", "a.test").unwrap().contains("other.yaml"));
+        assert!(taken("blog", "b.test").unwrap().contains("temuku-shop.yml"));
+        assert!(taken("shop", "c.test").unwrap().contains("web-1"));
+        for free in ["b.test", "d.test", "x.a.test", "test"] {
+            assert_eq!(taken("shop", free), None, "{free}");
+        }
+        assert!(suspects(&cfg).contains("other.yaml") && !suspects(&cfg).contains("temuku-shop"));
+        fs::remove_dir_all(root).unwrap();
+    }
+}

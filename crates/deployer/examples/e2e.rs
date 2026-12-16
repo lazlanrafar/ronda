@@ -1,0 +1,681 @@
+//! The end-to-end test of the deployer. Never run it by hand: `scripts/test-deployer.sh` starts it in a Docker of its own.
+//! This program is the hub, the visitors and, with `app` as argument, the app inside the test images.
+#![allow(clippy::unwrap_used)]
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    env, fs,
+    io::{Read, Write},
+    net::TcpListener,
+    os::fd::AsRawFd,
+    process::{exit, Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering::SeqCst},
+        Arc, Mutex,
+    },
+    thread::{self, sleep},
+    time::{Duration, Instant},
+};
+use temuku_proto::deploy::{FromDeployer, JobResult};
+use tungstenite::{accept, Error, Message};
+
+#[path = "../src/web.rs"]
+#[allow(dead_code)]
+mod web;
+
+const ROUTES: &str = "/data/coolify/proxy/dynamic";
+const REPO: &str = "localhost:5000/acme/shop";
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+// ---- the app in the images
+
+static LISTENER: AtomicI32 = AtomicI32::new(-1);
+static BUSY: AtomicI32 = AtomicI32::new(0);
+
+/// Like a good server: takes no new connection, then finishes the open requests.
+extern "C" fn quit(_: libc::c_int) {
+    unsafe {
+        libc::shutdown(LISTENER.load(SeqCst), libc::SHUT_RDWR);
+        for _ in 0..200 {
+            libc::usleep(10_000);
+            if BUSY.load(SeqCst) == 0 {
+                break;
+            }
+        }
+        libc::_exit(0)
+    }
+}
+
+fn app() -> ! {
+    let var = |k: &str| env::var(k).unwrap_or_default();
+    let mode = var("MODE");
+    if mode != "stubborn" {
+        unsafe { libc::signal(libc::SIGTERM, quit as *const () as usize) };
+    }
+    match mode.as_str() {
+        "worker" => loop {
+            println!("working");
+            sleep(Duration::from_secs(1));
+        },
+        "crash" => exit(3),
+        "chatty" => drop(thread::spawn(|| loop {
+            println!("{}", "x".repeat(200));
+            sleep(Duration::from_micros(200));
+        })),
+        "slow" => sleep(Duration::from_secs(6)),
+        _ => {}
+    }
+    let status: u16 = var("STATUS").parse().unwrap_or(200);
+    let listener = TcpListener::bind("0.0.0.0:8080").unwrap();
+    LISTENER.store(listener.as_raw_fd(), SeqCst);
+    println!("listening");
+    loop {
+        let Ok((mut s, _)) = listener.accept() else {
+            sleep(ms(100));
+            continue;
+        };
+        BUSY.fetch_add(1, SeqCst);
+        let never = mode == "never";
+        thread::spawn(move || {
+            let mut head = vec![];
+            let mut b = [0; 2048];
+            // A connection counts as busy until its first request is answered.
+            let mut busy = true;
+            while let Ok(n @ 1..) = s.read(&mut b) {
+                if !std::mem::replace(&mut busy, true) {
+                    BUSY.fetch_add(1, SeqCst);
+                }
+                head.extend_from_slice(&b[..n]);
+                if !head.ends_with(b"\r\n\r\n") {
+                    continue;
+                }
+                let health = head.starts_with(b"GET /health ");
+                let file = head.starts_with(b"GET /file ");
+                let code = match () {
+                    _ if never => 500,
+                    _ if file => if fs::read_to_string("/run/key").is_ok_and(|t| t == "s3cret-file") { 299 } else { 500 },
+                    _ => status,
+                };
+                head.clear();
+                if !health {
+                    sleep(ms(20));
+                }
+                // No body: some versions answer 204, which must not have one.
+                let sent = write!(s, "HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n");
+                BUSY.fetch_sub(1, SeqCst);
+                busy = false;
+                if sent.is_err() {
+                    break;
+                }
+            }
+            if busy {
+                BUSY.fetch_sub(1, SeqCst);
+            }
+        });
+    }
+}
+
+// ---- the hub
+
+#[derive(Clone, Default)]
+struct Hub {
+    out: Arc<Mutex<VecDeque<String>>>,
+    seen: Arc<Mutex<Vec<(Instant, FromDeployer)>>>,
+    /// Closes the connection and takes no new one.
+    away: Arc<AtomicBool>,
+}
+
+impl Hub {
+    fn start() -> Self {
+        let hub = Self::default();
+        let h = hub.clone();
+        thread::spawn(move || {
+            let listener = TcpListener::bind("127.0.0.1:8090").unwrap();
+            for s in listener.incoming().flatten() {
+                if h.away.load(SeqCst) {
+                    continue;
+                }
+                let Ok(mut ws) = accept(s.try_clone().unwrap()) else { continue };
+                s.set_read_timeout(Some(ms(10))).unwrap();
+                let mut pinged = Instant::now();
+                while !h.away.load(SeqCst) {
+                    while let Some(text) = h.out.lock().unwrap().pop_front() {
+                        let _ = ws.send(Message::text(text));
+                    }
+                    if pinged.elapsed() > Duration::from_secs(20) {
+                        pinged = Instant::now();
+                        let _ = ws.send(Message::Ping(vec![].into()));
+                    }
+                    match ws.read() {
+                        Ok(Message::Text(t)) => h.seen.lock().unwrap().push((Instant::now(), serde_json::from_str(&t).expect(&t))),
+                        Ok(_) => {}
+                        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        hub
+    }
+
+    fn send(&self, v: Value) {
+        self.out.lock().unwrap().push_back(v.to_string());
+    }
+
+    fn mark(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    /// The first message after `from` that fits.
+    fn wait<T>(&self, what: &str, from: usize, secs: u64, f: impl Fn(&FromDeployer) -> Option<T>) -> (Instant, T) {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until {
+            if let Some(found) = self.seen.lock().unwrap()[from..].iter().find_map(|(at, m)| f(m).map(|x| (*at, x))) {
+                return found;
+            }
+            sleep(ms(5));
+        }
+        panic!("waited {secs} s for {what}; seen: {:#?}", &self.seen.lock().unwrap()[from..]);
+    }
+
+    fn result(&self, from: usize, job: i64, secs: u64) -> JobResult {
+        let of = |r: &JobResult| (r.job == job).then(|| r.clone());
+        self.wait(&format!("job {job}"), from, secs, |m| match m {
+            FromDeployer::Done(r) => of(r),
+            FromDeployer::Hello { results, .. } => results.iter().find_map(of),
+            _ => None,
+        })
+        .1
+    }
+}
+
+fn step_name(m: &FromDeployer) -> Option<(i64, String)> {
+    let FromDeployer::Step { job, step } = m else { return None };
+    Some((*job, serde_json::to_value(step).unwrap().as_str().unwrap().to_string()))
+}
+
+// ---- helpers
+
+fn sh(command: &str) -> String {
+    let out = Command::new("sh").args(["-c", command]).output().unwrap();
+    assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(Instant::now() < end, "waited {secs} s: {what}");
+        sleep(ms(100));
+    }
+}
+
+fn status(host: &str) -> Result<u16, String> {
+    web::get("127.0.0.1:443", true, host, "/", Duration::from_secs(40))
+}
+
+fn deployer() -> Child {
+    let log = fs::OpenOptions::new().create(true).append(true).open("/tmp/deployer.log").unwrap();
+    Command::new("/t/temuku-deployer")
+        .envs([
+            ("TEMUKU_HUB", "http://127.0.0.1:8090"),
+            ("TEMUKU_TOKEN", "tmr_test"),
+            ("TEMUKU_IMAGES", "localhost:5000/acme/*"),
+            ("TEMUKU_ROUTES", ROUTES),
+            ("TEMUKU_NETWORK", "coolify"),
+            ("TEMUKU_CERT_RESOLVER", "letsencrypt"),
+        ])
+        .stderr(log.try_clone().unwrap())
+        .stdout(log)
+        .spawn()
+        .unwrap()
+}
+
+#[derive(Default)]
+struct Visits {
+    answers: BTreeMap<String, usize>,
+    /// From the first failed or delayed request to the end of the last one.
+    trouble: Option<(Instant, Instant)>,
+    slowest: Duration,
+    /// When each bad request began, how long it took and what came back.
+    bad: Vec<(Instant, Duration, String)>,
+}
+
+/// 50 visitors a second, until the returned function is called.
+fn visit(host: &'static str) -> impl FnOnce() -> Visits {
+    let (stop, all) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Visits::default())));
+    let (s, a) = (stop.clone(), all.clone());
+    let clock = thread::spawn(move || {
+        let (start, mut n, mut open) = (Instant::now(), 0, vec![]);
+        while !s.load(SeqCst) {
+            n += 1;
+            sleep((start + ms(20) * n).saturating_duration_since(Instant::now()));
+            let a = a.clone();
+            open.push(thread::spawn(move || {
+                let at = Instant::now();
+                let got = status(host);
+                let mut v = a.lock().unwrap();
+                v.slowest = v.slowest.max(at.elapsed());
+                if !matches!(got, Ok(200..=299)) {
+                    let first = v.trouble.map_or(at, |t| t.0.min(at));
+                    v.trouble = Some((first, Instant::now()));
+                    v.bad.push((at, at.elapsed(), format!("{got:?}")));
+                }
+                *v.answers.entry(got.map_or_else(|e| e, |s| s.to_string())).or_default() += 1;
+            }));
+        }
+        open.into_iter().for_each(|t| t.join().unwrap());
+    });
+    move || {
+        stop.store(true, SeqCst);
+        clock.join().unwrap();
+        std::mem::take(&mut all.lock().unwrap())
+    }
+}
+
+impl Visits {
+    fn failed(&self) -> usize {
+        self.answers.iter().filter(|(k, _)| !k.starts_with('2')).map(|(_, n)| n).sum()
+    }
+    fn gap(&self) -> f64 {
+        self.trouble.map_or(0.0, |(a, b)| (b - a).as_secs_f64())
+    }
+}
+
+struct Test {
+    hub: Hub,
+    job: AtomicI64,
+    child: Mutex<Child>,
+}
+
+impl Test {
+    fn next(&self) -> i64 {
+        self.job.fetch_add(1, SeqCst) + 1
+    }
+
+    fn spec(&self, tag: &str, host: &str, code: u16) -> Value {
+        json!({ "image": REPO, "tag": tag, "digest": null, "port": 8080, "domains": [host], "blocked_paths": ["/internal"], "env": { "STATUS": code.to_string(), "SECRET": "s3cret-env" }, "files": [],
+            "volumes": [], "health_path": "/health", "health_secs": 20, "single": false, "drain_secs": 2, "stop_secs": 3, "memory_mb": 64, "milli_cpus": null })
+    }
+
+    fn send(&self, app: &str, mut action: Value) -> (i64, usize) {
+        let (job, from) = (self.next(), self.hub.mark());
+        if action.get("do").is_none() {
+            action["do"] = json!("deploy");
+        }
+        self.hub.send(json!({ "type": "run", "job": job, "app": app, "action": action }));
+        (job, from)
+    }
+
+    fn run(&self, app: &str, action: Value) -> JobResult {
+        let (job, from) = self.send(app, action);
+        self.hub.result(from, job, 90)
+    }
+
+    fn good(&self, app: &str, action: Value) -> JobResult {
+        let r = self.run(app, action);
+        assert!(r.ok, "{app}: {}", r.message);
+        r
+    }
+
+    fn bad(&self, app: &str, action: Value, why: &str) {
+        let r = self.run(app, action);
+        assert!(!r.ok && r.message.contains(why), "{app}: expected {why:?}, got {:?}", r.message);
+        println!("     says: {}", r.message);
+    }
+
+    fn kill(&self) {
+        let mut c = self.child.lock().unwrap();
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+
+    fn revive(&self) {
+        *self.child.lock().unwrap() = deployer();
+    }
+
+    /// One container of the app, which answers with one of these codes, and nothing left to do.
+    fn one(&self, app: &str, host: &str, codes: &[u16]) -> u16 {
+        until(&format!("one container of {app}"), 60, || {
+            let state: Value = serde_json::from_str(&fs::read_to_string(format!("/var/lib/temuku-deployer/apps/{app}/state.json")).unwrap()).unwrap();
+            state["next"].is_null() && state["old"].is_null() && sh(&format!("docker ps -aq --filter label=temuku.app={app} | wc -l")) == "1"
+        });
+        let mut got = status(host);
+        until(&format!("{host} answers"), 20, || {
+            got = status(host);
+            matches!(got, Ok(200..=299))
+        });
+        let code = got.unwrap();
+        assert!(codes.contains(&code), "{host} answers {code}, expected one of {codes:?}");
+        code
+    }
+}
+
+fn memory(pid: u32) -> String {
+    sh(&format!("grep -E 'VmRSS|RssAnon' /proc/{pid}/status | tr -s '\\t ' ' ' | tr '\\n' ' '"))
+}
+
+fn title(s: &str) {
+    println!("\n== {s}");
+}
+
+fn main() {
+    match env::args().nth(1).as_deref() {
+        Some("app") => app(),
+        Some("inside") => {}
+        _ => {
+            eprintln!("Use scripts/test-deployer.sh");
+            exit(2);
+        }
+    }
+    let only = env::var("ONLY").unwrap_or_default();
+    let want = |name: &str| only.is_empty() || only.split(',').any(|o| o == name);
+
+    title("setup");
+    fs::create_dir_all(ROUTES).unwrap();
+    sh("docker network create coolify; docker run -d --restart always --name registry -p 127.0.0.1:5000:5000 registry:2");
+    sh("docker run -d --restart always --name coolify-proxy --network coolify -p 80:80 -p 443:443 -v /var/run/docker.sock:/var/run/docker.sock:ro -v /data/coolify/proxy:/traefik traefik:v3.6 \
+        --log.level=DEBUG --ping=true --ping.entrypoint=http --api.dashboard=true --api.insecure=false --entrypoints.http.address=:80 --entrypoints.https.address=:443 \
+        --entrypoints.http.http.encodequerysemicolons=true --entrypoints.https.http.encodequerysemicolons=true --providers.file.directory=/traefik/dynamic/ --providers.file.watch=true \
+        --certificatesresolvers.letsencrypt.acme.httpchallenge=true --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=http \
+        --certificatesresolvers.letsencrypt.acme.storage=/traefik/acme.json --certificatesresolvers.letsencrypt.acme.caserver=http://127.0.0.1:9/ \
+        --providers.docker=true --providers.docker.exposedbydefault=false");
+    until("the registry answers", 30, || web::get("127.0.0.1:5000", false, "localhost", "/v2/", ms(1000)) == Ok(200));
+    let build = |tag: &str, mode: &str, more: &str| {
+        sh(&format!("cd /t && printf 'FROM scratch\\nCOPY e2e /e2e\\nENV MODE={mode}\\nLABEL t={tag}\\n{more}CMD [\"/e2e\",\"app\"]\\n' > Dockerfile && docker build -qt {REPO}:{tag} . && docker push -q {REPO}:{tag} && docker rmi {REPO}:{tag}"))
+    };
+    for n in 1..=12 {
+        build(&format!("v{n}"), "normal", "");
+    }
+    for mode in ["slow", "never", "stubborn", "worker", "crash", "chatty"] {
+        build(mode, mode, "");
+    }
+    build("keeps", "normal", "VOLUME /lost\\n");
+    // Somebody else's container, routed by labels, that must not notice anything.
+    sh(&format!("docker run -d --restart always --name web-1 --network coolify -e STATUS=250 -l traefik.enable=true -l 'traefik.http.routers.w.rule=Host(`label.test`)' -l traefik.http.routers.w.entrypoints=https \
+        -l traefik.http.routers.w.tls=true -l traefik.http.services.w.loadbalancer.server.port=8080 {REPO}:v1"));
+    until("the labelled container answers", 30, || status("label.test") == Ok(250));
+
+    let t = Test { hub: Hub::start(), job: AtomicI64::new(100), child: Mutex::new(deployer()) };
+    let (_, hello) = t.hub.wait("hello", 0, 20, |m| if let FromDeployer::Hello { images, .. } = m { Some(images.clone()) } else { None });
+    assert_eq!(hello, ["localhost:5000/acme/*"]);
+    let neighbour = visit("label.test");
+
+    title("first deploy");
+    let r = t.good("shop", t.spec("v1", "shop.test", 201));
+    println!("     says: {} {:?}", r.message, r.warnings);
+    assert!(r.warnings[0].contains("does not lead to this server"));
+    assert_eq!(t.one("shop", "shop.test", &[201]), 201);
+    assert_eq!(web::get("127.0.0.1:443", true, "shop.test", "/internal/x", ms(3000)), Ok(418), "a blocked path");
+    assert!(matches!(web::get("127.0.0.1:80", false, "shop.test", "/", ms(3000)), Ok(301 | 308)), "http goes to https");
+    let r = t.good("shop", t.spec("v1", "shop.test", 201));
+    assert!(r.message.contains("already runs"), "{}", r.message);
+
+    // Not part of a normal run: BUSY processor, to find what only happens on a slow server.
+    let hogs: Vec<_> = (0..env::var("HOGS").ok().and_then(|n| n.parse().ok()).unwrap_or(0)).map(|_| Command::new("sh").args(["-c", "while :; do :; done"]).spawn().unwrap()).collect();
+
+    if want("load") {
+        title("10 deploys in a row at 50 requests a second");
+        let stop = visit("shop.test");
+        let mut times = vec![];
+        let mut switched = vec![];
+        for n in 2..=11u16 {
+            let (job, from) = t.send("shop", t.spec(&format!("v{n}"), "shop.test", 200 + n));
+            let at = |step: &'static str| t.hub.wait(step, from, 60, move |m| (step_name(m)? == (job, step.into())).then_some(())).0;
+            let (pull, start, check, switch) = (at("pulling"), at("starting"), at("checking"), at("switching"));
+            let (done, r) = t.hub.wait("done", from, 60, |m| if let FromDeployer::Done(r) = m { (r.job == job).then(|| r.clone()) } else { None });
+            assert!(r.ok, "{}", r.message);
+            switched.push((n, switch, done));
+            times.push((done - pull).as_secs_f64());
+            let s = |a: Instant, b: Instant| (b - a).as_secs_f64();
+            println!("     v{n}: {:.2} s (pull {:.2}, start {:.2}, check {:.2}, switch {:.2})", s(pull, done), s(pull, start), s(start, check), s(check, switch), s(switch, done));
+        }
+        t.one("shop", "shop.test", &[211]);
+        let v = stop();
+        println!("     {:?}, failed: {}, slowest: {:.2} s, deploys: {:.2} s on average, {:.2} s at most", v.answers, v.failed(), v.slowest.as_secs_f64(), times.iter().sum::<f64>() / 10.0, times.iter().cloned().fold(0.0, f64::max));
+        for (at, took, what) in &v.bad {
+            let near = switched.iter().min_by_key(|(_, s, _)| if at > s { *at - *s } else { *s - *at }).unwrap();
+            let ms = |t: Instant| if *at > t { (*at - t).as_millis() as i64 } else { -((t - *at).as_millis() as i64) };
+            println!("     bad: {what} after {} ms, began {} ms from the switch to v{} and {} ms from its end", took.as_millis(), ms(near.1), near.0, ms(near.2));
+        }
+        assert_eq!(v.failed(), 0);
+        let images = sh(&format!("docker images --digests --format '{{{{.Digest}}}}' {REPO} | sort -u | wc -l"));
+        println!("     images kept: {images}");
+    }
+
+    if want("bad") {
+        title("versions that fail never serve");
+        t.good("bad", t.spec("v1", "bad.test", 201));
+        let stop = visit("bad.test");
+        t.bad("bad", json_with(t.spec("never", "bad.test", 222), "health_secs", json!(6)), "was not healthy within 6 seconds");
+        t.bad("bad", t.spec("crash", "bad.test", 222), "keeps stopping");
+        t.bad("bad", t.spec("missing", "bad.test", 222), "was not found");
+        sh("mkdir -p /var/lib/containerd && mount -t tmpfs -o size=512m none /var/lib/containerd");
+        t.bad("bad", t.spec("v12", "bad.test", 222), "MB are free");
+        sh("umount /var/lib/containerd && rmdir /var/lib/containerd");
+        sh(&format!("printf 'http: [broken' > {ROUTES}/somebody.yaml"));
+        t.bad("bad", t.spec("v3", "bad.test", 222), "somebody.yaml");
+        sh(&format!("rm {ROUTES}/somebody.yaml"));
+        t.bad("bad", t.spec("v3", "label.test", 222), "web-1");
+        t.bad("bad", t.spec("v3", "shop.test", 222), "shop");
+        t.bad("web-1", t.spec("v3", "other.test", 222), "already uses the name");
+        let v = stop();
+        println!("     {:?}", v.answers);
+        assert_eq!(v.answers.keys().collect::<Vec<_>>(), ["201"]);
+        t.one("bad", "bad.test", &[201]);
+        let slow = json_with(t.spec("slow", "bad.test", 203), "health_path", json!("/health"));
+        t.good("bad", slow);
+        t.good("bad", t.spec("stubborn", "bad.test", 204));
+        t.good("bad", t.spec("v4", "bad.test", 205));
+        t.one("bad", "bad.test", &[205]);
+    }
+
+    if want("hostile") {
+        title("a hostile hub");
+        for (key, value) in [
+            ("image", json!("docker.io/library/alpine")),
+            ("tag", json!("v1&x=y")),
+            ("domains", json!(["x.test`) || PathPrefix(`/"])),
+            ("volumes", json!([{ "name": "../../etc", "path": "/data" }])),
+            ("files", json!([{ "path": "/../etc/passwd", "content": "x" }])),
+            ("privileged", json!(true)),
+            ("binds", json!(["/:/host"])),
+        ] {
+            let before = sh("docker ps -aq | wc -l");
+            let r = t.run("hostile", json_with(t.spec("v1", "hostile.test", 222), key, value));
+            assert!(!r.ok && !r.message.contains("s3cret"), "{key}");
+            println!("     {key}: {}", r.message);
+            assert_eq!(before, sh("docker ps -aq | wc -l"));
+        }
+        // A volume of that name that could be a folder of the server.
+        sh("docker volume create -d local -o type=none -o o=bind -o device=/etc temuku-hostile-data");
+        t.bad("hostile", json_with(t.spec("v1", "hostile.test", 222), "volumes", json!([{ "name": "data", "path": "/data" }])), "was not made by Temuku");
+        t.hub.send(json!({ "type": "exec", "command": "id" }));
+        assert!(fs::read_to_string("/tmp/deployer.log").unwrap().contains("does not know"));
+    }
+
+    if want("volume") {
+        title("an app with a volume: the gap, with and without the retry");
+        let volume = |tag: &str, code: u16| json_with(t.spec(tag, "data.test", code), "volumes", json!([{ "name": "data", "path": "/data" }]));
+        t.good("data", volume("v1", 201));
+        // The same server without the retry.
+        sh(&format!("printf 'http: {{routers: {{p: {{rule: \"Host(`plain.test`)\", entryPoints: [https], service: p, tls: {{}}}}}}, services: {{p: {{loadBalancer: {{servers: [{{url: \"http://temuku-data-live:8080\"}}]}}}}}}}}' > {ROUTES}/plain.yaml"));
+        until("the plain route", 20, || status("plain.test") == Ok(201));
+        for (n, tag) in [(2u16, "v2"), (3, "slow"), (4, "v4")] {
+            let (with, without) = (visit("data.test"), visit("plain.test"));
+            sleep(ms(500));
+            t.good("data", volume(tag, 200 + n));
+            t.one("data", "data.test", &[200 + n]);
+            let (with, without) = (with(), without());
+            println!("     {tag}: with retry {} failed, slowest {:.1} s; without {} failed, gap {:.1} s", with.failed(), with.slowest.as_secs_f64(), without.failed(), without.gap());
+            assert_eq!(with.failed(), 0, "{:?}", with.answers);
+        }
+        t.bad("data", json_with(volume("never", 222), "health_secs", json!(5)), "was not healthy");
+        assert_eq!(t.one("data", "data.test", &[204]), 204);
+        assert_eq!(sh("docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' temuku-data-live"), "unless-stopped");
+        sh(&format!("rm {ROUTES}/plain.yaml"));
+        t.good("data", json!({ "do": "remove" }));
+        assert_eq!(sh("docker ps -aq --filter label=temuku.app=data; docker volume ls -q --filter name=temuku-data-data"), "temuku-data-data");
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut answer = status("data.test");
+        while answer != Ok(404) && Instant::now() < end {
+            sleep(ms(200));
+            answer = status("data.test");
+        }
+        assert_eq!(answer, Ok(404), "the route must be gone; files: {}", sh(&format!("ls -la {ROUTES}; cat {ROUTES}/temuku.yml")));
+    }
+
+    for (name, single) in [("crash", false), ("crash-single", true)] {
+        if !want(name) {
+            continue;
+        }
+        title(&format!("kill -9 at every step{}", if single { ", an app that stops first" } else { "" }));
+        crashes(&t, name, single, &[0, 60, 250], true, |t| {
+            t.kill();
+            let from = t.hub.mark();
+            t.revive();
+            t.hub.wait("hello", from, 90, |m| matches!(m, FromDeployer::Hello { .. }).then_some(()));
+        });
+    }
+    for (name, single) in [("docker", false), ("docker-single", true)] {
+        if want(name) {
+            title(&format!("Docker restarts at every step{}", if single { ", an app that stops first" } else { "" }));
+            crashes(&t, name, single, &[0], false, |_| {
+                let old = sh("cat /var/run/docker.pid");
+                sh(&format!("kill {old}"));
+                until("Docker is back", 60, || Command::new("docker").arg("info").stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success() && fs::read_to_string("/var/run/docker.pid").is_ok_and(|p| p.trim() != old));
+            });
+        }
+    }
+
+    if want("hub") {
+        title("a hub that disappears in the middle");
+        t.good("gone", t.spec("v1", "gone.test", 201));
+        let (job, from) = t.send("gone", t.spec("slow", "gone.test", 202));
+        t.hub.wait("checking", from, 30, |m| (step_name(m)? == (job, "checking".into())).then_some(()));
+        t.hub.away.store(true, SeqCst);
+        until("the deploy ends without a hub", 40, || status("gone.test") == Ok(202));
+        let from = t.hub.mark();
+        t.hub.away.store(false, SeqCst);
+        let r = t.hub.result(from, job, 90);
+        assert!(r.ok);
+        // The same job again: the stored answer, and nothing changes.
+        let (before, from) = (sh("docker ps -q --filter label=temuku.app=gone"), t.hub.mark());
+        let mut action = t.spec("slow", "gone.test", 202);
+        action["do"] = json!("deploy");
+        t.hub.send(json!({ "type": "run", "job": job, "app": "gone", "action": action }));
+        assert_eq!(t.hub.result(from, job, 20), r);
+        assert_eq!(before, sh("docker ps -q --filter label=temuku.app=gone"));
+    }
+
+    if want("other") {
+        title("worker, files, warnings, stop, start, restart, logs");
+        let mut worker = t.spec("worker", "x.test", 200);
+        for (k, v) in [("port", json!(null)), ("domains", json!([])), ("health_path", json!(null)), ("blocked_paths", json!([]))] {
+            worker[k] = v;
+        }
+        t.good("worker", worker);
+        let mut files = t.spec("keeps", "files.test", 206);
+        files["files"] = json!([{ "path": "/run/key", "content": "s3cret-file" }]);
+        files["health_path"] = json!(null);
+        let r = t.good("files", files);
+        assert!(r.warnings.iter().any(|w| w.contains("/lost")), "{:?}", r.warnings);
+        assert_eq!(web::get("127.0.0.1:443", true, "files.test", "/file", ms(3000)), Ok(299));
+        for (action, state) in [("stop", "exited"), ("start", "running"), ("restart", "running")] {
+            t.good("files", json!({ "do": action }));
+            assert_eq!(sh("docker ps -a --filter label=temuku.app=files --format '{{.State}}'"), state);
+        }
+        let mut chatty = t.spec("chatty", "chatty.test", 200);
+        chatty["drain_secs"] = json!(0);
+        t.good("chatty", chatty);
+        let from = t.hub.mark();
+        for stream in 1..=5 {
+            t.hub.send(json!({ "type": "logs", "stream": stream, "app": if stream == 1 { "chatty" } else { "worker" }, "tail": 5 }));
+        }
+        let (_, reason) = t.hub.wait("the fifth stream is refused", from, 20, |m| if let FromDeployer::LogEnd { stream: 5, reason } = m { Some(reason.clone()) } else { None });
+        println!("     fifth log: {reason}");
+        sleep(Duration::from_secs(15));
+        let seen = t.hub.seen.lock().unwrap()[from..].iter().filter_map(|(_, m)| if let FromDeployer::Log { stream: 1, lines } = m { Some(lines.clone()) } else { None }).flatten().collect::<Vec<_>>();
+        let rate = seen.iter().map(|l| l.len()).sum::<usize>() as f64 / 15.0 / 1024.0;
+        let notes = seen.iter().filter(|l| l.contains("left out")).count();
+        println!("     a chatty app: {rate:.0} KB a second over 15 s, with the first burst; {notes} notes about lines left out");
+        assert!((40.0..100.0).contains(&rate) && notes > 0);
+        (1..=4).for_each(|stream| t.hub.send(json!({ "type": "stop_logs", "stream": stream })));
+        t.good("chatty", json!({ "do": "remove" }));
+    }
+
+    for mut h in hogs {
+        let _ = h.kill();
+        let _ = h.wait();
+    }
+
+    let v = neighbour();
+    title("the container of somebody else");
+    println!("     {:?}", v.answers);
+    if !want("docker") && !want("docker-single") {
+        assert_eq!(v.failed(), 0);
+    }
+
+    if want("idle") {
+        title("idle for 60 seconds");
+        println!("     {} after all tests", memory(t.child.lock().unwrap().id()));
+        t.kill();
+        t.revive();
+        sleep(Duration::from_secs(60));
+        let pid = t.child.lock().unwrap().id();
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let ticks: Vec<u64> = stat.rsplit(')').next().unwrap().split_whitespace().map(|x| x.parse().unwrap_or(0)).collect();
+        println!("     {} after a start, {} ms of CPU in 60 s, the start included", memory(pid), (ticks[11] + ticks[12]) * 10);
+    }
+
+    title("no secret in the log of the deployer");
+    let log = fs::read_to_string("/tmp/deployer.log").unwrap();
+    assert!(!log.contains("s3cret") && !log.contains("tmr_test") && !log.contains("panicked"));
+    t.kill();
+    println!("\nAll passed.");
+    exit(0)
+}
+
+fn json_with(mut v: Value, key: &str, value: Value) -> Value {
+    v[key] = value;
+    v
+}
+
+/// Deploys two versions in turn and breaks something at each step. One of the two must serve in the end.
+fn crashes(t: &Test, app: &str, single: bool, delays: &[u64], forgets: bool, broken: impl Fn(&Test)) {
+    let host: &'static str = format!("{app}.test").leak();
+    let spec = |tag: &str, code: u16| json_with(t.spec(tag, host, code), "single", json!(single));
+    t.good(app, spec("v1", 201));
+    let mut now = 201;
+    for step in ["pulling", "starting", "checking", "switching", "draining"] {
+        for delay in delays {
+            let new = if now == 201 { 202 } else { 201 };
+            let (job, from) = t.send(app, spec(&format!("v{}", new - 200), new));
+            if step == "draining" {
+                t.hub.result(from, job, 60);
+            } else {
+                t.hub.wait(step, from, 30, |m| (step_name(m)? == (job, step.into())).then_some(()));
+            }
+            sleep(ms(*delay));
+            broken(t);
+            sleep(ms(1500));
+            // Before the first step is stored the deployer cannot know the job, so a hub has to ask again.
+            let known = t.hub.seen.lock().unwrap().iter().any(|(_, m)| match m {
+                FromDeployer::Hello { running, results, .. } => running.contains(&job) || results.iter().any(|r| r.job == job),
+                FromDeployer::Done(r) => r.job == job,
+                _ => false,
+            }) || !forgets;
+            let r = if known { Some(t.hub.result(0, job, 120)) } else { None };
+            let serves = t.one(app, host, &[now, new]);
+            println!("     {step} + {delay} ms: {}, {serves} serves", r.as_ref().map_or("job unknown to the deployer".into(), |r| format!("{} ({})", if r.ok { "done" } else { "failed" }, r.message)));
+            if let Some(r) = r {
+                assert_eq!(serves, if r.ok { new } else { now }, "the result must match what serves");
+            }
+            now = serves;
+        }
+    }
+}
+

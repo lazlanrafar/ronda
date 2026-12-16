@@ -5,12 +5,12 @@ mod live;
 mod sample;
 
 use flate2::{write::GzEncoder, Compression};
+use temuku_link::{check_hub, REFUSED_RETRY};
 use temuku_proto::{DiskUsage, Report};
 use sample::Sampler;
 use std::{
     env,
     io::Write,
-    net::IpAddr,
     process::ExitCode,
     sync::mpsc::{Receiver, TryRecvError},
     thread::sleep,
@@ -19,7 +19,6 @@ use std::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
-const REJECTED_RETRY: Duration = Duration::from_secs(300);
 
 struct Config {
     hub: String,
@@ -50,29 +49,6 @@ impl Config {
             scan_every: Duration::from_secs(number("TEMUKU_DISK_SCAN_HOURS", 6, 8760)? as u64 * 3600),
         })
     }
-}
-
-/// Uses the HTTP client's own URL parser, so the host checked here is the host it connects to.
-fn check_hub(url: &str, allow_http: bool) -> Result<String, String> {
-    if url.is_empty() {
-        return Err("TEMUKU_HUB is missing. Set it to the hub address, like https://temuku.example.com".into());
-    }
-    let invalid = || "TEMUKU_HUB is not a valid address. Use one like https://temuku.example.com".to_string();
-    let uri: ureq::http::Uri = url.parse().map_err(|_| invalid())?;
-    let host = uri.host().filter(|h| !h.is_empty()).ok_or_else(invalid)?;
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let loopback = host.eq_ignore_ascii_case("localhost") || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    match uri.scheme_str() {
-        Some("https") => {}
-        Some("http") if loopback || allow_http => {}
-        Some("http") => {
-            return Err("TEMUKU_HUB must start with https://, or the token can be read on the network. \
-                        Set TEMUKU_ALLOW_HTTP=1 to accept that on a private network."
-                .into())
-        }
-        _ => return Err(invalid()),
-    }
-    Ok(url.trim_end_matches('/').to_string())
 }
 
 fn gzip(report: &Report) -> std::io::Result<Vec<u8>> {
@@ -138,7 +114,7 @@ fn run(cfg: Config) -> ! {
         }
         wait = match status {
             _ if ok => interval,
-            401 => REJECTED_RETRY,
+            401 => REFUSED_RETRY,
             _ => (wait * 2).min(MAX_BACKOFF).max(interval),
         };
         if last_status != Some(status) {
@@ -187,30 +163,4 @@ fn main() -> ExitCode {
         },
     }
     ExitCode::SUCCESS
-}
-
-#[cfg(test)]
-mod tests {
-    use super::check_hub;
-
-    #[test]
-    fn https_rule() {
-        for ok in ["https://temuku.example.com", "http://localhost:8090", "http://127.0.0.1:8090", "http://[::1]:8090"] {
-            assert_eq!(check_hub(ok, false).as_deref(), Ok(ok));
-        }
-        assert_eq!(check_hub("https://r.example.com/", false).as_deref(), Ok("https://r.example.com"));
-        for bad in [
-            "",
-            "temuku.example.com",
-            "ftp://localhost",
-            "http://temuku.example.com",
-            "http://127.0.0.1.example.com",
-            "http://127.0.0.1@example.com",
-            "http://localhost.example.com",
-        ] {
-            assert!(check_hub(bad, false).is_err(), "{bad}");
-        }
-        assert!(check_hub("http://10.0.0.5:8090", true).is_ok());
-        assert!(check_hub("ftp://10.0.0.5", true).is_err());
-    }
 }

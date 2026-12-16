@@ -45,7 +45,7 @@ One job per app at a time, under `flock`. At most two pulls at once per server. 
 
 Any failure before step 4 removes the new container, and starts the old one again when it was stopped. The message says which version is active. The end of its log stays in `apps/NAME/failed.log` on the server, because it can hold secrets.
 
-After a crash or reboot the deployer reads `state.json` and the route file first. The container in the route file stays. An unfinished job before the switch is undone; after it, it is finished. While Docker or Traefik does not answer, the deployer asks again and leaves both versions alone.
+After a crash or reboot the deployer reads `state.json` and the route file first. The container in the route file stays. An unfinished job before the switch is undone; after it, it is finished. Docker may still create the container of a job that was cut off, so the deployer waits 10 s for it, and every job removes containers of versions that failed. While Docker or Traefik does not answer, the deployer asks again and leaves both versions alone.
 
 ## Container
 
