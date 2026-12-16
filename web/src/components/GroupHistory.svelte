@@ -16,14 +16,14 @@
 <Modal title={name} {onclose}>
   <div class="grid gap-4">
     <div class="justify-self-start"><RangePicker /></div>
-    {#if h.error}<p role="alert" class="text-bad">{h.error}</p>{/if}
+    {#if h.error}<p role="alert" class="alert">{h.error}</p>{/if}
     {#if h.points?.length}
       <Chart title="CPU" {...shared} series={[{ key: 'cpu' }]} format={pct} />
       <Chart title="RAM" {...shared} series={[{ key: 'mem_bytes' }]} format={bytes} binary />
     {:else if h.points}
-      <p class="text-muted">No samples in this range yet.</p>
+      <p class="text-muted-ink">No samples in this range yet.</p>
     {:else if !h.error}
-      <p class="text-muted" role="status">Loading history.</p>
+      <p class="text-muted-ink" role="status">Loading history.</p>
     {/if}
   </div>
 </Modal>

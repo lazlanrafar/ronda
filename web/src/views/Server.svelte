@@ -1,13 +1,18 @@
 <script lang="ts">
   import { api, message } from '../api'
+  import Card from '../components/Card.svelte'
   import DiskUsage from '../components/DiskUsage.svelte'
   import History from '../components/History.svelte'
+  import Icon from '../components/Icon.svelte'
   import Meters from '../components/Meters.svelte'
   import Processes from '../components/Processes.svelte'
   import ServerSettings from '../components/ServerSettings.svelte'
+  import StatCard from '../components/StatCard.svelte'
   import Status from '../components/Status.svelte'
   import Usage from '../components/Usage.svelte'
-  import { bytes, duration } from '../format'
+  import { bytes, duration, rate } from '../format'
+  import { meters } from '../meters'
+  import { route, setQuery } from '../router.svelte'
   import { store } from '../store.svelte'
   import type { ServerDetail } from '../types'
 
@@ -18,6 +23,7 @@
   const server = $derived(store.servers?.find((s) => s.id === id) ?? detail?.server)
   const lastSeen = $derived(server?.last_seen)
   const report = $derived(detail?.report)
+  const metric = $derived((['mem', 'disk', 'net'] as const).find((m) => m === route.current.query.get('chart')) ?? 'cpu')
   const facts = $derived(
     report
       ? ([
@@ -56,40 +62,52 @@
 <svelte:head><title>{server?.name ?? 'Server'}, Ronda</title></svelte:head>
 
 {#if error}
-  <p role="alert" class="text-bad mb-4">{error} <a class="link" href="/">Back to servers</a></p>
+  <p role="alert" class="alert mb-4">{error} <a class="link" href="/">Back to servers</a></p>
 {/if}
 
 {#if server && detail}
-  <div class="grid gap-4">
-    <header class="flex flex-wrap items-start justify-between gap-3">
-      <div class="min-w-0">
-        <h1 class="break-words">{server.name}</h1>
-        <Status {server} />
-      </div>
-      <button class="btn" onclick={toSettings}>Server settings</button>
+  <div class="grid grid-cols-[minmax(0,1fr)] gap-4">
+    <header class="flex flex-wrap items-center justify-between gap-3">
+      <Status {server} />
+      <button class="btn" onclick={toSettings}><Icon name="settings" />Server settings</button>
     </header>
 
-    <div class="grid gap-4 lg:grid-cols-2">
-      <section class="card" aria-label="Current use"><Meters {server} /></section>
-      <section class="card" aria-label="Machine">
-        {#if report}
-          <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 {server.status === 'offline' ? 'opacity-60' : ''}">
-            {#each facts as [label, value] (label)}
-              <dt class="text-muted">{label}</dt>
-              <dd class="min-w-0 break-words whitespace-pre-wrap">{value}</dd>
-            {/each}
-          </dl>
-        {:else}
-          <p>No report yet. Run the install command on the VPS.</p>
-          <p class="text-muted">Lost the command? Rotate the token below to get a new one.</p>
-        {/if}
-      </section>
-    </div>
+    {#if report}
+      <dl class="flex flex-wrap gap-x-8 gap-y-3 border-y border-dashed py-4 {server.status === 'offline' ? 'opacity-60' : ''}">
+        {#each facts as [label, value] (label)}
+          <div class="min-w-0">
+            <dt class="text-muted-ink text-xs">{label}</dt>
+            <dd class="mt-0.5 text-xs font-semibold break-words">{value}</dd>
+          </div>
+        {/each}
+      </dl>
+      <div class="grid grid-cols-2 gap-2 sm:gap-4 xl:grid-cols-4 {server.status === 'offline' ? 'opacity-60' : ''}" role="group" aria-label="Current use. Select one for the large chart.">
+        {#each meters(server) as m (m.key)}
+          <StatCard
+            icon={m.key === 'mem' ? 'ram' : m.key}
+            label={m.label}
+            value={m.share ? `${m.share.used}% used` : 'No data'}
+            aside={m.share ? `${m.share.left}% left` : ''}
+            note={m.trouble || m.size || `${report.cores} cores`}
+            tone={m.tone}
+            bar={m.share?.used ?? 0}
+            limit={m.limit}
+            selected={metric === m.key}
+            onclick={() => setQuery('chart', m.key === 'cpu' ? null : m.key)}
+          />
+        {/each}
+        <StatCard icon="network" label="Network" value={`${rate(report.net_rx_bps)} in`} note={`${rate(report.net_tx_bps)} out`} selected={metric === 'net'} onclick={() => setQuery('chart', 'net')} />
+      </div>
+    {:else}
+      <Card icon="server" title="No report yet" note="Run the install command on the VPS. Lost it? Rotate the token below to get a new one.">
+        <Meters {server} />
+      </Card>
+    {/if}
 
     {#if report}
-      <History {id} thresholds={server.thresholds} />
-      {#if server.status === 'offline'}<p class="text-muted">The server is offline. The lists below come from its last report.</p>{/if}
-      <div class="grid items-start gap-4 lg:grid-cols-2 {server.status === 'offline' ? 'opacity-60' : ''}">
+      <History {id} {metric} thresholds={server.thresholds} />
+      {#if server.status === 'offline'}<p class="text-muted-ink">The server is offline. The lists below come from its last report.</p>{/if}
+      <div class="grid items-start gap-4 xl:grid-cols-2 {server.status === 'offline' ? 'opacity-60' : ''}">
         <Usage {id} {report} />
         <div class="grid min-w-0 gap-4">
           <DiskUsage disks={report.disks} usage={detail.disk_usage} />
@@ -100,5 +118,5 @@
     <ServerSettings {server} />
   </div>
 {:else if !error}
-  <p class="text-muted" role="status">Loading server.</p>
+  <p class="text-muted-ink" role="status">Loading server.</p>
 {/if}

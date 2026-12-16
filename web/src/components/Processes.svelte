@@ -1,15 +1,15 @@
 <script lang="ts">
   import { bytes, pct } from '../format'
   import type { Proc } from '../types'
+  import Card from './Card.svelte'
 
   let { procs }: { procs: Proc[] } = $props()
 </script>
 
-<section class="card min-w-0">
-  <h2 class="mb-2">Top processes</h2>
-  <table class="w-full table-fixed">
+<Card icon="process" title="Top processes" note="From the last report. Names only, never arguments.">
+  <table class="w-full table-fixed text-xs">
     <thead>
-      <tr class="border-line text-muted border-b">
+      <tr class="text-muted-ink border-b">
         <th scope="col" class="py-1.5 text-left font-medium">Name</th>
         <th scope="col" class="w-20 text-right font-medium">PID</th>
         <th scope="col" class="w-16 text-right font-medium">CPU</th>
@@ -18,15 +18,15 @@
     </thead>
     <tbody>
       {#each procs as p (p.pid)}
-        <tr class="border-line border-b">
-          <td class="truncate py-1.5" title={p.name}>{p.name}</td>
-          <td class="num text-muted">{p.pid}</td>
+        <tr class="border-b">
+          <td class="truncate py-2" title={p.name}>{p.name}</td>
+          <td class="num text-muted-ink">{p.pid}</td>
           <td class="num">{pct(p.cpu_pct)}</td>
           <td class="num">{bytes(p.mem_bytes)}</td>
         </tr>
       {:else}
-        <tr><td colspan="4" class="text-muted py-2">No processes reported.</td></tr>
+        <tr><td colspan="4" class="text-muted-ink py-2">No processes reported.</td></tr>
       {/each}
     </tbody>
   </table>
-</section>
+</Card>

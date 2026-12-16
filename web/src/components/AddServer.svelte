@@ -5,6 +5,7 @@
   import Command from './Command.svelte'
   import Form from './Form.svelte'
   import Modal from './Modal.svelte'
+  import StatusMark from './StatusMark.svelte'
 
   let { onclose }: { onclose: () => void } = $props()
   let name = $state('')
@@ -22,13 +23,13 @@
   {#if enrolled}
     <div class="grid gap-4">
       <Command command={enrolled.install_command} />
-      <div role="status" class="border-line flex flex-wrap items-center gap-3 border-t pt-4">
+      <div role="status" class="flex flex-wrap items-center gap-3 border-t border-dashed pt-4">
         {#if connected}
-          <span class="bg-accent size-2 rounded-full" aria-hidden="true"></span>
+          <StatusMark status="online" />
           <span class="font-medium">Connected. The first report arrived.</span>
           <a class="link" href="/servers/{enrolled.server.id}">Open server</a>
         {:else}
-          <span class="border-muted size-2 rounded-full border motion-safe:animate-pulse" aria-hidden="true"></span>
+          <StatusMark status="pending" />
           <span>Waiting for the first report. This page updates by itself.</span>
         {/if}
       </div>

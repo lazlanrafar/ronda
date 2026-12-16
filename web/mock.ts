@@ -1,4 +1,5 @@
 // Fake hub for UI work: `bun mock.ts`, then `bun run dev`, or open http://127.0.0.1:8099 for the built app.
+// PORT changes the port; then start the dev server with HUB=http://127.0.0.1:PORT.
 // Start with SETUP=1 to see the first run. Any setup code works. Login: password "mock-password", code 123456 once TOTP is on.
 import { join, normalize } from 'node:path'
 import type { DiskItem, Group, Report, ServerDetail, ServerSummary, Settings } from './src/types'
@@ -120,7 +121,7 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
 }
 
 Bun.serve({
-  port: 8099,
+  port: Number(process.env.PORT ?? 8099),
   hostname: '127.0.0.1',
   idleTimeout: 0,
   async fetch(req) {

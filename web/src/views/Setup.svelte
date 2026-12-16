@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../api'
   import Form from '../components/Form.svelte'
+  import Gate from '../components/Gate.svelte'
   import { loadMe } from '../store.svelte'
 
   let code = $state('')
@@ -12,10 +13,7 @@
   }
 </script>
 
-<main class="mx-auto grid max-w-sm gap-4 px-4 py-16">
-  <h1>Set up Ronda</h1>
-  <p class="text-muted">The setup code is in the log of the hub. It proves that this hub is yours.</p>
-  <div class="card">
+<Gate title="Set up Ronda" note="The setup code is in the log of the hub. It proves that this hub is yours.">
     <Form run={setup} action="Set password">
       <label class="grid gap-1">
         <span>Setup code</span>
@@ -26,5 +24,4 @@
         <input class="input" type="password" bind:value={password} required minlength="10" autocomplete="new-password" />
       </label>
     </Form>
-  </div>
-</main>
+</Gate>

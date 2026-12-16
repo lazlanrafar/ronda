@@ -1,9 +1,9 @@
 <script lang="ts">
-  let { value, limit, tone = 'bg-accent' }: { value: number; limit?: number; tone?: string } = $props()
+  let { value, limit, fill = 'bg-primary' }: { value: number; limit?: number; fill?: string } = $props()
 </script>
 
 <!-- Decoration only: the number always stands next to it as text. -->
-<div class="bg-track relative h-1.5 overflow-hidden rounded-full" aria-hidden="true">
-  <div class="h-full {tone}" style:width="{Math.min(100, value)}%"></div>
-  {#if limit !== undefined}<div class="bg-ink absolute inset-y-0 w-px" style:left="{limit}%"></div>{/if}
-</div>
+<span class="bg-muted relative block h-1.5 w-full" aria-hidden="true">
+  <span class="block h-full {fill}" style:width="{Math.min(100, value)}%"></span>
+  {#if limit !== undefined}<span class="bg-ink absolute -inset-y-0.5 w-px" style:left="{limit}%"></span>{/if}
+</span>

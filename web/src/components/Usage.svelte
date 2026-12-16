@@ -4,6 +4,7 @@
   import type { Report } from '../types'
   import { usageSections, type Sort } from '../usage'
   import Bar from './Bar.svelte'
+  import Card from './Card.svelte'
   import GroupHistory from './GroupHistory.svelte'
 
   let { id, report }: { id: string; report: Report } = $props()
@@ -20,20 +21,18 @@
   let open = $state<Record<string, boolean>>({})
 </script>
 
-<section class="card min-w-0">
-  <h2>What is using it</h2>
-  <p class="text-muted mb-2">Share of the whole machine. Select a name for its history.</p>
+<Card icon="list" title="What is using it" note="Share of the whole machine. Select a name for its history.">
   {#if sections.length}
-    <table class="w-full table-fixed">
+    <table class="w-full table-fixed text-xs">
       <thead>
-        <tr class="border-line border-b">
+        <tr class="border-b">
           {#each columns as { key, label } (key)}
             <th
               scope="col"
               class="py-1 font-medium {key === 'name' ? 'text-left' : key === 'cpu' ? 'w-16 text-right' : 'w-20 text-right'}"
               aria-sort={sort === key ? (key === 'name' ? 'ascending' : 'descending') : undefined}
             >
-              <button class="min-h-8 {sort === key ? '' : 'text-muted hover:text-ink'}" onclick={() => setQuery('sort', key === 'mem' ? null : key)}>
+              <button class="min-h-8 {sort === key ? '' : 'text-muted-ink hover:text-ink'}" onclick={() => setQuery('sort', key === 'mem' ? null : key)}>
                 {label}<span aria-hidden="true">{sort !== key ? '' : key === 'name' ? ' ↑' : ' ↓'}</span>
               </button>
             </th>
@@ -45,13 +44,13 @@
         {@const flat = rows[0]?.depth === 0 && !!rows[0].group}
         {@const shown = flat && !open[title] ? rows.slice(0, FEW) : rows}
         <tbody>
-          <tr><th scope="rowgroup" colspan="3" class="text-muted pt-4 pb-1 text-left text-xs font-medium">{title}</th></tr>
+          <tr><th scope="rowgroup" colspan="3" class="small-caps pt-5 pb-1.5 text-left">{title}</th></tr>
           {#each shown as r, i (i)}
-            <tr class="border-line border-b">
-              <td class="py-1.5 {r.depth === 1 ? 'pl-4' : r.depth === 2 ? 'pl-8' : ''}">
+            <tr class="border-b">
+              <td class="py-2 {r.depth === 1 ? 'pl-4' : r.depth === 2 ? 'pl-8' : ''}">
                 {#if r.group}
                   {@const name = r.group.name}
-                  <button class="hover:text-accent block max-w-full truncate text-left underline decoration-(--c-line) underline-offset-4" title={name} onclick={() => setQuery('group', name, false)}>{r.label}</button>
+                  <button class="decoration-field block max-w-full truncate text-left underline underline-offset-2 hover:decoration-2" title={name} onclick={() => setQuery('group', name, false)}>{r.label}</button>
                 {:else}
                   <span class="block truncate {r.depth === 0 ? 'font-semibold' : ''}" title={r.label}>{r.label}</span>
                 {/if}
@@ -68,9 +67,9 @@
       {/each}
     </table>
   {:else}
-    <p class="text-muted">The agent has not reported containers or services yet.</p>
+    <p class="text-muted-ink">The agent has not reported containers or services yet.</p>
   {/if}
-</section>
+</Card>
 
 {#if group !== null}
   {#key group}<GroupHistory {id} name={group} onclose={() => setQuery('group', null)} />{/key}

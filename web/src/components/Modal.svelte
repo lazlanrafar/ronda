@@ -11,9 +11,9 @@
   }
 </script>
 
-<dialog aria-labelledby={id} {onclose} {@attach show}>
-  <div class="mb-4 flex items-start justify-between gap-3">
-    <h2 {id} class="min-w-0 pt-1.5 break-words">{title}</h2>
+<dialog class="bg-card text-ink m-auto w-[min(42rem,calc(100vw-1.5rem))] border p-4 sm:p-6" aria-labelledby={id} {onclose} {@attach show}>
+  <div class="mb-5 flex items-start justify-between gap-3 border-b border-dashed pb-4">
+    <h2 {id} class="min-w-0 pt-2 break-words">{title}</h2>
     <form method="dialog"><button class="btn">Close</button></form>
   </div>
   {@render children()}

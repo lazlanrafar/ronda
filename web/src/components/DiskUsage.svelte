@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { ago, bytes, dateTime, pct, usedLeft } from '../format'
+  import { ago, bytes, pct, usedLeft } from '../format'
   import { store } from '../store.svelte'
   import type { Disk, DiskItem, DiskUsage } from '../types'
+  import Badge from './Badge.svelte'
   import Bar from './Bar.svelte'
+  import Card from './Card.svelte'
 
   let { disks, usage }: { disks: Disk[]; usage: DiskUsage | null } = $props()
 
@@ -29,27 +31,21 @@
   // The scan covers the disk that holds the system and Docker.
   const used = $derived((disks.find((d) => d.mount === '/') ?? disks[0])?.used ?? 0)
   const share = (n: number) => (used ? (n / used) * 100 : 0)
+  const note = $derived(
+    usage ? `Scanned ${ago(usage.scanned_at, store.now)}. Share of the used space. Read only.` : 'The first scan has not arrived yet.',
+  )
   let open = $state<Record<string, boolean>>({})
 </script>
 
-<section class="card min-w-0">
-  <h2>What fills the SSD</h2>
-  <p class="text-muted mb-3">
-    {#if usage}
-      Scanned <time title={dateTime(usage.scanned_at)} datetime={new Date(usage.scanned_at * 1000).toISOString()}>{ago(usage.scanned_at, store.now)}</time>. Share of the used space. Ronda only reads, it never deletes.
-    {:else}
-      The first scan has not arrived yet.
-    {/if}
-  </p>
-
+<Card icon="disk" title="What fills the SSD" {note}>
   {#if disks.length > 1}
-    <ul class="mb-4 grid gap-2">
+    <ul class="mb-6 grid gap-3 text-xs">
       {#each disks as d (d.mount)}
         {@const p = usedLeft(d.used, d.total)}
         <li class="grid gap-1">
           <div class="flex gap-3">
-            <span class="min-w-0 flex-1 truncate font-mono text-xs" title={d.mount}>{d.mount}</span>
-            <span class="text-muted text-xs">{bytes(d.used)} of {bytes(d.total)}</span>
+            <span class="min-w-0 flex-1 truncate text-xs" title={d.mount}>{d.mount}</span>
+            <span class="text-muted-ink text-xs">{bytes(d.used)} of {bytes(d.total)}</span>
             <span>{p.used}% used</span>
           </div>
           <Bar value={p.used} />
@@ -58,23 +54,23 @@
     </ul>
   {/if}
 
-  <div class="grid grid-cols-[minmax(0,1fr)] gap-5">
+  <div class="grid grid-cols-[minmax(0,1fr)] gap-6 text-xs">
     {#each kinds as { kind, items, total, unused } (kind)}
       {@const shown = open[kind] ? items : items.slice(0, FEW)}
       <section>
-        <div class="border-line flex flex-wrap items-baseline gap-x-3 border-b pb-1">
-          <h3 class="flex-1">{KINDS[kind] ?? kind}</h3>
-          {#if unused}<span class="text-muted text-xs">{bytes(unused)} unused</span>{/if}
+        <div class="flex flex-wrap items-baseline gap-x-3 border-b pb-1">
+          <h3 class="flex-1 text-[13px] font-medium">{KINDS[kind] ?? kind}</h3>
+          {#if unused}<span class="text-muted-ink text-xs">{bytes(unused)} unused</span>{/if}
           <span class="font-semibold">{bytes(total)}</span>
           <span class="w-11 text-right">{pct(share(total))}</span>
         </div>
         <ul>
           {#each shown as item, i (i)}
-            <li class="border-line flex items-center gap-x-3 border-b py-1.5">
+            <li class="flex items-center gap-x-3 border-b py-2">
               <span class="min-w-0 flex-1 truncate" title={item.name}>{item.name}</span>
-              {#if item.unused}<span class="border-line text-muted rounded border px-1.5 text-xs">unused</span>{/if}
+              {#if item.unused}<Badge>unused</Badge>{/if}
               <span class="num">{bytes(item.bytes)}</span>
-              <span class="num text-muted w-11">{pct(share(item.bytes))}</span>
+              <span class="num text-muted-ink w-11">{pct(share(item.bytes))}</span>
             </li>
           {/each}
         </ul>
@@ -84,4 +80,4 @@
       </section>
     {/each}
   </div>
-</section>
+</Card>

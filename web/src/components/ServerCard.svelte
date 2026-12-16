@@ -1,28 +1,35 @@
 <script lang="ts">
   import { bytes } from '../format'
   import type { ServerSummary } from '../types'
+  import Icon from './Icon.svelte'
   import Meters from './Meters.svelte'
   import Status from './Status.svelte'
 
   let { server: s }: { server: ServerSummary } = $props()
 </script>
 
-<li class="card hover:border-muted relative grid content-start gap-3">
-  <div>
-    <h2 class="break-words">
-      <!-- The link covers the whole card. -->
-      <a href="/servers/{s.id}" class="after:absolute after:inset-0 after:rounded-lg">{s.name}</a>
-    </h2>
-    <Status server={s} />
+<li class="bg-card hover:border-field relative grid content-start gap-5 border p-4 sm:p-6">
+  <div class="flex items-start gap-3">
+    <span class="bg-tile text-muted-ink grid size-[34px] shrink-0 place-items-center border"><Icon name="server" /></span>
+    <div class="grid min-w-0 gap-1.5">
+      <h2 class="break-words">
+        <!-- The link covers the whole card. -->
+        <a href="/servers/{s.id}" class="after:absolute after:inset-0">{s.name}</a>
+      </h2>
+      <Status server={s} />
+    </div>
   </div>
   <Meters server={s} />
   {#if s.top}
-    <p class="text-muted border-line flex gap-2 border-t pt-3 {s.status === 'offline' ? 'opacity-60' : ''}">
-      <span class="shrink-0">Largest user</span>
-      <span class="text-ink min-w-0 flex-1 truncate" title={s.top.name}>{s.top.name}</span>
-      <span class="shrink-0">{bytes(s.top.mem_bytes)} RAM</span>
-    </p>
+    <div class="bg-tile mt-auto flex items-center gap-3 border px-3 py-2 {s.status === 'offline' ? 'opacity-60' : ''}">
+      <span class="bg-primary h-8 w-1.5 shrink-0" aria-hidden="true"></span>
+      <span class="grid min-w-0 flex-1">
+        <span class="text-muted-ink text-[10px]">Largest user</span>
+        <span class="truncate text-xs font-semibold" title={s.top.name}>{s.top.name}</span>
+      </span>
+      <span class="text-xs whitespace-nowrap">{bytes(s.top.mem_bytes)} RAM</span>
+    </div>
   {:else if s.status === 'pending'}
-    <p class="text-muted border-line border-t pt-3">Lost the install command? Open the server and rotate its token.</p>
+    <p class="text-muted-ink text-xs">Lost the install command? Open the server and rotate its token.</p>
   {/if}
 </li>

@@ -1,69 +1,86 @@
 @import 'tailwindcss';
 
+/* Geist Mono, SIL Open Font License, see public/geist-mono-OFL.txt. Latin subset only. */
+@font-face {
+  font-family: 'Geist Mono';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2') format('woff2');
+}
+
 :root {
   color-scheme: light dark;
-  --c-bg: #f4f6f7;
-  --c-surface: #ffffff;
-  --c-line: #d9dfe2;
-  --c-field: #7f8c93;
-  --c-track: #e3e9eb;
-  --c-ink: #182024;
-  --c-muted: #56636a;
-  --c-accent: #0b6a88;
-  --c-on-accent: #ffffff;
-  --c-warn: #8f5800;
-  --c-bad: #b42318;
+  --c-bg: #ffffff;
+  --c-card: #ffffff;
+  --c-tile: #fcfcfc;
+  --c-muted: #f5f5f5;
+  --c-muted-ink: #6b6b6b;
+  --c-line: #e5e5e5;
+  --c-field: #949494;
+  --c-ink: #0a0a0a;
+  --c-primary: #171717;
+  --c-on-primary: #fafafa;
+  --c-sidebar: #fafafa;
+  --c-ok: #007a55;
+  --c-warn: #a04600;
+  --c-bad: #d0000a;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --c-bg: #12171a;
-    --c-surface: #1a2125;
-    --c-line: #2c363b;
-    --c-field: #6b7a82;
-    --c-track: #2a343a;
-    --c-ink: #e6ecee;
-    --c-muted: #9aa8af;
-    --c-accent: #5cb6d1;
-    --c-on-accent: #0d1a1f;
-    --c-warn: #e5ac45;
-    --c-bad: #ff8375;
+    --c-bg: #0a0a0a;
+    --c-card: #171717;
+    --c-tile: #1a1a1a;
+    --c-muted: #262626;
+    --c-muted-ink: #a1a1a1;
+    --c-line: rgb(255 255 255 / 0.1);
+    --c-field: rgb(255 255 255 / 0.38);
+    --c-ink: #fafafa;
+    --c-primary: #e5e5e5;
+    --c-on-primary: #171717;
+    --c-sidebar: #171717;
+    --c-ok: #2fd19b;
+    --c-warn: #fbbf24;
+    --c-bad: #ff6467;
   }
 }
 
 @theme inline {
+  --font-sans: system-ui, sans-serif;
+  --font-mono: 'Geist Mono', ui-monospace, monospace;
   --color-bg: var(--c-bg);
-  --color-surface: var(--c-surface);
-  --color-line: var(--c-line);
-  --color-track: var(--c-track);
-  --color-ink: var(--c-ink);
+  --color-card: var(--c-card);
+  --color-tile: var(--c-tile);
   --color-muted: var(--c-muted);
-  --color-accent: var(--c-accent);
+  --color-muted-ink: var(--c-muted-ink);
+  --color-line: var(--c-line);
+  --color-field: var(--c-field);
+  --color-ink: var(--c-ink);
+  --color-primary: var(--c-primary);
+  --color-on-primary: var(--c-on-primary);
+  --color-sidebar: var(--c-sidebar);
+  --color-ok: var(--c-ok);
   --color-warn: var(--c-warn);
   --color-bad: var(--c-bad);
 }
 
 @layer base {
   body {
-    @apply bg-bg text-ink text-sm;
-    font-family: system-ui, sans-serif;
+    @apply bg-bg text-ink font-mono text-[13px];
     font-variant-numeric: tabular-nums;
   }
+  * {
+    border-color: var(--c-line);
+  }
   :focus-visible {
-    outline: 2px solid var(--c-accent);
+    outline: 2px solid var(--c-ink);
     outline-offset: 2px;
   }
   main:focus {
     outline: none;
   }
-  h1 {
-    @apply text-xl font-semibold;
-  }
   h2 {
-    @apply text-base font-semibold;
-  }
-  h3 {
-    @apply font-semibold;
+    @apply text-sm font-medium;
   }
   button,
   summary {
@@ -72,48 +89,46 @@
   button:disabled {
     cursor: default;
   }
-  dialog {
-    @apply bg-surface text-ink border-line m-auto w-[min(40rem,calc(100vw-1.5rem))] rounded-lg border p-5;
-  }
   dialog::backdrop {
     background: rgb(0 0 0 / 0.5);
   }
 }
 
 @layer components {
-  .card {
-    @apply bg-surface border-line rounded-lg border p-4;
-  }
   .btn {
-    @apply border-line bg-surface inline-flex min-h-9 items-center justify-center rounded-md border px-3 font-medium whitespace-nowrap;
-    &:hover:not(:disabled) {
-      border-color: var(--c-field);
-    }
-    &:disabled {
-      opacity: 0.55;
-    }
+    @apply bg-card hover:bg-muted inline-flex min-h-9 items-center justify-center gap-2 border px-4 text-xs font-semibold whitespace-nowrap disabled:opacity-50;
   }
   .btn-primary {
-    background: var(--c-accent);
-    border-color: var(--c-accent);
-    color: var(--c-on-accent);
+    @apply bg-primary text-on-primary border-primary;
+    &:hover {
+      background: var(--c-primary);
+      opacity: 0.88;
+    }
+    &:disabled {
+      opacity: 0.5;
+    }
   }
   .btn-danger {
     color: var(--c-bad);
     border-color: var(--c-bad);
   }
   .input {
-    @apply bg-surface min-h-9 w-full rounded-md border px-2.5;
-    border-color: var(--c-field);
+    @apply bg-bg border-field placeholder:text-muted-ink min-h-9 w-full border px-3 text-[13px] disabled:opacity-50;
     /* 16px stops iOS from zooming into the field. */
     @media (pointer: coarse) {
       font-size: 16px;
     }
   }
   .link {
-    @apply text-accent underline underline-offset-2;
+    @apply underline underline-offset-4;
   }
   .num {
     @apply text-right whitespace-nowrap;
+  }
+  .small-caps {
+    @apply text-muted-ink text-[10px] font-medium tracking-wider uppercase;
+  }
+  .alert {
+    color: var(--c-bad);
   }
 }

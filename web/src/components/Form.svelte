@@ -35,10 +35,10 @@
 
 <form class="grid gap-3" {onsubmit}>
   {@render children?.()}
-  {#if error}<p role="alert" class="text-bad">{error}</p>{/if}
+  {#if error}<p role="alert" class="alert">{error}</p>{/if}
   <div class="flex flex-wrap items-center gap-3">
     <button class="btn {danger ? 'btn-danger' : 'btn-primary'}" disabled={busy || disabled}>{action}</button>
     {@render extra?.()}
-    <span role="status" class="text-muted">{ok ? done : ''}</span>
+    <span role="status" class="text-muted-ink">{ok ? done : ''}</span>
   </div>
 </form>

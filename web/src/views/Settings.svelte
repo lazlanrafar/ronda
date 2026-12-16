@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api, message } from '../api'
+  import Card from '../components/Card.svelte'
   import Form from '../components/Form.svelte'
   import Totp from '../components/Totp.svelte'
   import type { Settings } from '../types'
@@ -31,12 +32,10 @@
 
 <svelte:head><title>Settings, Ronda</title></svelte:head>
 
-<div class="grid max-w-2xl gap-4">
-  <h1>Settings</h1>
-  {#if error}<p role="alert" class="text-bad">{error}</p>{/if}
+<div class="grid max-w-3xl gap-4">
+  {#if error}<p role="alert" class="alert">{error}</p>{/if}
   {#if saved}
-    <section class="card grid gap-4">
-      <h2>Alerts</h2>
+    <Card icon="bell" title="Alerts" note="One message when an alert opens, one when it ends.">
       <Form run={save} action="Save" done="Saved." disabled={!changed}>
         <label class="grid gap-1">
           <span>Telegram bot token</span>
@@ -50,7 +49,7 @@
           />
         </label>
         {#if saved.telegram_token_set}
-          <label class="flex items-center gap-2"><input type="checkbox" class="accent-accent size-4" bind:checked={clearToken} /> Remove the saved token</label>
+          <label class="flex items-center gap-2"><input type="checkbox" class="accent-primary size-4" bind:checked={clearToken} /> Remove the saved token</label>
         {/if}
         <label class="grid gap-1">
           <span>Telegram chat id</span>
@@ -59,17 +58,17 @@
         <label class="grid gap-1">
           <span>Ping URL</span>
           <input class="input" type="url" bind:value={pingUrl} autocomplete="off" placeholder="https://hc-ping.com/your-id" />
-          <span class="text-muted">The hub calls this URL while it runs. An outside service such as Healthchecks.io then tells you when the hub itself is down.</span>
+          <span class="text-muted-ink">The hub calls this URL while it runs. An outside service such as Healthchecks.io then tells you when the hub itself is down.</span>
         </label>
       </Form>
-      <div class="border-line border-t pt-4">
+      <div class="mt-5 border-t border-dashed pt-5">
         <Form run={() => api('POST', '/settings/test-telegram')} action="Send a test message" done="Sent. Check Telegram." disabled={changed || !saved.telegram_token_set || !saved.telegram_chat_id}>
-          <p class="text-muted">{changed ? 'Save first. The test uses the saved settings.' : 'Sends one message with the saved bot token and chat id.'}</p>
+          <p class="text-muted-ink">{changed ? 'Save first. The test uses the saved settings.' : 'Sends one message with the saved bot token and chat id.'}</p>
         </Form>
       </div>
-    </section>
+    </Card>
     <Totp />
   {:else if !error}
-    <p class="text-muted" role="status">Loading settings.</p>
+    <p class="text-muted-ink" role="status">Loading settings.</p>
   {/if}
 </div>

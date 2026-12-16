@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../api'
   import { loadMe, store } from '../store.svelte'
+  import Card from './Card.svelte'
   import Form from './Form.svelte'
 
   let start = $state.raw<{ secret: string; otpauth_url: string } | null>(null)
@@ -22,8 +23,8 @@
   </label>
 {/snippet}
 
-<section class="card grid gap-4">
-  <h2>Two-step login</h2>
+<Card icon="lock" title="Two-step login" note="A code from your phone on top of the password.">
+  <div class="grid gap-4">
   {#if store.me?.totp_enabled}
     <p>On. Login asks for a code from your authenticator app.</p>
     <Form run={() => finish('/totp/disable', { password, code: code.trim() })} action="Turn off" danger>
@@ -35,7 +36,7 @@
     </Form>
   {:else if start}
     <p>Add this secret to your authenticator app, then type the code it shows.</p>
-    <p class="bg-track rounded-md p-3 font-mono break-all select-all">{start.secret}</p>
+    <p class="bg-tile border p-3 break-all select-all">{start.secret}</p>
     <p><a class="link" href={start.otpauth_url}>Open in an authenticator app on this device</a></p>
     <Form run={() => finish('/totp/enable', { code: code.trim() })} action="Turn on">{@render codeField()}</Form>
   {:else}
@@ -43,4 +44,5 @@
       <p>Off. Login only needs the password.</p>
     </Form>
   {/if}
-</section>
+  </div>
+</Card>

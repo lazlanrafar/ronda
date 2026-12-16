@@ -4,6 +4,7 @@
   import { go } from '../router.svelte'
   import { dropServer, putServer } from '../store.svelte'
   import type { Enrolled, ServerSummary } from '../types'
+  import Card from './Card.svelte'
   import Command from './Command.svelte'
   import Form from './Form.svelte'
   import Modal from './Modal.svelte'
@@ -46,8 +47,7 @@
   </label>
 {/snippet}
 
-<section id="settings" tabindex="-1" class="card grid gap-6 outline-none">
-  <h2>Settings of this server</h2>
+<Card id="settings" icon="settings" title="Settings of this server" note="Name, alert limits, token.">
   <div class="grid gap-x-8 gap-y-6 lg:grid-cols-2">
     <Form run={() => save({ name: name.trim() })} action="Rename" done="Saved." disabled={!name.trim() || name.trim() === server.name}>
       <label class="grid gap-1">
@@ -58,7 +58,7 @@
 
     <Form run={() => save({ thresholds: limits })} action="Save limits" done="Saved.">
       <fieldset class="grid grid-cols-2 gap-3">
-        <legend class="text-muted mb-2">Alert when a value stays at or over its limit.</legend>
+        <legend class="text-muted-ink mb-2">Alert when a value stays at or over its limit.</legend>
         {@render limit('CPU %', 'cpu', 1, 100)}
         {@render limit('RAM %', 'mem', 1, 100)}
         {@render limit('SSD %', 'disk', 1, 100)}
@@ -66,11 +66,11 @@
       </fieldset>
     </Form>
   </div>
-  <div class="border-line flex flex-wrap gap-3 border-t pt-4">
+  <div class="mt-6 flex flex-wrap gap-3 border-t border-dashed pt-5">
     <button class="btn" onclick={() => (dialog = 'rotate')}>Rotate token</button>
     <button class="btn btn-danger" onclick={() => (dialog = 'delete')}>Delete server</button>
   </div>
-</section>
+</Card>
 
 {#if dialog === 'rotate'}
   <Modal title="Rotate the token of {server.name}" onclose={close}>

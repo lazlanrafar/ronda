@@ -16,13 +16,31 @@
     limit?: number
     binary?: boolean
     sync: string
+    /** The main chart: taller, with a headline number and a row of totals. */
+    big?: boolean
   }
-  let { title, points, from, to, series, format, max, limit, binary = false, sync }: Props = $props()
+  let { title, points, from, to, series, format, max, limit, binary = false, sync, big = false }: Props = $props()
 
   const rows = $derived(withGaps(points) as T[])
   const columns = $derived(series.map((s) => rows.map((p) => (p[s.key] as number | undefined) ?? null)))
   let hover = $state<number | null>(null)
   const at = $derived(hover !== null && hover < rows.length ? hover : rows.length - 1)
+  const height = $derived(big ? 280 : 130)
+  const stats = $derived(
+    !big
+      ? []
+      : series.flatMap((s, i) => {
+          const known = columns[i]!.filter((v) => v !== null)
+          if (!known.length) return []
+          const total = known.reduce((a, b) => a + b, 0)
+          const tail = s.label ? `, ${s.label}` : ''
+          const all = [
+            { label: `Average${tail}`, value: total / known.length },
+            { label: `Highest${tail}`, value: known.reduce((a, b) => Math.max(a, b)) },
+          ]
+          return series.length > 1 ? all : [...all, { label: 'Lowest', value: known.reduce((a, b) => Math.min(a, b)) }]
+        }),
+  )
   const summary = $derived(
     series
       .map((s, i) => {
@@ -36,12 +54,12 @@
 
   function draw(el: HTMLElement) {
     const css = (name: string) => () => getComputedStyle(el).getPropertyValue(name)
-    const grid = { stroke: css('--c-line'), width: 1 }
-    const axis = { stroke: css('--c-muted'), grid, ticks: { show: false }, font: '11px system-ui' }
+    const grid = { stroke: css('--c-line'), width: 1, dash: [3, 3] }
+    const axis = { stroke: css('--c-muted-ink'), grid, ticks: { show: false }, font: '10px "Geist Mono", monospace' }
     const plot = new uPlot(
       {
         width: el.clientWidth || 300,
-        height: 140,
+        height,
         legend: { show: false },
         cursor: { y: false, drag: { x: false, y: false }, sync: { key: sync } },
         scales: {
@@ -51,6 +69,7 @@
         axes: [
           {
             ...axis,
+            grid: { show: false },
             space: 64,
             size: 24,
             values: (_u, splits) => {
@@ -69,7 +88,8 @@
         series: [
           {},
           ...series.map((s) => ({
-            stroke: css(s.quiet ? '--c-muted' : '--c-accent'),
+            stroke: css(s.quiet ? '--c-muted-ink' : '--c-primary'),
+            fill: s.quiet ? undefined : css('--c-muted'),
             width: 1.5,
             dash: s.quiet ? [4, 3] : undefined,
             points: { show: false },
@@ -82,7 +102,7 @@
               if (limit === undefined) return
               const y = Math.round(u.valToPos(limit, 'y', true))
               u.ctx.save()
-              u.ctx.strokeStyle = css('--c-muted')()
+              u.ctx.strokeStyle = css('--c-ink')()
               u.ctx.setLineDash([2, 4])
               u.ctx.beginPath()
               u.ctx.moveTo(u.bbox.left, y)
@@ -98,10 +118,11 @@
     )
     $effect(() => plot.setData([rows.map((p) => p.t), ...columns] as uPlot.AlignedData))
 
-    const resize = new ResizeObserver(() => plot.setSize({ width: el.clientWidth, height: 140 }))
+    const resize = new ResizeObserver(() => plot.setSize({ width: el.clientWidth, height }))
     resize.observe(el)
     const dark = matchMedia('(prefers-color-scheme: dark)')
     const repaint = () => plot.redraw()
+    document.fonts.load('10px "Geist Mono"').then(repaint, () => {})
     dark.addEventListener('change', repaint)
     return () => {
       dark.removeEventListener('change', repaint)
@@ -111,20 +132,53 @@
   }
 </script>
 
+{#snippet legend()}
+  {#if limit !== undefined}<span class="text-muted-ink text-xs"><span class="border-ink mr-1.5 inline-block w-4 border-t border-dotted align-middle"></span>{limit}% limit</span>{/if}
+  {#each series as s (s.key)}
+    {#if s.label}
+      <span class="text-muted-ink text-xs"><span class="mr-1.5 inline-block w-4 border-t-2 align-middle {s.quiet ? 'border-muted-ink border-dashed' : 'border-primary'}"></span>{s.label}</span>
+    {/if}
+  {/each}
+{/snippet}
+
+{#snippet values(separator: string)}
+  {#each series as s, i (s.key)}
+    {@const value = columns[i]?.[at]}
+    <span>{i ? separator : ''}{value == null ? 'no data' : format(value)}</span>
+  {/each}
+{/snippet}
+
 <figure class="min-w-0">
-  <figcaption class="mb-1 flex flex-wrap items-baseline gap-x-3">
-    <span class="font-medium">{title}</span>
-    {#if limit !== undefined}<span class="text-muted text-xs">dotted line: {limit}% limit</span>{/if}
-    <span class="ml-auto flex flex-wrap gap-x-3" aria-hidden="true">
-      {#if rows[at]}<span class="text-muted">{dateTime(rows[at].t)}</span>{/if}
-      {#each series as s, i (s.key)}
-        {@const value = columns[i]?.[at]}
-        <span>
-          {#if s.label}<span class="mr-1 inline-block w-4 border-t-2 align-middle {s.quiet ? 'border-muted border-dashed' : 'border-accent'}"></span>{s.label}{/if}
-          <span class="font-semibold">{value == null ? 'no data' : format(value)}</span>
-        </span>
+  {#if big}
+    <figcaption>
+      <span class="text-lg font-medium">{title}</span>
+      <div class="mt-2 flex flex-wrap items-end justify-between gap-x-6 gap-y-2" aria-hidden="true">
+        <div class="flex flex-wrap items-baseline gap-x-4">
+          <span class="flex flex-wrap gap-x-3 {series.length > 1 ? 'text-xl sm:text-3xl' : 'text-3xl'}">{@render values('/ ')}</span>
+          {#if rows[at]}<span class="text-muted-ink text-xs">{dateTime(rows[at].t)}</span>{/if}
+        </div>
+        <div class="flex gap-x-4">{@render legend()}</div>
+      </div>
+    </figcaption>
+    <dl class="my-5 grid grid-cols-2 gap-4 border-t border-dashed pt-4 sm:grid-cols-4">
+      {#each stats as { label, value } (label)}
+        <div>
+          <dt class="text-muted-ink text-xs">{label}</dt>
+          <dd class="mt-1 text-base font-semibold">{format(value)}</dd>
+        </div>
       {/each}
-    </span>
-  </figcaption>
+    </dl>
+  {:else}
+    <figcaption class="mb-2 grid gap-1">
+      <span class="flex flex-wrap items-baseline justify-between gap-x-3">
+        <span class="font-medium">{title}</span>
+        <span class="flex gap-x-3">{@render legend()}</span>
+      </span>
+      <span class="flex flex-wrap items-baseline justify-between gap-x-3" aria-hidden="true">
+        <span class="flex flex-wrap gap-x-2 font-semibold">{@render values('/ ')}</span>
+        {#if rows[at]}<span class="text-muted-ink text-xs">{dateTime(rows[at].t)}</span>{/if}
+      </span>
+    </figcaption>
+  {/if}
   <div role="img" aria-label="{title}: {summary}" {@attach draw}></div>
 </figure>

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, ApiFailure } from '../api'
   import Form from '../components/Form.svelte'
+  import Gate from '../components/Gate.svelte'
   import { loadMe } from '../store.svelte'
 
   let password = $state('')
@@ -21,9 +22,7 @@
   }
 </script>
 
-<main class="mx-auto grid max-w-sm gap-4 px-4 py-16">
-  <h1>Log in to Ronda</h1>
-  <div class="card">
+<Gate title="Log in to Ronda" note="Use the password of this hub.">
     <Form run={login} action="Log in">
       <label class="grid gap-1">
         <span>Password</span>
@@ -36,5 +35,4 @@
         </label>
       {/if}
     </Form>
-  </div>
-</main>
+</Gate>
