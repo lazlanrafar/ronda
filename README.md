@@ -2,40 +2,102 @@
 
 A light monitor for your Linux servers. It shows how much CPU, RAM and SSD is left on each VPS, and what is using the rest.
 
+![All servers with their use over 24 hours](docs/images/servers.jpg)
+
 - One hub, one small agent per server. Adding a server is one command.
 - Usage per Coolify project and app, container, systemd service and process.
 - What fills the SSD: images, volumes, build cache, logs and folders.
 - 30 days of history and Telegram alerts.
 
-Docker and Coolify are optional. The agent supports Ubuntu and Debian on amd64 and arm64.
+The agent took about 2 MB of RAM and 0.24% of one core in our test (arm64, 10 containers, a report every 10 seconds).
+
+![Use per Coolify project and app](docs/images/apps.jpg)
 
 ## Install the hub
 
-**Coolify:** add a Docker image resource with `ghcr.io/lazlanrafar/ronda:latest`, port `8090`, a volume on `/data`, your domain, and `RONDA_PUBLIC_URL=https://your-domain`.
+The hub needs an https address. Pick one way.
 
-**Docker Compose:** `RONDA_PUBLIC_URL=https://your-domain docker compose up -d`, then point an https proxy at port 8090.
+**Coolify.** Add a Docker image resource:
 
-Open the hub and enter the setup code from its log.
+| Setting | Value |
+|---|---|
+| Image | `ghcr.io/lazlanrafar/ronda:latest` |
+| Port | `8090` |
+| Volume | `/data` |
+| Domain | your address |
+| Environment | `RONDA_PUBLIC_URL=https://ronda.example.com` |
+
+**Docker Compose.** With [docker-compose.yml](docker-compose.yml):
+
+```sh
+RONDA_PUBLIC_URL=https://ronda.example.com docker compose up -d
+```
+
+**Without Docker**, on Ubuntu or Debian:
+
+```sh
+curl -fsSL https://github.com/lazlanrafar/ronda/releases/latest/download/install-hub.sh | sudo sh -s -- --url https://ronda.example.com
+```
+
+The last two listen on `127.0.0.1:8090` and need an https proxy in front. With Caddy, this is the whole configuration:
+
+```
+ronda.example.com {
+	reverse_proxy 127.0.0.1:8090
+}
+```
+
+Then open the address and enter the setup code from the log (`docker logs`, the Coolify log, or `journalctl -u ronda-hub`). Turn on two-step login under **Hub settings**.
 
 ## Add a server
 
-Choose **Add server** in the hub and run the command it shows on that server. The agent connects out to the hub, so the server opens no port. Run the same command again to update.
+Open the server menu, choose **Add server** and run the command it shows on that server. The agent connects out to the hub, so the server opens no port. It supports Ubuntu and Debian on amd64 and arm64. Docker and Coolify are optional.
 
-Remove it with `curl -fsSL https://your-hub/install.sh | sudo sh -s -- --uninstall`.
+## Alerts
+
+Ronda sends one message when an alert opens and one when it ends. The limits are 90% CPU for 10 minutes, 90% RAM for 2 minutes, 85% SSD and 2 minutes offline. Change them per server under **Server settings**.
+
+1. In Telegram, send `/newbot` to @BotFather and copy the token.
+2. Send any message to your new bot.
+3. Open `https://api.telegram.org/bot<TOKEN>/getUpdates` and copy the number at `chat`, `id`.
+4. Enter both under **Hub settings**, save, and send a test message.
+
+When the hub's own server goes down, its alerts stop too. Create a check at a service such as Healthchecks.io and enter its ping URL under **Hub settings**. That service then tells you.
+
+## Update and remove
+
+| | Update | Remove |
+|---|---|---|
+| Hub in Docker | pull the new image and start it again | remove the container and the volume |
+| Hub without Docker | run `install-hub.sh` again, without options | the same script with `--uninstall`; data stays in `/var/lib/ronda` |
+| Agent | run `install.sh` from the hub again, without options | the same script with `--uninstall`, then delete the server in the hub |
+
+Update the hub first. It marks agents that are behind. The agent script is at `https://ronda.example.com/install.sh`:
+
+```sh
+curl -fsSL https://ronda.example.com/install.sh | sudo sh
+```
+
+## Forgot the password
+
+This sets a new one, turns two-step login off and ends every session.
+
+```sh
+docker exec -i CONTAINER /ronda-hub reset-password
+sudo runuser -u ronda -- env RONDA_DATA_DIR=/var/lib/ronda ronda-hub reset-password
+```
 
 ## Security
 
 - Data goes from agent to hub only. The hub cannot run anything on your servers. The install command does trust the hub, because it downloads the agent from it.
 - The agent runs as root, because Docker access and folder sizes need it. Its systemd unit blocks direct writes to the file system, but access to the Docker socket still equals root. The agent only sends read requests to it.
 - Each server has its own token, which you can rotate. Processes are reported by name, never with arguments.
-- Protect the hub with TOTP, under Settings.
 - Failed logins are limited. A browser that logged in before keeps its own limit, so an attack does not lock you out of it. From a new browser, restart the hub to clear the limit.
-- Forgot the password? Run `ronda-hub reset-password` in the hub and type a new one. This also turns TOTP off.
-
-If the hub's server goes down, so do its alerts. Set a ping URL from a service such as Healthchecks.io under Settings to hear about that.
 
 ## Develop
 
-Run `scripts/check.sh` before a push: it lints, tests and builds everything. For the UI, in `web`: `bun install`, `bun run dev`. The API is in [docs/contract.md](docs/contract.md).
+Run `scripts/check.sh` before a push: it lints, tests and builds everything. It needs Rust, bun and Docker.
+
+For the UI, in `web`: `bun install`, then `PORT=8099 bun mock.ts` for made-up data and `bun run dev` in a second terminal. The API is in [docs/contract.md](docs/contract.md).
 
 MIT licensed.

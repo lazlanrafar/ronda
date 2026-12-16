@@ -17,21 +17,21 @@ let settings: Settings = { telegram_token_set: false, telegram_chat_id: '', ping
 const g = (kind: Group['kind'], name: string, cpu_pct: number, mb: number, project?: string, app?: string): Group =>
   ({ kind, name, cpu_pct, mem_bytes: mb * MB, project, app })
 const groups = [
-  g('coolify', 'api-k8s0c4w', 12.4, 1420, 'Boxling', 'api'), g('coolify', 'web-x4c8k0s', 3.1, 380, 'Boxling', 'web'),
-  g('coolify', 'postgres-z0k4', 4.2, 910, 'Boxling', 'supabase'), g('coolify', 'kong-z0k4', 0.6, 240, 'Boxling', 'supabase'),
-  g('coolify', 'studio-a-very-long-container-name-z0k4-that-must-not-break-the-table', 0.1, 190, 'Boxling', 'supabase'),
+  g('coolify', 'api-k8s0c4w', 12.4, 1420, 'Shop', 'api'), g('coolify', 'web-x4c8k0s', 3.1, 380, 'Shop', 'web'),
+  g('coolify', 'postgres-z0k4', 4.2, 910, 'Shop', 'supabase'), g('coolify', 'kong-z0k4', 0.6, 240, 'Shop', 'supabase'),
+  g('coolify', 'studio-a-very-long-container-name-z0k4-that-must-not-break-the-table', 0.1, 190, 'Shop', 'supabase'),
   g('coolify', 'blog-w0o8', 0.3, 160, 'Personal', 'blog'), g('container', 'coolify', 2.2, 410), g('container', 'coolify-proxy', 0.8, 60),
   ...['docker', 'ssh', 'cron', 'systemd-journald', 'ronda-agent', 'fail2ban', 'containerd', 'rsyslog', 'snapd', 'ufw', 'chrony', 'dbus', 'polkit', 'udisks2', 'getty@tty1'].map((n, i) => g('service', `${n}.service`, 1.2 / (i + 1), 140 / (i + 1))),
 ]
 const d = (kind: DiskItem['kind'], name: string, gb: number, unused = false): DiskItem => ({ kind, name, bytes: gb * GB, unused })
 const items = [
   d('image', 'ghcr.io/acme/api:9f2c1ab', 2.1), d('image', 'ghcr.io/acme/api:77d0e1c', 2.1, true), d('image', 'postgres:18', 0.6), d('image', 'ghcr.io/acme/web:1', 0.4),
-  d('image', 'redis:8', 0.1), d('image', 'node:24', 1.1, true), d('image', 'traefik:v3', 0.2), d('volume', 'boxling_postgres-data', 31.5), d('volume', 'old_minio', 12.2, true),
+  d('image', 'redis:8', 0.1), d('image', 'node:24', 1.1, true), d('image', 'traefik:v3', 0.2), d('volume', 'shop_postgres-data', 31.5), d('volume', 'old_minio', 12.2, true),
   d('build_cache', 'build cache', 24.8, true), d('log', '/var/log/journal', 3.9), d('container', 'api-k8s0c4w', 0.3), d('folder', '/data/coolify/backups', 18.4), d('folder', '/home', 2.2),
 ]
 const summary = (id: string, name: string, over: Partial<ServerSummary>): ServerSummary => ({
   id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '0.1.0', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
-  disk_used: 74 * GB, disk_total: 193 * GB, top: { name: 'Boxling / api', cpu_pct: 12.4, mem_bytes: 1420 * MB }, alerts: [], thresholds: { ...thresholds }, ...over,
+  disk_used: 74 * GB, disk_total: 193 * GB, top: { name: 'Shop / api', cpu_pct: 12.4, mem_bytes: 1420 * MB }, alerts: [], thresholds: { ...thresholds }, ...over,
 })
 const empty = { cpu_pct: null, mem_used: null, mem_total: null, disk_used: null, disk_total: null, top: null, agent_version: null, last_seen: null }
 let servers = [

@@ -35,8 +35,10 @@ jobs:
     runs-on: ubuntu-24.04
     permissions: { contents: write, packages: write, id-token: write, attestations: write }
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { pattern: "dist-*", path: dist, merge-multiple: true }
+      - run: cp install/hub.sh dist/install-hub.sh
       - uses: actions/attest-build-provenance@v2
         with: { subject-path: "dist/*" }
       - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes -R "$GITHUB_REPOSITORY"
