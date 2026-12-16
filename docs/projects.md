@@ -1,0 +1,92 @@
+# Projects contract
+
+A project is one canvas of services on one server. Services use each other's variables, and the canvas draws a line for each use. This page adds to [deployer.md](deployer.md); what it does not mention stays as it is there.
+
+## Model
+
+- **Project**: belongs to one server, has a name (`check::name`, at most 20 characters, unique per server), shared variables and services.
+- **App**: what deployer.md calls an app, now inside a project. `name` is unique in the project. The deployer knows it as `PROJECT-NAME` (`slug`), which is also its host name for the other containers. The slug never changes, also when the project gets another title, and is unique per server.
+- **External service**: a database or another service that runs already, for example in Coolify. It has a name, an icon and variables. Temuku never starts, stops or changes it.
+- Names share one space per project. `shared` is reserved.
+
+All services of a server are on one Docker network, so projects are not shielded from each other there.
+
+## References
+
+An env value of an app, an external service or the shared variables may hold `${SERVICE.KEY}` or `${shared.KEY}`, alone or inside a longer text. `$${` gives a plain `${`. Everything else, such as `${HOME}` or `$5`, stays as it is.
+
+- `SERVICE` is the name of a service in the same project, never of another project.
+- Every app also offers `HOST` (its slug), `PORT` and `DOMAIN` (its first domain without `*`). They can be referenced, they are not put into the container, and an env value of the same name wins.
+- References are followed, at most 10 deep. What an inserted value holds was resolved where it is stored, so text that comes out of it is never read as a reference again.
+- Saving a reference to something that does not exist is allowed and shown as broken. A deploy with a broken reference or a circle is refused: 409 `broken_reference`, with the key and the reference, never a value.
+- Renaming a service rewrites the references to it, in the same transaction. Deleting one that others use answers 409 `in_use` with their names.
+- The hub resolves them when it makes the deploy. The deployer gets plain values, as before. The deploy keeps the values of that moment, so a rollback does not change when Postgres gets a new password.
+
+## Changes wait until they are applied
+
+Saving changes nothing on the server. A service with changes since its current deploy is `pending`. That includes a changed value in another service that it references. `POST .../apply` deploys every pending app of the project, or the ones that are named, with the tag it wants (`tag` in its config). It checks all of them first and starts none when one is refused.
+
+`changes` names what is different, without values: `env:KEY`, `file:PATH`, `image`, `tag`, `port`, `domains`, and so on as in `AppConfig`, or `new`. For env it says `added`, `changed` or `removed`, and shows the text only when it is exactly one reference. `POST .../discard` brings back the config of the current deploy, references included. It is refused for an app that was never deployed.
+
+## Hub
+
+Who sees the server sees its projects. Everything that changes something is for admins. No value ever comes back, only references that stand alone.
+
+| Method and path | Body | Result |
+|---|---|---|
+| `GET /api/projects` | | `ProjectSummary[]` |
+| `POST /api/projects` | `{server_id, name}` | `Project`; 409 `name_taken`, `no_deployer` |
+| `GET /api/projects/{id}` | | `Project` |
+| `PATCH /api/projects/{id}` | `{name}` | `Project`. Slugs stay |
+| `DELETE /api/projects/{id}` | `{name}`, typed again | 204; 409 `has_apps` while an app is left. External services go with it |
+| `PUT /api/projects/{id}/shared` | `{set: {KEY: value}, remove: [KEY]}` | `Project` |
+| `PATCH /api/projects/{id}/layout` | `{services: [{id, x, y}]}` | 204. Whole numbers from -20000 to 20000. Not a change that waits |
+| `POST /api/projects/{id}/apps` | `NewApp & {tag?, x?, y?}` | `DeployApp` |
+| `POST /api/projects/{id}/externals` | `{name, icon, container?, x?, y?}` | `External` |
+| `PATCH /api/projects/externals/{id}` | `{name?, icon?, container?}` | `External` |
+| `PUT /api/projects/externals/{id}/env` | `{set, remove}` | `External` |
+| `DELETE /api/projects/externals/{id}` | | 204; 409 `in_use` |
+| `POST /api/projects/{id}/apply` | `{apps?: string[]}` | 202 `Deploy[]` |
+| `POST /api/projects/{id}/discard` | `{apps?: string[]}` | `Project` |
+
+`POST /api/servers/{id}/deploy/apps` is gone: an app is always made in a project. `PATCH /api/deploy/apps/{id}` also takes `name`, `image` and `tag`. A changed image is checked like a new one. A deploy with `{tag}`, by a person or CI, also sets the wanted `tag`. The event stream gets `project` with `{server_id, project_id}` on every change of a project that is not the `deploy` of one app; the browser then reads the project again.
+
+`container` is the name under which the agent reports the container of an external service. Its state comes from there: `running`, `down`, or `unknown` without a container or a report.
+
+```ts
+type Ref = { key: string; service: string; service_id: string | null; target: string; broken: boolean; alone: boolean }
+  // `key` uses `${service.target}`. service_id is null for `shared` and for a broken one. alone: the value is only this reference
+type Change = { what: string; how: 'added' | 'changed' | 'removed'; before: string | null; after: string | null }
+  // before and after only for settings that are no secret, and for a reference that stands alone
+type ProjectSummary = { id: string; server_id: string; name: string
+  services: { id: string; name: string; icon: string; status: string }[]; pending: number; last_deploy: number | null }
+type Project = { id: string; server_id: string; name: string; shared: { keys: string[]; refs: Ref[] } | null   // null for a viewer
+  apps: DeployApp[]; externals: External[] }
+type External = { id: string; project_id: string; name: string; icon: 'postgres' | 'redis' | 'mysql' | 'mongodb' | 'other'
+  container: string | null; status: 'running' | 'down' | 'unknown'; x: number; y: number
+  env_keys: string[]; refs: Ref[] }                        // both empty for a viewer
+// added to DeployApp: project_id: string; slug: string; x: number; y: number; volumes: string[]; uses: string[]
+//   `uses`: ids of the services it references, also for a viewer, because the lines show no secret
+// added to AppConfig: tag: string | null; refs: Ref[]; changes: Change[]
+```
+
+## Web
+
+The arrangement follows Railway; name, logo, icons and texts are our own.
+
+| Path | Page |
+|---|---|
+| `/` | Projects, or Servers when no server has a deployer |
+| `/servers` | Servers, with everything that was on `/` |
+| `/projects/{id}` | Canvas |
+| `/projects/{id}/services/{service}?tab=` | The same canvas with the panel of that service |
+| `/projects/{id}/metrics`, `/logs`, `/settings` | Of the whole project |
+| `/servers/{id}/deploy` | The deployer of this server and its projects |
+
+- **Frame**: a top bar without a line (logo, names with menus, live state, bell, theme), a side bar without a line, and the page in one framed panel. Inside a project the side bar is a narrow rail with icons and labels for screen readers.
+- **Canvas**: dots, cards of 288 px, a volume as a strip under its card, dashed lines with corners and an arrow from the user to the used service. Move by dragging the ground, zoom with the buttons, the wheel with Ctrl, or two fingers. Cards move by dragging and, for the keyboard, with Alt and the arrow keys. A list view has the same content for small screens and screen readers.
+- **Panel**: slides over the canvas from the right, the whole page on small screens. Tabs: Deployments, Variables, Metrics, Logs, Settings. For an external service: Variables, Metrics, Settings.
+- **Variables**: a name, a value or a reference. Typing `${` or using the button opens the list of everything that can be referenced. An editor for the whole .env text. Values show as dots, references as text.
+- **Bar for waiting changes**: "Apply 2 changes", with the details and Deploy.
+- **Settings** of a service, a project, a server and the hub share one layout: sections on a line with icons, a filter on top, and a list of the sections on the right.
+- No canvas library. The first load stays under 80 kB of JavaScript, the canvas loads when it is opened.
