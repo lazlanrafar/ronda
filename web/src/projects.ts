@@ -1,6 +1,6 @@
 import type { IconName } from './components/atoms/icon.svelte'
 import { APP_STATUS, isBusy } from './deploy'
-import type { AppConfig, Change, DeployApp, External, ExternalIcon, Project, Ref } from './types'
+import type { AppConfig, Change, DeployApp, External, ExternalIcon, Project, ProjectSummary, Ref, ServerSummary } from './types'
 
 export const EXTERNALS: Record<ExternalIcon, { label: string; icon: IconName; address?: { key: string; example: string } }> = {
   postgres: { label: 'PostgreSQL', icon: 'volume', address: { key: 'DATABASE_URL', example: 'postgres://shop:password@postgres-1:5432/shop' } },
@@ -12,6 +12,15 @@ export const EXTERNALS: Record<ExternalIcon, { label: string; icon: IconName; ad
 
 /** An app or an external service, the way the canvas and the panel need it. */
 export type Service = { id: string; name: string; x: number; y: number; icon: IconName; volumes: string[]; uses: string[]; app?: DeployApp; external?: External }
+
+/** Every word has to be in the name of the project, its server or one of its services. */
+export function findProjects(projects: ProjectSummary[], servers: Pick<ServerSummary, 'id' | 'name'>[], search: string): ProjectSummary[] {
+  const words = search.toLowerCase().split(/\s+/)
+  return projects.filter((p) => {
+    const text = [p.name, servers.find((s) => s.id === p.server_id)?.name, ...p.services.map((s) => s.name)].join('\n').toLowerCase()
+    return words.every((w) => text.includes(w))
+  })
+}
 
 export const services = (p: Project): Service[] => [
   ...p.apps.map((app) => ({ id: app.id, name: app.name, x: app.x, y: app.y, icon: 'coolify' as const, volumes: app.volumes, uses: app.uses, app })),

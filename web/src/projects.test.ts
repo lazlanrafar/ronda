@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
-import { countChanges, fromAddress, insert, isLocal, offers, refsIn, splitImage, typing, waiting } from './projects'
-import type { Project } from './types'
+import { countChanges, findProjects, fromAddress, insert, isLocal, offers, refsIn, splitImage, typing, waiting } from './projects'
+import type { Project, ProjectSummary } from './types'
 
 test('finds references, but not plain or other shell ones', () => {
   expect(refsIn('postgres://${pg.PGUSER}:x@${pg-2.HOST}')).toEqual([{ service: 'pg', target: 'PGUSER' }, { service: 'pg-2', target: 'HOST' }])
@@ -51,4 +51,15 @@ test('what is being deployed no longer waits', () => {
   const p = { apps: [app('a', 'running', 'v2'), app('b', 'failed', 'v2'), app('c', 'queued', 'v1'), app('d', 'succeeded', 'v2', false)] } as unknown as Project
   expect(waiting(p).map((w) => w.app.name)).toEqual(['b', 'c'])
   expect(countChanges(waiting(p))).toBe(2)
+})
+
+test('finds projects by their name, server and services', () => {
+  const project = (name: string, server_id: string, ...services: string[]): ProjectSummary => ({ id: name, server_id, name, services: services.map((s) => ({ id: s, name: s, icon: 'app', status: 'running' })), pending: 0, last_deploy: null })
+  const projects = [project('Shop', 'a', 'api', 'postgres'), project('Blog', 'b', 'web')]
+  const found = (search: string) => findProjects(projects, [{ id: 'a', name: 'main' }, { id: 'b', name: 'backup' }], search).map((p) => p.name)
+  expect(found('')).toEqual(['Shop', 'Blog'])
+  expect(found(' shOP ')).toEqual(['Shop'])
+  expect(found('web')).toEqual(['Blog'])
+  expect(found('main postgres')).toEqual(['Shop'])
+  expect(found('backup postgres')).toEqual([])
 })
