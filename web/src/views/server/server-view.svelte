@@ -39,7 +39,7 @@
 
 {#if server}
   <div class="grid grid-cols-[minmax(0,1fr)] gap-4">
-    <ServerStatus {server} />
+    {#if page !== 'settings'}<ServerStatus {server} />{/if}
     {#if error}<p role="alert" class="alert">{error}</p>{/if}
     {#if page === 'settings'}
       <Lazy load={() => import('../../components/organisms/server/server-settings.svelte')}>{#snippet children(Settings)}<Settings {server} />{/snippet}</Lazy>
