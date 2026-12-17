@@ -68,9 +68,8 @@
             <div><dt>It asks for</dt><dd>{consent.asks.map((r) => RIGHTS[r]?.label ?? r).join(', ') || 'Nothing in particular'}</dd></div>
             <div><dt>You are logged in as</dt><dd class="break-all">{store.me?.user?.username}</dd></div>
           </dl>
-          {#if !trusted(consent)}
-            <p class="text-warn flex gap-2"><span class="mt-0.5"><Icon name="alert" /></span><span>Check this address. It gets the access you give here. Go on only if you just started this yourself and you know it.</span></p>
-          {/if}
+          <!-- Always: a link from a stranger fits best where the address looks familiar. -->
+          <p class="text-warn flex gap-2"><span class="mt-0.5"><Icon name="alert" /></span><span>Go on only if you just started this yourself. If somebody sent you the link, they get the access.{trusted(consent) ? '' : ' Check the address above too, because it is not one that Temuku knows.'}</span></p>
           <!-- Without a submit button, so that Enter in a field allows nothing. -->
           <form bind:this={form} class="grid grid-cols-[minmax(0,1fr)] gap-3 border-t pt-5" onsubmit={(e) => e.preventDefault()}>
             <ConnectionFields bind:draft />
