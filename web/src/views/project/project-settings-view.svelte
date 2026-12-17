@@ -5,10 +5,12 @@
   import Input from '../../components/atoms/input.svelte'
   import Form from '../../components/molecules/form.svelte'
   import Modal from '../../components/molecules/modal.svelte'
-  import SettingsSections from '../../components/molecules/settings-sections.svelte'
+  import CopyLine from '../../components/molecules/copy-line.svelte'
+  import SettingsTabs from '../../components/molecules/settings-tabs.svelte'
+  import Icon from '../../components/atoms/icon.svelte'
   import ServiceVariables from '../../components/organisms/service/service-variables.svelte'
-  import { serverHref } from '../../nav'
-  import { offers } from '../../projects'
+  import { serverHref, serviceHref } from '../../nav'
+  import { EXTERNALS, offers } from '../../projects'
   import { go } from '../../router.svelte'
   import { loadProjects, store } from '../../store.svelte'
   import type { Project } from '../../types'
@@ -35,6 +37,10 @@
       <Input bind:value={name} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="a-z, 0-9 and dashes inside" maxlength={20} autocomplete="off" autocapitalize="off" spellcheck="false" />
       <span class="text-muted-ink text-xs">Apps that exist keep their host names.</span>
     </label>
+    <div class="grid gap-1">
+      <span>Project ID</span>
+      <CopyLine text={project.id} label="Project ID" />
+    </div>
   </Form>
 {/snippet}
 {#snippet shared()}
@@ -42,17 +48,36 @@
 {/snippet}
 {#snippet place()}<p>{server?.name ?? 'Unknown server'}. <a class="link" href={serverHref(project.server_id, 'deploy')}>Deployer of this server</a></p>{/snippet}
 {#snippet danger()}
-  <div><Button variant="danger" disabled={project.apps.length > 0} onclick={() => (deleting = true)}>Delete project</Button></div>
-  {#if project.apps.length}<p class="text-muted-ink text-xs">Delete its apps first: {project.apps.map((a) => a.name).join(', ')}.</p>{/if}
+  {@const services = [...project.apps.map((a) => ({ id: a.id, name: a.name, icon: 'coolify' as const, note: 'App' })), ...project.externals.map((e) => ({ id: e.id, name: e.name, icon: EXTERNALS[e.icon].icon, note: `${EXTERNALS[e.icon].label}, outside of Temuku` }))]}
+  <div class="grid gap-3">
+    <h3 class="font-semibold">Manage services</h3>
+    <p class="caution"><Icon name="alert" /><span>A removed app stops, and its domains, variables, files and history are gone. Volumes stay on the server.</span></p>
+    {#if services.length}
+      <ul class="divide-y rounded-lg border">
+        {#each services as s (s.id)}
+          <li class="flex min-h-12 items-center gap-3 px-3">
+            <span class="text-muted-ink"><Icon name={s.icon} /></span>
+            <span class="min-w-0 flex-1"><span class="block truncate text-sm font-medium">{s.name}</span><span class="text-muted-ink block truncate text-xs">{s.note}</span></span>
+            <Button size="sm" variant="danger" href="{serviceHref(project.id, s.id)}?tab=settings">Remove</Button>
+          </li>
+        {/each}
+      </ul>
+    {:else}<p class="text-muted-ink text-[13px]">No services.</p>{/if}
+  </div>
+  <div class="grid gap-3">
+    <h3 class="font-semibold">Delete project</h3>
+    <p class="caution"><Icon name="alert" /><span>The canvas, its shared variables and the cards of external services are gone. Those services run on.</span></p>
+    <div><Button variant="danger" disabled={project.apps.length > 0} onclick={() => (deleting = true)}>Delete project</Button></div>
+    {#if project.apps.length}<p class="text-muted-ink text-xs">Remove its apps first.</p>{/if}
+  </div>
 {/snippet}
 
-<SettingsSections
-  filterable={false}
+<SettingsTabs
   sections={[
     { id: 'general', title: 'General', icon: 'settings', body: general },
     { id: 'shared', title: 'Shared variables', icon: 'braces', note: 'Every service of this project can use them, as ${shared.KEY}.', body: shared },
     { id: 'server', title: 'Server', icon: 'server', note: 'A project stays on its server. Other containers there can reach its services.', body: place },
-    { id: 'danger', title: 'Danger', icon: 'alert', note: 'Its shared variables and its external services are gone from Temuku. Those services run on.', body: danger },
+    { id: 'danger', title: 'Danger', icon: 'alert', body: danger },
   ]}
 />
 

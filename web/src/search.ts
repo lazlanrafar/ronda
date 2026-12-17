@@ -35,6 +35,7 @@ export function places({ servers, projects, agents, admin }: Known): Place[] {
     ...(projects ?? []).flatMap((p) =>
       PROJECT_PAGES.filter((page) => page === 'metrics' || (page !== 'canvas' && admin)).map((page) => ({ href: projectHref(p.id, page), title: PROJECT_TITLES[page], note: p.name, icon: PROJECT_ICONS[page], deep: true })),
     ),
+    ...(admin ? (projects ?? []).map((p) => ({ href: `${projectHref(p.id, 'settings')}?section=shared`, title: 'Shared variables', note: p.name, icon: 'braces' as const, deep: true })) : []),
   ]
 }
 

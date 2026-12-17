@@ -262,6 +262,17 @@
   .tint-primary {
     background: color-mix(in srgb, var(--c-primary) 12%, var(--c-card));
   }
+  /* What cannot be undone, said before the button that does it. */
+  .caution {
+    display: flex;
+    gap: 0.5rem;
+    border: 1px solid color-mix(in srgb, var(--c-bad) 35%, transparent);
+    border-radius: var(--radius-lg, 0.5rem);
+    background: color-mix(in srgb, var(--c-bad) 8%, var(--c-card));
+    padding: 0.5rem 0.75rem;
+    color: var(--c-bad);
+    font-size: 13px;
+  }
   /* The ground of the canvas. */
   .dots {
     background-image: radial-gradient(circle, var(--c-line) 1px, transparent 1px);
