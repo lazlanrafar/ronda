@@ -83,8 +83,9 @@
 
 <svelte:head><title>{authenticated ? `${trouble ? `(${trouble}) ` : ''}${title}${current ? `, ${current.name}` : ''}, Temuku` : 'Temuku'}</title></svelte:head>
 
+{#snippet search()}<SearchLauncher />{/snippet}
+
 {#snippet tools()}
-  <SearchLauncher />
   <span class="mx-1 flex shrink-0 items-center gap-1.5 rounded-lg text-xs sm:border sm:px-2 sm:py-0.5" title={store.live ? 'Live' : 'Reconnecting'}>
     <span class="size-2 rounded-full {store.live ? 'bg-ok' : 'border-warn border'}" aria-hidden="true"></span>
     <span class="max-sm:sr-only">{store.live ? 'Live' : 'Reconnecting'}</span>
@@ -111,7 +112,7 @@
 {:else if path === '/oauth/authorize'}
   <Lazy load={() => import('./views/agent/agent-consent-view.svelte')} />
 {:else}
-  <AppShell {current} {title} parent={project ? projectParent : undefined} full={project?.page === 'canvas' && !denied} {tools} {logout}>
+  <AppShell {current} {title} parent={project ? projectParent : undefined} full={project?.page === 'canvas' && !denied} {search} {tools} {logout}>
     <!-- The projects have their number and a button beside the title. A project names itself. -->
     {#if project}
       <!-- Nothing here: the canvas fills the shell. -->

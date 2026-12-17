@@ -29,11 +29,13 @@
     /** The content fills what is below the top bar, without padding, for a canvas. */
     full?: boolean
     /** The right end of the top bar. */
+    /** In the middle of the top bar on wide screens, beside the tools on small ones. */
+    search: Snippet
     tools: Snippet
     logout: () => void
     children: Snippet
   }
-  let { current, title, parent = current?.name, full = false, tools, logout, children }: Props = $props()
+  let { current, title, parent = current?.name, full = false, search, tools, logout, children }: Props = $props()
   let drawer = $state<HTMLDialogElement>()
   function fold() {
     folded = !folded
@@ -78,14 +80,18 @@
 <div class="transition-[padding] duration-200 {folded ? 'lg:pl-12' : 'lg:pl-64'}">
   <header class="bg-bg safe-x safe-top sticky top-0 z-10 border-b lg:pr-3 lg:pl-2">
     <!-- One pixel less, for the line below. -->
-    <div class="flex h-[47px] items-center gap-1 lg:h-[55px]">
-      <Button variant="icon" class="-ml-2 lg:hidden" aria-label="Open menu" onclick={() => drawer?.showModal()}><Icon name="sidebar" /></Button>
-      <Button variant="icon" class="max-lg:hidden" aria-label={folded ? 'Open the side bar' : 'Fold the side bar'} onclick={fold}><Icon name="sidebar" /></Button>
-      <p class="mr-auto flex min-w-0 gap-1.5 pr-2 font-medium">
-        {#if parent}<span class="text-muted-ink truncate max-sm:hidden" title={parent}>{parent}</span><span class="text-muted-ink max-sm:hidden" aria-hidden="true">/</span>{/if}
-        <span class="truncate">{title}</span>
-      </p>
-      {@render tools()}
+    <div class="flex h-[47px] items-center gap-1 lg:grid lg:h-[55px] lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:gap-3">
+      <div class="mr-auto flex min-w-0 items-center gap-1">
+        <Button variant="icon" class="-ml-2 lg:hidden" aria-label="Open menu" onclick={() => drawer?.showModal()}><Icon name="sidebar" /></Button>
+        <Button variant="icon" class="max-lg:hidden" aria-label={folded ? 'Open the side bar' : 'Fold the side bar'} onclick={fold}><Icon name="sidebar" /></Button>
+        <span class="bg-line mr-2 ml-1 h-4 w-px shrink-0" aria-hidden="true"></span>
+        <p class="flex min-w-0 gap-1.5 pr-2 font-medium">
+          {#if parent}<span class="text-muted-ink truncate max-sm:hidden" title={parent}>{parent}</span><span class="text-muted-ink max-sm:hidden" aria-hidden="true">/</span>{/if}
+          <span class="truncate">{title}</span>
+        </p>
+      </div>
+      <div class="flex justify-center">{@render search()}</div>
+      <div class="flex items-center justify-end gap-1">{@render tools()}</div>
     </div>
   </header>
   <!-- below-bar: where content that sticks or is jumped to stays clear of the top bar, with the space of pt-7. -->
