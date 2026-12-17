@@ -198,7 +198,10 @@ pub fn add_app(app: &App, conn: &Connection, user: User, project: &Project, mut 
     let id = projects::add_service(conn, project.id, &name, x, y)?;
     deploy::create(conn, project, id, &name, &image, tag.as_deref(), &config)?;
     let title = format!("{}/{name}", project.name);
-    deploy::note(conn, project.server_id, Some(&title), &deploy::actor(conn, user)?, &format!("app added with the image {image}"), app.now())?;
+    let settings = projects::settings((Some(&image), None, &deploy::Config::default()), (Some(&image), tag.as_deref(), &config));
+    let names: Vec<&str> = settings.iter().map(|c| c.what.as_str()).collect();
+    let set = if names.is_empty() { String::new() } else { format!(", set: {}", names.join(", ")) };
+    deploy::note(conn, project.server_id, Some(&title), &deploy::actor(conn, user)?, &format!("app added with the image {image}{set}"), app.now())?;
     Ok(id)
 }
 

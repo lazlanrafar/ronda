@@ -2,19 +2,19 @@
 use super::{deploy::*, projects::*, *};
 use crate::{connections::Right, mcp, proposals};
 
-const ALL: &[&str] = &["read", "logs", "deploy", "propose"];
+pub const ALL: &[&str] = &["read", "logs", "deploy", "propose"];
 
 /// Makes a connection and returns its id and token.
-async fn connection(hub: &Hub, name: &str, rights: &[&str], servers: Value) -> (String, String) {
+pub async fn connection(hub: &Hub, name: &str, rights: &[&str], servers: Value) -> (String, String) {
     let made = hub.json("POST", "/api/connections", json!({ "name": name, "rights": rights, "servers": servers, "days": 30 })).await;
     (made["connection"]["id"].as_str().unwrap().into(), made["token"].as_str().unwrap().into())
 }
 
-fn request(token: &str, body: impl Into<Body>) -> Request<Body> {
+pub fn request(token: &str, body: impl Into<Body>) -> Request<Body> {
     Request::post("/mcp").header("authorization", format!("Bearer {token}")).header("content-type", "application/json").body(body.into()).unwrap()
 }
 
-async fn rpc(hub: &Hub, token: &str, method: &str, params: Value) -> Value {
+pub async fn rpc(hub: &Hub, token: &str, method: &str, params: Value) -> Value {
     let res = hub.send(request(token, json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }).to_string())).await;
     assert_eq!(res.status(), 200, "{method}");
     let answer = read(res).await;
@@ -31,20 +31,31 @@ async fn raw(hub: &Hub, token: &str, tool: &str, args: Value) -> (String, bool) 
     (text, failed)
 }
 
-async fn tool(hub: &Hub, token: &str, name: &str, args: Value) -> Value {
+pub async fn tool(hub: &Hub, token: &str, name: &str, args: Value) -> Value {
     let (text, failed) = raw(hub, token, name, args).await;
     assert!(!failed, "{name}: {text}");
     serde_json::from_str(&text).unwrap()
 }
 
 /// The code of a tool that must fail.
-async fn fails(hub: &Hub, token: &str, name: &str, args: Value) -> String {
+pub async fn fails(hub: &Hub, token: &str, name: &str, args: Value) -> String {
     let (text, failed) = raw(hub, token, name, args).await;
     assert!(failed, "{name}: {text}");
     text.split_once(": ").unwrap().0.into()
 }
 
-async fn tools(hub: &Hub, token: &str) -> Vec<String> {
+/// A call that stays open beside the test.
+fn aside(hub: &Hub, token: &str, name: &'static str, args: Value) -> tokio::task::JoinHandle<(String, bool)> {
+    let (app, token) = (hub.app.clone(), token.to_owned());
+    tokio::spawn(async move { raw(&std::mem::ManuallyDrop::new(Hub { app, cookie: String::new() }), &token, name, args).await })
+}
+
+async fn history(hub: &Hub, server: &str) -> Vec<String> {
+    let all = hub.json("GET", &format!("/api/servers/{server}/deploy/activity"), Value::Null).await;
+    all.as_array().unwrap().iter().map(|a| format!("{}: {}", a["by"].as_str().unwrap(), a["what"].as_str().unwrap())).collect()
+}
+
+pub async fn tools(hub: &Hub, token: &str) -> Vec<String> {
     let list = rpc(hub, token, "tools/list", json!({})).await["result"]["tools"].clone();
     list.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().into()).collect()
 }
@@ -146,7 +157,7 @@ async fn strangers_and_broken_requests() {
     let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string();
     for wrong in ["", "x", "tmm_", &agent_token, &format!("tmm_{}", "0".repeat(64)), &token[..token.len() - 1]] {
         let res = hub.send(request(wrong, list.clone())).await;
-        assert_eq!((res.status().as_u16(), res.headers()["www-authenticate"].to_str().unwrap()), (401, "Bearer"));
+        assert_eq!((res.status().as_u16(), res.headers()["www-authenticate"].to_str().unwrap().split(' ').next().unwrap()), (401, "Bearer"));
     }
     // Neither the address, nor a cookie, nor another scheme opens it.
     for (path, key, value) in [("/mcp", "cookie", hub.cookie.clone()), ("/mcp", "authorization", format!("Basic {token}")), (&format!("/mcp?token={token}"), "x-a", "1".into())] {
@@ -646,12 +657,14 @@ async fn three_failures_need_a_person() {
             1 => drop(hub.call("POST", &format!("/api/projects/{}/apply", project_on(&hub, &server).await), json!({ "apps": [app] })).await),
             _ => drop(set_env(&hub, &app, json!({ "A": "b" })).await),
         }
+        // Their order must be over before an agent may ask.
+        hub.app.conn().execute("UPDATE deploys SET status = 'superseded' WHERE status = 'queued'", []).unwrap();
         tool(&hub, &tokens[3], "deploy_app", deploy(&format!("z{n}"))).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn waiting_has_the_same_places_as_ci() {
+async fn waits_of_agents_leave_room_for_ci() {
     let hub = Hub::ready().await;
     let addr = listen(&hub).await;
     let (server, deployer) = server(&hub).await;
@@ -661,13 +674,7 @@ async fn waiting_has_the_same_places_as_ci() {
     hear(&mut ws);
     let (first, token) = connection(&hub, "a", ALL, Value::Null).await;
     let (_, second) = connection(&hub, "b", ALL, Value::Null).await;
-    let wait = |token: &str| {
-        let (app, token, job) = (hub.app.clone(), token.to_owned(), job.clone());
-        tokio::spawn(async move {
-            let seen = std::mem::ManuallyDrop::new(Hub { app, cookie: String::new() });
-            raw(&seen, &token, "get_deploy", json!({ "deploy": job, "wait": 50 })).await
-        })
-    };
+    let wait = |token: &str| aside(&hub, token, "get_deploy", json!({ "deploy": job, "wait": 50 }));
     let held = [wait(&token), wait(&token), wait(&token), wait(&token)];
     tokio::time::sleep(Duration::from_millis(300)).await;
     let res = hub.send(request(&token, json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string())).await;
@@ -676,17 +683,19 @@ async fn waiting_has_the_same_places_as_ci() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(fails(&hub, &second, "get_deploy", json!({ "deploy": job, "wait": 50 })).await, "busy");
     let ci_token = token_of(&hub, &app).await;
-    assert_eq!(ci(&hub, "GET", &format!("/api/ci/deploy/{job}?wait=50"), &ci_token, Value::Null).await.status(), 429);
+    let path = format!("/api/ci/deploy/{job}?wait=1");
+    assert_eq!(ci(&hub, "GET", &path, &ci_token, Value::Null).await.status(), 200);
     // Without waiting it still answers.
     assert_eq!(tool(&hub, &second, "get_deploy", json!({ "deploy": job })).await["finished"], false);
 
-    // Those of an ended connection learn nothing.
+    // Those of an ended connection learn nothing, and their places are free at once.
     assert_eq!(hub.call("DELETE", &format!("/api/connections/{first}"), Value::Null).await.status(), 204);
-    say(&mut ws, done(&job, true));
     for waited in held {
-        let (text, failed) = waited.await.unwrap();
+        let (text, failed) = tokio::time::timeout(Duration::from_secs(20), waited).await.unwrap().unwrap();
         assert!(failed && text.starts_with("invalid_token"), "{text}");
     }
+    assert_eq!(tool(&hub, &second, "get_deploy", json!({ "deploy": job, "wait": 1 })).await["finished"], false);
+    say(&mut ws, done(&job, true));
     let (text, failed) = fifth.await.unwrap();
     assert!(!failed && text.contains("succeeded"), "{text}");
     assert_eq!(hub.app.calls.lock().unwrap().len(), 2);
@@ -886,10 +895,9 @@ async fn proposals_have_the_checks_of_the_web_app() {
         let args = json!({ "app": app, "reason": "x", "change": { "type": "app", "settings": settings } });
         refused(args, hub.call("PATCH", &path, settings.clone()).await).await;
     }
-    for set in [json!({ "A B": "x" }), json!({ "A": "a\0b" })] {
-        let args = json!({ "app": app, "reason": "x", "change": { "type": "app", "env": { "set": set } } });
-        refused(args, hub.call("PUT", &format!("{path}/env"), json!({ "set": set })).await).await;
-    }
+    let set = json!({ "A B": "x" });
+    let args = json!({ "app": app, "reason": "x", "change": { "type": "app", "env": { "set": set } } });
+    refused(args, hub.call("PUT", &format!("{path}/env"), json!({ "set": set })).await).await;
     let args = json!({ "app": app, "reason": "x", "change": { "type": "app", "files": { "set": { "relative": "x" } } } });
     refused(args, hub.call("PUT", &format!("{path}/files"), json!({ "set": [{ "path": "relative", "content": "x" }] })).await).await;
     for new in [json!({ "name": "blog", "image": "ghcr.io/acme/x" }), json!({ "name": "shared", "image": "ghcr.io/acme/x" }), json!({ "name": "x", "image": "x" })] {
@@ -903,6 +911,10 @@ async fn proposals_have_the_checks_of_the_web_app() {
     assert_eq!(fails(&hub, &token, "propose_change", change(json!({ "type": "app", "settings": { "port": 3000 } }))).await, "nothing_to_change");
     // Text that looks different from what it is.
     assert_eq!(fails(&hub, &token, "propose_change", change(json!({ "type": "app", "env": { "set": { "A": "a\u{202e}b" } } }))).await, "invisible_characters");
+    for change in [json!({ "env": { "set": { "A": "a\0b" } } }), json!({ "files": { "set": { "/a\u{3164}": "x" } } }), json!({ "env": { "remove": ["A\u{a0}"] } })] {
+        let args = json!({ "app": app, "reason": "x", "change": { "type": "app", "env": change["env"].as_object().cloned().unwrap_or_default(), "files": change["files"].as_object().cloned().unwrap_or_default() } });
+        assert_eq!(fails(&hub, &token, "propose_change", args).await, "invisible_characters");
+    }
     let hidden = json!({ "app": app, "reason": "more\u{200b} memory", "change": { "type": "app", "settings": { "memory_mb": 64 } } });
     assert_eq!(fails(&hub, &token, "propose_change", hidden).await, "invisible_characters");
     // A value that is the same as before looks like any other: an agent could try values out.
@@ -1065,4 +1077,234 @@ async fn the_values_of_a_proposal_need_the_key() {
     let path = format!("/api/proposals/{}/approve", made["proposal"].as_str().unwrap());
     assert_eq!(code(hub.call("POST", &path, json!({})).await).await, "key_missing");
     assert!(!hub.app.config.data_dir.join("temuku.key").exists());
+}
+
+// ---- what a review found
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposal_applies_only_what_its_page_lists() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, deployer) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let mut ws = connect(addr, &deployer);
+    deployed(&hub, &mut ws, &app, "v1").await;
+    let (_, token) = connection(&hub, "agent", ALL, Value::Null).await;
+    // The tag is the one of now, so the page has nothing to say about it.
+    let made = propose(&hub, &token, &app, json!({ "settings": { "tag": "v1", "memory_mb": 512 } })).await;
+    assert_eq!(made["changes"], json!(["memory_mb"]));
+    deployed(&hub, &mut ws, &app, "v2").await;
+    hub.json("POST", &format!("/api/proposals/{}/approve", made["proposal"].as_str().unwrap()), json!({})).await;
+    let config = deploy::app(&hub, &app).await["config"].clone();
+    assert_eq!((&config["tag"], &config["memory_mb"]), (&json!("v2"), &json!(512)));
+}
+
+#[tokio::test]
+async fn what_is_named_twice_is_one_change() {
+    let hub = Hub::ready().await;
+    let (server, _) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    set_env(&hub, &app, json!({ "OLD": "1", "BOTH": "2" })).await;
+    hub.json("PUT", &format!("/api/deploy/apps/{app}/files"), json!({ "set": [{ "path": "/a", "content": "1" }] })).await;
+    let (_, token) = connection(&hub, "agent", ALL, Value::Null).await;
+    let change = json!({
+        "settings": { "domains": ["shop.example.com", "b.example.com", "B.example.com"] },
+        "env": { "set": { "BOTH": "3" }, "remove": ["OLD", "BOTH", "OLD", "NEVER"] },
+        "files": { "remove": ["/a", "/a"] },
+    });
+    let made = propose(&hub, &token, &app, change).await;
+    assert_eq!(made["changes"], json!(["domains", "env:BOTH", "env:OLD", "file:/a"]));
+    let path = format!("/api/proposals/{}", made["proposal"].as_str().unwrap());
+    assert_eq!(hub.json("GET", &path, Value::Null).await["changes"][0]["after"], "shop.example.com, b.example.com");
+    hub.json("POST", &format!("{path}/approve"), json!({})).await;
+    assert_eq!(deploy::app(&hub, &app).await["config"]["env_keys"], json!(["BOTH"]));
+    // Two volumes with one name or one path are no volumes at all.
+    for path in ["/x", "/y"] {
+        let twice = json!({ "type": "app", "settings": { "volumes": [{ "name": "a", "path": "/x" }, { "name": if path == "/x" { "b" } else { "a" }, "path": path }] } });
+        assert_eq!(fails(&hub, &token, "propose_change", json!({ "app": app, "reason": "x", "change": twice })).await, "invalid_config");
+    }
+}
+
+#[tokio::test]
+async fn proposals_end_with_those_who_stand_behind_them() {
+    let hub = Hub::ready().await;
+    let (server, _) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let (user, second) = hub.join("second", "admin", &[], &[]).await;
+    let status = async |id: &str| {
+        let shown = hub.json("GET", &format!("/api/proposals/{id}"), Value::Null).await;
+        (shown["status"].as_str().unwrap().to_owned(), shown["note"].as_str().unwrap_or_default().to_owned())
+    };
+    let new = async |of: &Hub, name: &str| {
+        let (connection, token) = connection(of, name, ALL, Value::Null).await;
+        let made = propose(of, &token, &app, json!({ "settings": { "memory_mb": 64 } })).await;
+        (connection, made["proposal"].as_str().unwrap().to_owned())
+    };
+    let over = |why: &str| ("rejected".to_owned(), why.to_owned());
+    let open = ("open".to_owned(), String::new());
+
+    let (ended, first) = new(&hub, "a").await;
+    let (_, stays) = new(&hub, "b").await;
+    let mut events = hub.app.events.subscribe();
+    assert_eq!(hub.call("DELETE", &format!("/api/connections/{ended}"), Value::Null).await.status(), 204);
+    let told = std::iter::from_fn(|| events.try_recv().ok()).find_map(|e| if let live::Event::Proposal { json } = e { Some(json) } else { None });
+    assert_eq!(serde_json::from_str::<Value>(&told.unwrap()).unwrap(), json!({ "id": first, "open": 1 }));
+    assert_eq!((status(&first).await, status(&stays).await), (over("Its connection was ended."), open.clone()));
+    assert_eq!(count(&hub, &format!("SELECT count(*) FROM proposals WHERE id = {first} AND content IS NOT NULL")), 0);
+    assert_eq!(code(hub.call("POST", &format!("/api/proposals/{first}/approve"), json!({})).await).await, "already_decided");
+
+    // One that only came to its end keeps them, also when a new one takes its name.
+    hub.app.conn().execute("UPDATE connections SET expires_at = 5", []).unwrap();
+    assert_eq!(status(&stays).await, open);
+    connection(&hub, "b", &[], Value::Null).await;
+    assert_eq!((status(&stays).await, count(&hub, "SELECT count(*) FROM proposals WHERE connection_id IS NULL AND status = 'open'")), (open, 1));
+
+    // No longer an admin, and an admin again a moment later.
+    let (_, demoted) = new(&second, "c").await;
+    for role in ["viewer", "admin"] {
+        hub.json("PATCH", &format!("/api/users/{user}"), json!({ "role": role })).await;
+    }
+    assert_eq!(status(&demoted).await, over("Its user is no longer an admin."));
+    // A reset ends every connection, and what earlier ones of this user left.
+    let (_, left) = new(&second, "d").await;
+    hub.app.conn().execute("DELETE FROM connections WHERE name = 'd'", []).unwrap();
+    let (_, reset) = new(&second, "e").await;
+    let link = hub.json("POST", &format!("/api/users/{user}/link"), Value::Null).await;
+    assert_eq!(hub.with("").call("POST", "/api/link/accept", json!({ "token": link_token(&link), "password": PASSWORD })).await.status(), 204);
+    assert_eq!((status(&left).await, status(&reset).await), (over("Its connection was ended."), over("Its connection was ended.")));
+
+    let (user, third) = hub.join("third", "admin", &[], &[]).await;
+    let (_, deleted) = new(&third, "f").await;
+    assert_eq!(hub.call("DELETE", &format!("/api/users/{user}"), Value::Null).await.status(), 204);
+    assert_eq!(status(&deleted).await, over("Its connection was ended."));
+    assert_eq!(status(&stays).await.0, "open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_never_takes_the_place_of_a_person() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, deployer) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let mut ws = connect(addr, &deployer);
+    let (good, _) = deployed(&hub, &mut ws, &app, "v1").await;
+    deployed(&hub, &mut ws, &app, "v1b").await;
+    let (_, token) = connection(&hub, "agent", ALL, Value::Null).await;
+    let running = ask(&hub, &app, json!({ "tag": "v2" })).await;
+    hear(&mut ws);
+    let newest = async || hub.json("GET", &format!("/api/deploy/apps/{app}"), Value::Null).await["latest"].clone();
+    let orders = [("deploy_app", json!({ "app": app, "tag": "v3" })), ("rollback_app", json!({ "app": app, "deploy": good })), ("restart_app", json!({ "app": app }))];
+    // What runs already is not in danger, and the order of CI is not one of a person.
+    tool(&hub, &token, "deploy_app", orders[0].1.clone()).await;
+    let ci_token = token_of(&hub, &app).await;
+    assert_eq!(ci(&hub, "POST", "/api/ci/deploy", &ci_token, json!({ "tag": "v4" })).await.status(), 202);
+    tool(&hub, &token, "deploy_app", orders[0].1.clone()).await;
+
+    assert_eq!(hub.call("POST", &format!("/api/deploy/apps/{app}/action"), json!({ "action": "stop" })).await.status(), 409, "a stop does not jump the queue");
+    hub.app.conn().execute("UPDATE deploys SET status = 'superseded' WHERE status = 'queued'", []).unwrap();
+    assert_eq!(hub.call("POST", &format!("/api/deploy/apps/{app}/action"), json!({ "action": "stop" })).await.status(), 202);
+    let used = count(&hub, "SELECT json_array_length(starts) FROM connections");
+    for (name, args) in orders.clone() {
+        assert_eq!(fails(&hub, &token, name, args).await, "a_person_waits", "{name}");
+    }
+    assert_eq!((&newest().await["kind"], &newest().await["status"]), (&json!("stop"), &json!("queued")));
+    assert_eq!(count(&hub, "SELECT json_array_length(starts) FROM connections"), used, "a refusal does not count");
+    // After it the agent may ask again.
+    say(&mut ws, done(&running, true));
+    let stop = hear(&mut ws)["job"].to_string();
+    say(&mut ws, done(&stop, true));
+    until(&hub, &app, "/latest/status", "succeeded").await;
+    tool(&hub, &token, "deploy_app", orders[0].1.clone()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_leave_log_windows_to_admins() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, deployer) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let mut ws = connect(addr, &deployer);
+    deployed(&hub, &mut ws, &app, "v1").await;
+    let (first, token) = connection(&hub, "a", &["logs"], Value::Null).await;
+    let (_, second) = connection(&hub, "b", &["logs"], Value::Null).await;
+    let held = [aside(&hub, &token, "get_logs", json!({ "app": app })), aside(&hub, &token, "get_logs", json!({ "app": app }))];
+    let streams = [hear(&mut ws), hear(&mut ws)];
+    assert!(streams.iter().all(|asked| asked["type"] == "logs"));
+    assert_eq!(fails(&hub, &second, "get_logs", json!({ "app": app })).await, "busy");
+    // They are free as soon as the connection is gone, long before the wait for a first line is over.
+    let began = std::time::Instant::now();
+    assert_eq!(hub.call("DELETE", &format!("/api/connections/{first}"), Value::Null).await.status(), 204);
+    for waited in held {
+        let (text, failed) = waited.await.unwrap();
+        assert!(failed && text.starts_with("invalid_token"), "{text}");
+    }
+    assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+    assert_eq!([hear(&mut ws)["type"].clone(), hear(&mut ws)["type"].clone()], ["stop_logs", "stop_logs"]);
+    let last = aside(&hub, &second, "get_logs", json!({ "app": app }));
+    let stream = hear(&mut ws)["stream"].clone();
+    say(&mut ws, json!({ "type": "log", "stream": stream, "lines": ["hello"] }));
+    assert!(last.await.unwrap().0.contains("hello"));
+}
+
+/// Docker counts the pieces of a long line as lines, so the oldest one may be the rest of a value.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_of_a_full_log_is_cut() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, deployer) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    set_env(&hub, &app, json!({ "PW": SECRET })).await;
+    let mut ws = connect(addr, &deployer);
+    deployed(&hub, &mut ws, &app, "v1").await;
+    let (_, token) = connection(&hub, "a", &["logs"], Value::Null).await;
+    let rest = &SECRET[SECRET.len() / 2..];
+    let gap = "[3 lines left out, the app writes too much]";
+    for (more, cut) in [(vec!["x"; 499], true), (vec!["x"; 498], false), (vec!["x", gap, "x"], true)] {
+        let asked = aside(&hub, &token, "get_logs", json!({ "app": app, "lines": 500 }));
+        let stream = hear(&mut ws)["stream"].clone();
+        let lines = [vec![rest], more].concat();
+        say(&mut ws, json!({ "type": "log", "stream": stream, "lines": lines }));
+        let (text, failed) = asked.await.unwrap();
+        assert!(!failed && text.contains(rest) != cut && text.contains("[cut]") == cut, "{}", &text[..200.min(text.len())]);
+        assert_eq!(hear(&mut ws)["type"], "stop_logs");
+    }
+}
+
+#[tokio::test]
+async fn history_names_every_field() {
+    let hub = Hub::ready().await;
+    let (server, _) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let (_, token) = connection(&hub, "agent", ALL, Value::Null).await;
+    let change = json!({
+        "settings": { "image": "ghcr.io/acme/other", "memory_mb": 64, "domains": ["new.example.com"], "port": 3000 },
+        "env": { "set": { "KEY": "agent-value" } }, "files": { "set": { "/a.yml": "agent-file" } },
+    });
+    let made = propose(&hub, &token, &app, change).await;
+    hub.json("POST", &format!("/api/proposals/{}/approve", made["proposal"].as_str().unwrap()), json!({})).await;
+    let said = history(&hub, &server).await;
+    for line in ["admin: settings changed: image, memory_mb", "admin: domains are now new.example.com", "admin: env changed: set KEY", "admin: files changed: set /a.yml"] {
+        assert!(said.iter().any(|said| said == line), "{line}: {said:?}");
+    }
+    assert!(!format!("{said:?}").contains("agent-value") && !format!("{said:?}").contains("agent-file"));
+}
+
+#[tokio::test]
+async fn the_end_of_a_connection_is_told() {
+    let hub = Hub::ready().await;
+    let ((server, _), (other, _)) = (server(&hub).await, server(&hub).await);
+    let (user, second) = hub.join("second", "admin", &[], &[]).await;
+    let (id, _) = connection(&hub, "mine", ALL, json!([server])).await;
+    connection(&second, "theirs", ALL, Value::Null).await;
+    let (old, _) = connection(&hub, "old", &[], Value::Null).await;
+    hub.app.conn().execute("UPDATE connections SET expires_at = 5 WHERE id = ?", [&old]).unwrap();
+    hub.telegram();
+    for id in [&id, &old] {
+        assert_eq!(hub.call("DELETE", &format!("/api/connections/{id}"), Value::Null).await.status(), 204);
+    }
+    assert_eq!(hub.call("DELETE", &format!("/api/users/{user}"), Value::Null).await.status(), 204);
+    let lines = ["connection \"theirs\" of second ended: its user was deleted", "connection \"mine\" of admin ended: somebody ended it on the page AI agents"];
+    assert_eq!(history(&hub, &server).await[..2], lines.map(|line| format!("admin: {line}")));
+    assert!(!format!("{:?}", history(&hub, &other).await).contains("\"mine\" of admin ended"), "it was never for this server");
+    assert_eq!(hub.messages(), [lines[1], lines[0]].map(|line| format!("AI agents: {line} (by admin)")));
 }

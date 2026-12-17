@@ -13,7 +13,9 @@ AI agents watch servers and deploy apps through `POST /mcp` of the hub, under th
 
 ## Connections
 
-`tmm_` and 64 hex characters as a Bearer header, stored as a hash, shown once, never read from a URL. A connection has a name, rights, servers (a list, or all that the user sees) and an end, at most 365 days away. At most 20 per user, each with its own name, because the history tells them apart by it. One that expired makes room and frees its name. The servers of a connection are the cut of its list and of what its user sees at that moment; a list whose servers are all gone means none. A new password does not end connections. A request with an `Origin` header is refused unless it is the hub's own.
+`tmm_` and 64 hex characters as a Bearer header, stored as a hash, shown once, never read from a URL. A connection has a name, rights, servers (a list, or all that the user sees) and an end, at most 365 days away. At most 20 per user, each with its own name, because the history tells them apart by it. One that expired makes room and frees its name. The servers of a connection are the cut of its list and of what its user sees at that moment; a list whose servers are all gone means none. A new password that its owner sets keeps the connections. A reset, by link or on the command line, ends all of them: that is what people do after somebody took the account over.
+
+Every new connection, also one through the browser, is in the history of its servers and goes to Telegram and the webhook (event `connection`, kind `new`, `server` null) with name, user, rights and servers. Otherwise somebody with a session for a minute could leave a door open that nobody sees. The end of one is told the same way (kind `ended`) with the reason, whoever ended it. One that only reached its end date is not. A request with an `Origin` header is refused unless it is the hub's own.
 
 | Right | Tools |
 |---|---|
@@ -34,7 +36,7 @@ Errors of `POST`: 403 `admin_only`; 400 `invalid_name`, `invalid_days`, `no_serv
 
 ## Protocol
 
-JSON-RPC 2.0 over one `POST`, answered with `application/json`. No session, no stream, no batch, at most 64 KB. `GET` and `DELETE` answer 405. Revision 2026-07-28 without a handshake, and `initialize` of 2025-06-18 and 2025-11-25, without a session id. `ping`, `server/discover`, `tools/list`, `tools/call`; notifications get 202 and start nothing. Without a valid token: 401 with `WWW-Authenticate: Bearer`.
+JSON-RPC 2.0 over one `POST`, answered with `application/json`. No session, no stream, no batch, at most 64 KB. `GET` and `DELETE` answer 405. Revision 2026-07-28 without a handshake, and `initialize` of 2025-06-18 and 2025-11-25, without a session id. `ping`, `server/discover`, `tools/list`, `tools/call`; notifications get 202 and start nothing. Without a valid token: 401 with `WWW-Authenticate: Bearer`, and where to get a token when [OAuth](oauth.md) is on.
 
 - A request of 2026-07-28 names its version in `_meta` and in `MCP-Protocol-Version`, its method in `Mcp-Method` and its tool in `Mcp-Name`. When they differ or one is missing: 400 with -32020. An unknown version: 400 with -32022 and the supported ones.
 - Each tool has an input schema that refuses unknown fields. Read tools have `readOnlyHint`, none has `destructiveHint` except `deploy_app`, `rollback_app` and `restart_app`.
@@ -68,13 +70,14 @@ Limits: 10 deploys, rollbacks and restarts an hour for each connection. After 3 
 - Both are stored, so a restart of the hub does not clear them. The failures count for the app, over all connections.
 - Only a deploy through MCP that works starts the count over. A restart or a rollback that works does not, else an agent could try forever. Neither does CI. Approving a proposal for the app counts as a person.
 - Asking for the deploy that already runs or waits gives the same id and does not count.
-- `get_deploy` with `wait` uses the same 5 held requests for each app as CI, and answers `busy` without one. It looks at the connection again while it waits.
+- While an order of a person waits for an app, agents get `a_person_waits`: theirs would take its place. An order of CI can be replaced.
+- `get_deploy` with `wait` has 5 held requests for each app, apart from the 5 of CI. `get_logs` uses at most 2 of the 4 log windows of a server. Without a free place: `busy`. Both end as soon as the connection does.
 
 ### Values in logs
 
 The hub knows the values of the saved env and files, of the deploys that run, wait and serve, and those that their references read from other services. It replaces them before a line leaves, also when one goes over several lines or messages, in URL encoding, with backslashes as in JSON, and in base64. Of a file and of a value with several lines, each line counts, and the right side of `key: value` too. Of an address, also its password alone. The messages of deploys are cleaned the same way before they are stored, so the web app, Telegram and the webhook get them clean too.
 
-Where a very long line was cut or lines are missing, the broken end says `[cut]`, because half a value cannot be recognized.
+Where a very long line was cut or lines are missing, the broken end says `[cut]`, because half a value cannot be recognized. The same at the start of a log that has more lines than are read: the first one may be the rest of a longer one.
 
 It does not find:
 
@@ -92,11 +95,11 @@ A part of a value is not replaced on purpose: an agent that can make an app prin
 - `{type: "app", settings?, env?, files?}` for an existing app. `settings` as in `PATCH /api/deploy/apps/{id}` without `name`. `env: {set: {KEY: value | null}, remove: [KEY]}`: null leaves the value to the admin. `files` the same by path.
 - `{type: "new_app", app: NewApp, env?, files?}` for a project.
 
-`changes` lists first the settings that differ, by their names in the web API, then `env:KEY` and `file:PATH`. A `new_app` lists `image`, `tag`, `port`, `domains` and whatever else is not the default, then `env:KEY` and `file:PATH`, each with `how: "added"`.
+`changes` lists first the settings that differ, by their names in the web API, then `env:KEY` and `file:PATH`. A `new_app` lists `image`, `tag`, `port`, `domains` and whatever else is not the default, then `env:KEY` and `file:PATH`, each with `how: "added"`. What is not listed is not stored either: a setting that is like that already, a key to remove that does not exist, or one that is named twice.
 
-It is checked like the change itself when it is made and again when it is approved, by the same functions. It changes nothing. Characters that a reader cannot see are refused with `invisible_characters`. The answer never says whether a proposed value equals the present one. Values from an agent are stored encrypted and shown to the admin, because they have to judge them; the value they replace is not shown. References work, and the page names the services that a new reference would read.
+It is checked like the change itself when it is made and again when it is approved, by the same functions. It changes nothing. Characters that a reader cannot see are refused with `invisible_characters`, also in keys and files: controls except line break and tab, direction marks, spaces other than the usual one, fillers, variation selectors except the one for emoji, private and unassigned ones. The list is `HIDDEN` in `web/src/agents.ts`. The answer never says whether a proposed value equals the present one. Values from an agent are stored encrypted and shown to the admin, because they have to judge them; the value they replace is not shown. References work, and the page names the services that a new reference would read.
 
-A proposal is `open`, `approved`, `rejected`, `expired` (after 7 days) or `outdated` (settings, env or files of the app changed in the meantime, or it is gone; nothing can be approved then). A deploy of another tag only ends proposals that change the tag. The values go with the end of a proposal, whichever it is: afterwards `after` is null for env and files. At most 10 open ones for each connection. An approved one waits like every other saved change until somebody deploys. Telegram and the webhook tell about a new one, with its address and without values.
+A proposal is `open`, `approved`, `rejected`, `expired` (after 7 days) or `outdated` (settings, env or files of the app changed in the meantime, or it is gone; nothing can be approved then). A deploy of another tag only ends proposals that change the tag. When somebody ends its connection, or its user is deleted or no longer an admin, it is `rejected` with a note that says so and without `decided_by`. A connection that only reached its end date keeps its proposals. The values go with the end of a proposal, whichever it is: afterwards `after` is null for env and files. At most 10 open ones for each connection. An approved one waits like every other saved change until somebody deploys. Telegram and the webhook tell about a new one, with its address and without values.
 
 | Method and path (admin) | Body | Result |
 |---|---|---|
@@ -105,12 +108,13 @@ A proposal is `open`, `approved`, `rejected`, `expired` (after 7 days) or `outda
 | `POST /api/proposals/{id}/approve` | `{values: {KEY: value}, files: {path: content}}` for what was left open | `Proposal`; 409 `outdated`, `already_decided`; 400 `value_missing` |
 | `POST /api/proposals/{id}/reject` | `{note?}`, at most 500 characters, the agent can read it | `Proposal` |
 
-The event stream sends `proposal` with `{id, open}` to admins, `open` being the number of open ones: when one is made, decided, outdated or expired, a few seconds late for the last two.
+The event stream sends `proposal` with `{id, open}` to admins, `open` being the number of open ones: when one is made, decided or ends by itself, a few seconds late for outdated and expired ones.
 
 ```ts
 type Right = 'read' | 'logs' | 'deploy' | 'propose'
 type Connection = { id: string; user: string; name: string; rights: Right[]; servers: string[] | null
-  created_at: number; expires_at: number; last_used: number | null; mine: boolean }
+  created_at: number; expires_at: number; last_used: number | null; mine: boolean
+  kind: 'token' | 'oauth'; client: string | null }   // see oauth.md
 type Proposal = { id: string; status: 'open' | 'approved' | 'rejected' | 'expired' | 'outdated'
   by: string                       // "admin through Claude Code"
   server_id: string; project_id: string; app_id: string | null; title: string   // PROJECT/NAME
@@ -131,4 +135,4 @@ type Proposal = { id: string; status: 'open' | 'approved' | 'rejected' | 'expire
 
 ## Later
 
-OAuth for claude.ai on web and phone uses the same connections.
+Programs whose client id is the address of a document (CIMD).

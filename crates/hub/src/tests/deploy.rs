@@ -87,6 +87,26 @@ pub async fn hear_aside(ws: &mut Option<Agent>) -> Value {
     message
 }
 
+/// Whether the hub let go. Under load a kernel can lose the reset that says so, and the next byte then brings another one.
+fn hung_up(ws: &mut Agent) -> bool {
+    // Fails on a connection that is already reset.
+    let _ = ws.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
+    let mut silent = 0;
+    while silent < 5 {
+        match ws.read() {
+            Ok(Message::Text(_)) => return false,
+            Ok(Message::Close(_)) => return true,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                silent += 1;
+                let _ = ws.send(Message::Ping(Default::default()));
+            }
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 pub fn done(job: &str, ok: bool) -> Value {
     json!({ "type": "done", "job": job.parse::<i64>().unwrap(), "ok": ok, "message": if ok { "Serves now." } else { "The health check failed." },
             "digest": ok.then_some(DIGEST), "warnings": [] })
@@ -581,7 +601,7 @@ async fn a_hostile_deployer_reaches_only_its_own_server() {
                 break;
             }
         }
-        assert_eq!(heard(&mut ws), None, "{what}");
+        assert!(hung_up(&mut ws), "{what}");
     }
     say(&mut victim, done(&job, true));
     until(&hub, &shop, "/latest/status", "succeeded").await;
@@ -904,7 +924,7 @@ async fn who_changed_what() {
             "admin: settings changed: stop_secs",
             "admin: domains are now new.example.com",
             "admin: env changed: set A, B",
-            "admin: app added with the image ghcr.io/acme/shop",
+            "admin: app added with the image ghcr.io/acme/shop, set: domains, port",
             "admin: project added",
             "admin: new deployer token",
         ]

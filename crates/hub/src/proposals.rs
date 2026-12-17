@@ -54,7 +54,7 @@ impl Part {
     fn changes(&self, kind: &str, known: &[String]) -> Vec<Asked> {
         // Never says that a value is the same as before: an agent could try out values that way.
         let set = self.set.iter().map(|(key, value)| (key, known.contains(key), true, value.is_none()));
-        let removed = self.remove.iter().filter(|key| known.contains(key) && !self.set.contains_key(*key)).map(|key| (key, true, false, false));
+        let removed = self.remove.iter().map(|key| (key, true, false, false));
         set.chain(removed).map(|(key, was, is, open)| Asked { change: Change::new(format!("{kind}:{key}"), None, None, was, is), open }).collect()
     }
 }
@@ -88,9 +88,37 @@ fn carry_out(app: &App, conn: &Connection, user: User, project: i64, id: Option<
     Ok(id)
 }
 
-/// Characters that a reader does not see, or that turn the order of the text around them.
-fn misleads(text: &str) -> bool {
-    text.chars().any(|c| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'))
+/// Characters that a reader does not see, or that turn the order of the text around them. The same as HIDDEN in web/src/agents.ts.
+pub fn misleads(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let hidden = match c {
+            '\n' | '\t' => false,
+            '\r' => chars.peek() != Some(&'\n'),
+            // The last one makes an emoji of a sign.
+            ' '..='~' | '\u{fe0f}' => false,
+            // Letters and marks that take no place, or look like a space.
+            '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' => true,
+            '\u{fe00}'..='\u{fe0e}' | '\u{e0100}'..='\u{e01ef}' => true,
+            // The standard library escapes controls, formats, odd spaces, private and unassigned ones. Behind another letter,
+            // because it would escape an accent at the start too.
+            c => format!("x{c}").escape_debug().count() > 2,
+        };
+        if hidden {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a text anywhere in it, also a key, is like that.
+fn holds(value: &Value, like: fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(text) => like(text),
+        Value::Array(all) => all.iter().any(|value| holds(value, like)),
+        Value::Object(all) => all.iter().any(|(key, value)| like(key) || holds(value, like)),
+        _ => false,
+    }
 }
 
 /// The tool `propose_change`. Its input already fits the schema.
@@ -113,8 +141,8 @@ pub fn propose(app: &App, user: User, args: &Map<String, Value>) -> Result<Value
         }
     };
     let reason = text("reason").unwrap_or_default().trim();
-    let wanted = Wanted { settings, env, files };
-    if misleads(reason) || misleads(&monitor::to_json(&wanted)?) {
+    let mut wanted = Wanted { settings, env, files };
+    if misleads(reason) || holds(&json!(wanted), misleads) {
         return Err(ApiError::bad("invisible_characters", "The text holds characters that an admin would not see. Write it again without them."));
     }
     let reason = deploy::plain(reason);
@@ -148,11 +176,20 @@ pub fn propose(app: &App, user: User, args: &Map<String, Value>) -> Result<Value
         // Compared with the defaults, which nobody saw before.
         settings.iter_mut().for_each(|c| (c.before, c.how) = (None, "added".into()));
     }
+    if !new_app {
+        // What the page does not list is not applied either: an admin could move the tag before the decision.
+        wanted.settings.retain(|key, _| settings.iter().any(|c| c.what == *key));
+    }
     let moves_tag = settings.iter().any(|c| c.what == "tag");
     let mut changes: Vec<Asked> = settings.into_iter().map(|change| Asked { change, open: false }).collect();
     let empty = Vec::new();
-    changes.extend(wanted.env.changes("env", before.as_ref().map_or(&empty, |row| &row.env_keys)));
-    changes.extend(wanted.files.changes("file", before.as_ref().map_or(&empty, |row| &row.file_paths)));
+    let (env, files) = before.as_ref().map_or((&empty, &empty), |row| (&row.env_keys, &row.file_paths));
+    for (kind, part, known) in [("env", &mut wanted.env, env), ("file", &mut wanted.files, files)] {
+        part.remove.sort();
+        part.remove.dedup();
+        part.remove.retain(|key| known.contains(key) && !part.set.contains_key(key));
+        changes.extend(part.changes(kind, known));
+    }
     if changes.is_empty() {
         return Err(ApiError::bad("nothing_to_change", "The app already is like that."));
     }
@@ -161,11 +198,12 @@ pub fn propose(app: &App, user: User, args: &Map<String, Value>) -> Result<Value
     let (by, title) = (actor(&tx, user)?, after.title());
     let id = tx
         .prepare_cached(
-            "INSERT INTO proposals (connection_id, by, server_id, project_id, app_id, new_app, title, reason, changes, revision, tag, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO proposals (connection_id, user_id, by, server_id, project_id, app_id, new_app, title, reason, changes, revision, tag, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )?
         .insert(params![
             connection,
+            user.id,
             by,
             after.server_id,
             project,
@@ -226,6 +264,14 @@ fn place(id: i64) -> String {
 
 /// Ends what nobody can approve any more. Everything that reads proposals calls it first, and the ticker does it for the side bar.
 pub fn settle(app: &App, conn: &Connection) -> Result<(), ApiError> {
+    // An expired connection is no reason: its user still stands behind what it asked for.
+    let alone: Vec<i64> = conn
+        .prepare_cached(
+            "UPDATE proposals SET status = 'rejected', note = iif(user_id IS NULL, 'Its connection was ended.', 'Its user is no longer an admin.'), decided_at = ?1, content = NULL
+             WHERE status = 'open' AND expires_at > ?1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = user_id AND u.admin) RETURNING id",
+        )?
+        .query_map([app.now()], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
     let ended: Vec<i64> = conn
         .prepare_cached(
             "UPDATE proposals SET status = iif(expires_at <= ?1, 'expired', 'outdated'), content = NULL WHERE status = 'open' AND (expires_at <= ?1 OR iif(new_app,
@@ -235,7 +281,7 @@ pub fn settle(app: &App, conn: &Connection) -> Result<(), ApiError> {
         )?
         .query_map([app.now()], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    ended.into_iter().try_for_each(|id| publish(app, conn, id))
+    alone.into_iter().chain(ended).try_for_each(|id| publish(app, conn, id))
 }
 
 /// Tells the admins. Call it after the change is committed.
@@ -436,4 +482,19 @@ fn decide(app: &App, conn: &Connection, user: User, proposal: &Proposal, status:
     let server = proposal.server_id.parse().unwrap_or_default();
     deploy::note(conn, server, Some(&proposal.title), &by, &format!("proposal {} of {} {status}", proposal.id, proposal.by), app.now())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn characters_that_nobody_sees() {
+        for c in "\u{61c}\u{3164}\u{2800}\u{115f}\u{1160}\u{fe01}\u{a0}\u{ad}\u{34f}\u{17b4}\u{180e}\u{200b}\u{200d}\u{2028}\u{202e}\u{2066}\u{206f}\u{3000}\u{feff}\u{ffa0}\u{fff9}\u{e000}\u{e0041}\u{e0100}\u{10ffff}\u{0}\u{1b}\u{7f}\u{85}".chars() {
+            assert!(misleads(&format!("a{c}b")), "U+{:04X}", c as u32);
+        }
+        assert!(misleads("a\rb") && misleads("a\r"));
+        assert!(!misleads("Grüße, e\u{301} 日本語 हिन्दी العربية שלום 👍 ☁\u{fe0f} \\u{200b} \"q\" 'x'\r\n\tnext"));
+        assert!(holds(&json!({ "a": [{ "b\u{a0}": 1 }] }), misleads) && !holds(&json!({ "a": ["b", 1, null] }), misleads));
+    }
 }

@@ -1,10 +1,11 @@
 //! Connections of AI agents: who may have one, what each may do, and how much. The contract is docs/mcp.md.
 use crate::{
+    alerts::clip,
     api::{clean_name, parse_id, ApiError, Body},
     auth::{self, User},
     db,
     deploy::{self, Row},
-    monitor, Shared,
+    monitor, notify, proposals, App, Shared,
 };
 use axum::{
     extract::{Path, State},
@@ -13,6 +14,7 @@ use axum::{
 };
 use rusqlite::{params, Connection as Db, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 const MAX_PER_USER: i64 = 20;
 /// Deploys, rollbacks and restarts of one connection.
@@ -55,7 +57,7 @@ impl Caller {
 /// The one way in for an agent. Wrong, ended and expired tokens get the same answer.
 /// Whatever changes something calls it again in its transaction, so that nothing happens after the end of a connection.
 pub fn enter(conn: &Db, token: &[u8; 32], now: i64) -> Result<Caller, ApiError> {
-    let known = "SELECT c.id, u.id, u.admin, c.rights FROM connections c JOIN users u ON u.id = c.user_id WHERE c.token_hash = ? AND c.expires_at > ?";
+    let known = "SELECT c.id, u.id, u.admin, c.rights FROM connections c JOIN users u ON u.id = c.user_id WHERE c.token_hash = ? AND coalesce(c.access_ends, c.expires_at) > ?";
     conn.prepare_cached(known)?
         .query_row(params![token, now], |r| {
             let id = r.get(0)?;
@@ -152,15 +154,18 @@ pub struct Connection {
     expires_at: i64,
     last_used: Option<i64>,
     mine: bool,
+    kind: &'static str,
+    client: Option<String>,
 }
 
 fn load(conn: &Db, user: User, id: Option<i64>) -> rusqlite::Result<Vec<Connection>> {
     conn.prepare_cached(
         "SELECT c.id, u.username, c.name, c.rights, c.all_servers, (SELECT json_group_array(CAST(server_id AS TEXT)) FROM connection_servers WHERE connection_id = c.id),
-           c.created_at, c.expires_at, c.last_used, c.user_id = ?1
+           c.created_at, c.expires_at, c.last_used, c.user_id = ?1, c.client
          FROM connections c JOIN users u ON u.id = c.user_id WHERE (?2 OR c.user_id = ?1) AND (?3 IS NULL OR c.id = ?3) ORDER BY c.id DESC",
     )?
     .query_map(params![user.id, user.admin, id], |r| {
+        let client: Option<String> = r.get(10)?;
         Ok(Connection {
             id: r.get::<_, i64>(0)?.to_string(),
             user: r.get(1)?,
@@ -171,6 +176,8 @@ fn load(conn: &Db, user: User, id: Option<i64>) -> rusqlite::Result<Vec<Connecti
             expires_at: r.get(7)?,
             last_used: r.get(8)?,
             mine: r.get(9)?,
+            kind: if client.is_some() { "oauth" } else { "token" },
+            client,
         })
     })?
     .collect()
@@ -183,10 +190,10 @@ pub async fn list(State(app): State<Shared>, Extension(user): Extension<User>) -
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewConnection {
-    name: String,
-    rights: Vec<Right>,
-    servers: Option<Vec<String>>,
-    days: i64,
+    pub name: String,
+    pub rights: Vec<Right>,
+    pub servers: Option<Vec<String>>,
+    pub days: i64,
 }
 
 #[derive(Serialize)]
@@ -195,45 +202,101 @@ pub struct Shown {
     token: String,
 }
 
-pub async fn create(State(app): State<Shared>, Extension(user): Extension<User>, Body(mut body): Body<NewConnection>) -> Result<Json<Shown>, ApiError> {
-    let name = clean_name(&body.name)?;
-    if !(1..=365).contains(&body.days) {
-        return Err(ApiError::bad("invalid_days", "Use 1 to 365 days."));
+impl NewConnection {
+    /// Checks what needs no database. Reading is always on.
+    pub fn clean(mut self) -> Result<Self, ApiError> {
+        self.name = clean_name(&self.name)?;
+        if !(1..=365).contains(&self.days) {
+            return Err(ApiError::bad("invalid_days", "Use 1 to 365 days."));
+        }
+        self.rights.push(Right::Read);
+        self.rights.sort();
+        self.rights.dedup();
+        Ok(self)
     }
-    body.rights.push(Right::Read);
-    body.rights.sort();
-    body.rights.dedup();
+}
+
+/// Makes a connection for this user and says so. Call it in a transaction, with what `clean` returned.
+/// `client` names the program of a connection made through the browser.
+pub fn add(conn: &Db, user: User, new: &NewConnection, token: &str, client: Option<&str>, now: i64) -> Result<i64, ApiError> {
+    if !user.admin && new.rights.len() > 1 {
+        return Err(ApiError::admin_only());
+    }
+    conn.execute("DELETE FROM connections WHERE user_id = ? AND name = ? AND coalesce(refresh_ends, expires_at) <= ?", params![user.id, new.name, now])?;
+    let count: i64 = conn.query_row("SELECT count(*) FROM connections WHERE user_id = ? AND coalesce(refresh_ends, expires_at) > ?", [user.id, now], |r| r.get(0))?;
+    if count >= MAX_PER_USER {
+        return Err(ApiError::conflict("too_many_connections", "You can have at most 20 connections. End one that you no longer use."));
+    }
+    let id = conn
+        .prepare_cached("INSERT INTO connections (user_id, name, token_hash, rights, all_servers, created_at, expires_at, client) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")?
+        .insert(params![user.id, new.name, auth::sha256(token), monitor::to_json(&new.rights)?, new.servers.is_none(), now, now + new.days * db::DAY, client])
+        .map_err(|e| match deploy::taken(&e) {
+            true => ApiError::conflict("name_taken", "You already have a connection with this name. End that one first, or use another name."),
+            false => e.into(),
+        })?;
+    let mut names = Vec::new();
+    if let Some(servers) = &new.servers {
+        if servers.is_empty() {
+            return Err(ApiError::bad("no_servers", "Choose at least one server, or all."));
+        }
+        for server in servers {
+            let server = monitor::server_for(conn, user, parse_id(server)?)?;
+            conn.prepare_cached("INSERT OR IGNORE INTO connection_servers (connection_id, server_id) VALUES (?, ?)")?.execute([id, server.id])?;
+            names.push(server.name);
+        }
+    }
+    let rights = monitor::to_json(&new.rights)?.replace(['[', ']', '"'], "").replace(',', ", ");
+    let servers = if new.servers.is_none() { "all servers that this user sees".into() } else { names.join(", ") };
+    let client = client.map_or(String::new(), |client| format!(", made in the browser by {client}"));
+    let what = format!("new connection \"{}\" for {} days: {rights} on {servers}{client}", new.name, new.days);
+    let by = deploy::actor(conn, user)?;
+    tell(conn, id, &by, &what, "new", now)?;
+    Ok(id)
+}
+
+/// Ends a connection and says why. Its open proposals go too: `proposals::settle` ends them after the commit.
+pub fn end(conn: &Db, id: i64, by: &str, why: &str, now: i64) -> rusqlite::Result<()> {
+    let known = "SELECT c.name, u.username, coalesce(c.refresh_ends, c.expires_at) > ? FROM connections c JOIN users u ON u.id = c.user_id WHERE c.id = ?";
+    let (name, user, running): (String, String, bool) = conn.query_row(known, [now, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    if running {
+        tell(conn, id, by, &format!("connection \"{name}\" of {user} ended: {why}"), "ended", now)?;
+    }
+    conn.execute("UPDATE proposals SET user_id = NULL WHERE connection_id = ? AND status = 'open'", [id])?;
+    conn.execute("DELETE FROM connections WHERE id = ?", [id]).map(drop)
+}
+
+/// Ends all that one user has, and the proposals of earlier ones.
+pub fn end_all(conn: &Db, user: i64, by: &str, why: &str, now: i64) -> rusqlite::Result<()> {
+    let all: Vec<i64> = conn.prepare("SELECT id FROM connections WHERE user_id = ?")?.query_map([user], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    all.into_iter().try_for_each(|id| end(conn, id, by, why, now))?;
+    conn.execute("UPDATE proposals SET user_id = NULL WHERE user_id = ? AND status = 'open'", [user]).map(drop)
+}
+
+/// For requests that are held: call it after the commit that ended a connection.
+pub fn ended(app: &App, conn: &Db) -> Result<(), ApiError> {
+    app.access_changed();
+    proposals::settle(app, conn)
+}
+
+/// Puts what happened to a connection into the history of each of its servers, and sends one message.
+pub fn tell(conn: &Db, id: i64, by: &str, what: &str, kind: &str, now: i64) -> rusqlite::Result<()> {
+    let mut servers = conn.prepare_cached("SELECT server_id FROM visible WHERE user_id = ?")?;
+    for server in servers.query_map([-id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()? {
+        deploy::note(conn, server, None, by, what, now)?;
+    }
+    let message = clip(format!("AI agents: {what} (by {by})"));
+    notify::queue(conn, &json!({ "event": "connection", "kind": kind, "server": null, "subject": null, "message": message, "at": now }), now).map(drop)
+}
+
+pub async fn create(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<NewConnection>) -> Result<Json<Shown>, ApiError> {
+    let new = body.clean()?;
     app.blocking(move |app| {
-        let now = app.now();
         let mut conn = app.conn();
         let tx = conn.transaction()?;
         // The body may have taken its time.
         let user = auth::user_of(&tx, user.session)?.ok_or_else(|| ApiError::unauthorized("unauthenticated", "Log in to continue."))?;
-        if !user.admin && body.rights.len() > 1 {
-            return Err(ApiError::admin_only());
-        }
-        tx.execute("DELETE FROM connections WHERE user_id = ? AND name = ? AND expires_at <= ?", params![user.id, name, now])?;
-        let count: i64 = tx.query_row("SELECT count(*) FROM connections WHERE user_id = ? AND expires_at > ?", [user.id, now], |r| r.get(0))?;
-        if count >= MAX_PER_USER {
-            return Err(ApiError::conflict("too_many_connections", "You can have at most 20 connections. End one that you no longer use."));
-        }
         let token = format!("tmm_{}", auth::random_hex(32));
-        let id = tx
-            .prepare_cached("INSERT INTO connections (user_id, name, token_hash, rights, all_servers, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)")?
-            .insert(params![user.id, name, auth::sha256(&token), monitor::to_json(&body.rights)?, body.servers.is_none(), now, now + body.days * db::DAY])
-            .map_err(|e| match deploy::taken(&e) {
-                true => ApiError::conflict("name_taken", "You already have a connection with this name. The history tells them apart by it."),
-                false => e.into(),
-            })?;
-        if let Some(servers) = &body.servers {
-            if servers.is_empty() {
-                return Err(ApiError::bad("no_servers", "Choose at least one server, or all."));
-            }
-            for server in servers {
-                let server = monitor::server_for(&tx, user, parse_id(server)?)?;
-                tx.prepare_cached("INSERT OR IGNORE INTO connection_servers (connection_id, server_id) VALUES (?, ?)")?.execute([id, server.id])?;
-            }
-        }
+        let id = add(&tx, user, &new, &token, None, app.now())?;
         let connection = load(&tx, user, Some(id))?.pop().ok_or_else(|| ApiError::internal("connection", "the new one is gone"))?;
         tx.commit()?;
         Ok(Json(Shown { connection, token }))
@@ -244,10 +307,15 @@ pub async fn create(State(app): State<Shared>, Extension(user): Extension<User>,
 pub async fn delete(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     app.blocking(move |app| {
         let id: i64 = id.parse().unwrap_or_default();
-        match app.conn().execute("DELETE FROM connections WHERE id = ? AND (? OR user_id = ?)", params![id, user.admin, user.id])? {
-            0 => Err(ApiError::not_found("This connection does not exist. It may have been ended.")),
-            _ => Ok(StatusCode::NO_CONTENT),
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        if !tx.prepare_cached("SELECT 1 FROM connections WHERE id = ? AND (? OR user_id = ?)")?.exists(params![id, user.admin, user.id])? {
+            return Err(ApiError::not_found("This connection does not exist. It may have been ended."));
         }
+        end(&tx, id, &deploy::actor(&tx, user)?, "somebody ended it on the page AI agents", app.now())?;
+        tx.commit()?;
+        ended(app, &conn)?;
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }

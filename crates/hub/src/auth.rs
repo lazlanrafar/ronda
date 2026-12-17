@@ -1,12 +1,12 @@
 //! Passwords, sessions, TOTP, links and the attempt limiter.
 use crate::{
     api::{with_body, ApiError, Body},
-    now, users, App, Shared,
+    connections, now, users, App, Shared,
 };
 use argon2::{password_hash::SaltString, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{header, request::Parts, HeaderMap, StatusCode},
+    http::{header, request::Parts, Extensions, HeaderMap, StatusCode},
     middleware::Next,
     response::{AppendHeaders, IntoResponse, Response},
     Extension, Json,
@@ -69,10 +69,23 @@ pub struct Limiter {
     total: u32,
     failed: HashMap<Who, u32>,
     /// Checks in the queue per user. Right ones are not counted above, and each login makes a new browser.
-    waiting: HashMap<i64, u32>,
+    waiting: HashMap<Queue, u32>,
 }
 
 const MAX_WAITING: u32 = 5;
+/// Of the 4 that a server shows at once, so that admins always get one.
+const MAX_AGENT_LOGS: u32 = 2;
+
+/// Who shares the places of held requests. Agents have their own, so that they cannot take those of others.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Queue {
+    User(i64),
+    /// Waits for a deploy of one app.
+    Ci(i64),
+    Agents(i64),
+    /// Log windows of one server.
+    AgentLogs(i64),
+}
 
 impl Limiter {
     /// Counts the attempt before it runs, so parallel guesses cannot pass the limit.
@@ -103,18 +116,18 @@ impl Limiter {
     }
 }
 
-/// A place in the queue of one user. Dropping it frees the place, also when the browser hangs up.
-pub struct Place<'a>(&'a App, i64);
+/// A place in one queue. Dropping it frees the place, also when the browser hangs up.
+pub struct Place<'a>(&'a App, Queue);
 
 impl<'a> Place<'a> {
-    pub fn take(app: &'a App, user: i64) -> Result<Self, ApiError> {
+    pub fn take(app: &'a App, queue: Queue) -> Result<Self, ApiError> {
         let mut limiter = crate::lock(&app.limiter);
-        let waiting = limiter.waiting.entry(user).or_default();
-        if *waiting >= MAX_WAITING {
+        let waiting = limiter.waiting.entry(queue).or_default();
+        if *waiting >= if matches!(queue, Queue::AgentLogs(_)) { MAX_AGENT_LOGS } else { MAX_WAITING } {
             return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy", "Too many requests at once. Try again in a moment."));
         }
         *waiting += 1;
-        Ok(Self(app, user))
+        Ok(Self(app, queue))
     }
 }
 
@@ -172,6 +185,10 @@ fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap) -> IpAddr {
     }
 }
 
+pub fn caller_ip(headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
+    client_ip(extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()), headers)
+}
+
 /// Runs one password or code check: counted against the limits, one at a time (argon2 takes 19 MB each).
 /// `account` is the one the check is about, if there is one.
 async fn attempt<T: Send + 'static>(
@@ -180,11 +197,10 @@ async fn attempt<T: Send + 'static>(
     account: Option<&Account>,
     f: impl FnOnce(&App) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     let device = account.and_then(|account| known_device(account, &parts.headers));
     // Only for a browser the user logged in with: strangers could fill the places of others.
-    let _place = account.filter(|_| device.is_some()).map(|account| Place::take(app, account.id)).transpose()?;
-    let who = device.map_or_else(|| Who::Ip(client_ip(peer, &parts.headers)), Who::Device);
+    let _place = account.filter(|_| device.is_some()).map(|account| Place::take(app, Queue::User(account.id))).transpose()?;
+    let who = device.map_or_else(|| Who::Ip(caller_ip(&parts.headers, &parts.extensions)), Who::Device);
     crate::lock(&app.limiter).take(&who, now())?;
     let _one = app.hashing.acquire().await.map_err(|e| ApiError::internal("hashing queue", e))?;
     let result = app.blocking(f).await;
@@ -561,7 +577,7 @@ pub async fn accept_link(State(app): State<Shared>, Body(body): Body<Accept>) ->
         let token = body.token.clone();
         app.blocking(move |app| linked(&app.conn(), &token, app.now())).await?
     };
-    let _place = Place::take(&app, found.id)?;
+    let _place = Place::take(&app, Queue::User(found.id))?;
     let _one = app.hashing.acquire().await.map_err(|e| ApiError::internal("hashing queue", e))?;
     let (token, hash) = app
         .blocking(move |app| {
@@ -574,10 +590,10 @@ pub async fn accept_link(State(app): State<Shared>, Body(body): Body<Accept>) ->
                 let email = users::clean_email(body.email.as_deref())?;
                 tx.execute("UPDATE users SET username = ?, email = ? WHERE id = ?", params![username, email, account.id]).map_err(users::constraint)?;
             }
-            set_password(&tx, account.id, &hash)?;
+            set_password(&tx, account.id, &hash, app.now())?;
             let token = new_session(&tx, account.id, &hash)?.ok_or_else(bad_link)?;
             tx.commit()?;
-            app.access_changed();
+            connections::ended(app, &conn)?;
             Ok((token, hash))
         })
         .await?;
@@ -589,15 +605,16 @@ pub fn void_links(conn: &Connection) -> rusqlite::Result<usize> {
     conn.execute("DELETE FROM user_links", [])
 }
 
-/// For someone who lost the old password, and maybe the phone too: turns two-factor login off and ends every session.
-fn set_password(conn: &Connection, user: i64, hash: &str) -> rusqlite::Result<()> {
+/// For someone who lost the old password, and maybe the phone too: turns two-factor login off and ends
+/// every session and every connection, because whoever took the account over may have made some.
+fn set_password(conn: &Connection, user: i64, hash: &str, now: i64) -> rusqlite::Result<()> {
     if conn.query_row("SELECT admin AND password_hash IS NOT NULL FROM users WHERE id = ?", [user], |r| r.get(0))? {
         void_links(conn)?;
     }
     conn.execute("UPDATE users SET password_hash = ?, totp_secret = NULL, totp_pending = NULL WHERE id = ?", params![hash, user])?;
     conn.execute("DELETE FROM user_sessions WHERE user_id = ?", [user])?;
     conn.execute("DELETE FROM user_links WHERE user_id = ?", [user])?;
-    Ok(())
+    connections::end_all(conn, user, "Temuku", "the password was reset", now)
 }
 
 // ---- two-factor login
@@ -709,7 +726,7 @@ pub fn reset_password(conn: &mut Connection, username: Option<&str>, password: &
         }
     };
     let account = account_where(&tx, "username", name)?.ok_or_else(|| ApiError::not_found("There is no user with this name."))?;
-    set_password(&tx, account.id, &hash)?;
+    set_password(&tx, account.id, &hash, now())?;
     tx.commit()?;
     Ok(account.username)
 }

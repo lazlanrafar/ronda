@@ -70,6 +70,8 @@ Alerts go to the one Telegram chat or webhook of the hub. Viewers see the alerts
 
 Claude Code, Codex and other programs with MCP can watch your servers and deploy your apps. Open **AI agents**, choose **New connection** and run the command it shows.
 
+Claude on the web and on your phone connects without a token: add `https://temuku.example.com/mcp` as a connector and answer the page that opens. This needs `TEMUKU_PUBLIC_URL` with https.
+
 A connection only reads, on the servers you choose. An admin can also let it read logs, deploy a tag of an app that exists, and propose changes. A proposal changes nothing until an admin approves it in Temuku. An agent never sees the values of env variables and files, and you can end a connection at any time.
 
 Logs are searched for those values before an agent gets them, but [not every form is found](docs/mcp.md#values-in-logs). And an app can write text into its logs to mislead an agent: Temuku marks such text, but give **deploy** only to an agent whose work you look at.

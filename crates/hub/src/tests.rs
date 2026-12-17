@@ -18,6 +18,7 @@ use tower::ServiceExt;
 
 mod deploy;
 mod mcp;
+mod oauth;
 mod projects;
 
 const PASSWORD: &str = "correct horse battery";
@@ -1133,6 +1134,9 @@ const EVERYONE: &[(&str, &str)] = &[
     ("GET", "/api/connections"),
     ("POST", "/api/connections"),
     ("DELETE", "/api/connections/{id}"),
+    ("POST", "/api/oauth/check"),
+    ("POST", "/api/oauth/approve"),
+    ("POST", "/api/oauth/deny"),
     ("GET", "/api/events"),
 ];
 const ADMINS: &[(&str, &str)] = &[

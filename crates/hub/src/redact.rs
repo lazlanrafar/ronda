@@ -21,6 +21,11 @@ struct Value {
     encoded: bool,
 }
 
+/// A line of the deployer or the hub in place of others.
+pub fn is_gap(line: &str) -> bool {
+    line.starts_with('[') && (line.ends_with(" lines are missing here]") || line.ends_with(" lines left out, the app writes too much]"))
+}
+
 /// What a person would read: without colours and other control characters.
 fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -46,6 +51,12 @@ fn base64(value: &[u8], before: usize) -> Vec<u8> {
 }
 
 impl Hidden {
+    /// The values of both.
+    pub fn and(mut self, other: Hidden) -> Hidden {
+        self.values.extend(other.values);
+        self
+    }
+
     /// An env value.
     pub fn value(&mut self, key: &str, value: &str) {
         let whole = self.piece(key, value);
@@ -99,6 +110,8 @@ impl Hidden {
 
     /// The same lines without the values. `cut` says that something is missing before the first one.
     pub fn log(&self, lines: &[String], cut: bool) -> Vec<String> {
+        // Before colours go away: the deployer counted them too when it cut.
+        let long: Vec<bool> = lines.iter().map(|line| line.len() >= LONG_LINE).collect();
         let lines: Vec<String> = lines.iter().map(|line| clean(line)).collect();
         // Without line breaks, so that a value is found where it was broken into pieces.
         let all = lines.concat().into_bytes();
@@ -108,11 +121,11 @@ impl Hidden {
             self.find(&text, &ends, &mut holes);
         }
         let longest = self.values.iter().map(|v| v.text.len() * 3).max().unwrap_or(0);
-        let gap = |line: Option<&String>| line.is_some_and(|l| l.starts_with('[') && (l.ends_with(" lines are missing here]") || l.ends_with(" lines left out, the app writes too much]")));
+        let gap = |line: Option<&String>| line.is_some_and(|line| is_gap(line));
         let mut start = 0;
         for (n, line) in lines.iter().enumerate() {
             let end = start + line.len();
-            if longest > 0 && line.len() >= LONG_LINE && (n + 1 == lines.len() || gap(lines.get(n + 1))) {
+            if longest > 0 && long[n] && (n + 1 == lines.len() || gap(lines.get(n + 1))) {
                 holes.push((end - longest.min(line.len()), end, ""));
             }
             let cut = if n == 0 { cut } else { gap(lines.get(n - 1)) };
@@ -130,23 +143,30 @@ impl Hidden {
         for value in &self.values {
             starts.entry(&value.text[..SHORTEST]).or_default().push(value);
         }
+        starts.values_mut().for_each(|values| values.sort_by_key(|v| v.text.len()));
+        // Up to where a word in base64 is hidden already. Each letter is looked at once, however often the value is in the word.
+        let mut done = 0;
         for (at, start) in text.text.windows(SHORTEST).enumerate() {
             let Some(values) = starts.get(start) else { continue };
             // The longest one covers the others.
-            let fitting = values.iter().filter(|v| text.text[at..].starts_with(&v.text)).max_by_key(|v| v.text.len());
-            let Some(value) = fitting else { continue };
+            // shortcut: a value of 60 KB that only repeats itself takes 2 s for 500 KB of itself, search for all at once when real ones do.
+            let Some(value) = values.iter().rev().find(|v| text.text[at..].starts_with(&v.text)) else { continue };
             let (mut from, mut to) = (at, at + value.text.len());
+            if to <= done {
+                continue;
+            }
             if value.encoded {
                 // The whole word, in the lines that the value touches.
-                let first = ends.iter().rfind(|end| **end <= text.at[from]).copied().unwrap_or(0);
+                let first = ends[..ends.partition_point(|end| *end <= text.at[from])].last().copied().unwrap_or(0);
                 let last = ends[ends.partition_point(|end| *end <= text.at[to - 1])];
                 let part = |n: usize| text.text[n].is_ascii_alphanumeric() || b"+/-_=".contains(&text.text[n]);
-                while from > 0 && text.at[from - 1] >= first && part(from - 1) {
+                while from > done && text.at[from - 1] >= first && part(from - 1) {
                     from -= 1;
                 }
                 while to < text.text.len() && text.at[to] < last && part(to) {
                     to += 1;
                 }
+                done = to;
             }
             holes.push((text.at[from], text.at[to], &value.key));
         }
@@ -324,5 +344,26 @@ mod tests {
         assert_eq!(h.log(&lines, false).len(), 500);
         // About 1 s in a debug build. The rest is for a busy computer.
         assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
+    }
+
+    /// Before, every find in a long word looked at the whole word again: 12 s for this in a release build.
+    #[test]
+    fn a_word_full_of_values_takes_linear_time() {
+        let h = hidden(&[("PW", "hunter2-very-secret-x")]);
+        let word = "aHVudGVyMi12ZXJ5LXNlY3JldC14".repeat(20_000);
+        let began = std::time::Instant::now();
+        assert_eq!(log(&h, &[&format!("a {word} b"), "end"]), ["a [hidden: PW] b", "end"]);
+        let pieces: Vec<String> = word.as_bytes().chunks(1000).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+        assert!(h.log(&pieces, false).iter().all(|line| line == "[hidden: PW]"));
+        assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn a_colour_does_not_hide_a_cut() {
+        let h = hidden(&[("PW", "hunter2-very-secret")]);
+        let line = format!("\u{1b}[31m{}hunter2-ver", "x".repeat(LONG_LINE - 16));
+        assert_eq!(line.len(), LONG_LINE);
+        let seen = log(&h, &[&line]);
+        assert!(seen[0].ends_with("[cut]") && !seen[0].contains("hunter2"), "{}", &seen[0][seen[0].len() - 40..]);
     }
 }

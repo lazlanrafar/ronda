@@ -40,7 +40,7 @@ const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LOG_MESSAGES: u32 = 5000;
 const MAX_CHANGES: u32 = 500;
 const MAX_STREAMS: usize = 4;
-const TAIL: u32 = 500;
+pub const TAIL: u32 = 500;
 /// Of one log message. With the 16 messages that may wait for a browser this bounds the memory of a stream.
 const MAX_LOG: usize = 64 * 1024;
 

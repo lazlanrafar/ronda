@@ -3,12 +3,12 @@
 use crate::{
     alerts::{self, duration},
     api::{self, parse_id, same_origin, with_body, ApiError},
-    auth,
+    auth::{self, Place, Queue},
     connections::{self, Caller, Right, Slot},
     deploy, deploy_api,
     deploy_api::Order,
     deployer::{self, Lines},
-    disk, monitor, projects, proposals, App, Shared, VERSION,
+    disk, monitor, oauth, projects, proposals, redact, App, Shared, VERSION,
 };
 use axum::{
     body::to_bytes,
@@ -549,7 +549,7 @@ async fn get_deploy(app: &Shared, caller: &Caller, args: &Args) -> Result<Value,
         let caller = connections::enter(&conn, &token, app.now())?;
         deploy::find_deploy(&conn, caller.user, &id)
     };
-    let (row, deploy) = deploy_api::wait_for(app, args.get("wait").and_then(Value::as_u64).unwrap_or(0), look).await?;
+    let (row, deploy) = deploy_api::wait_for(app, args.get("wait").and_then(Value::as_u64).unwrap_or(0), Queue::Agents, look).await?;
     let mut out = shown_deploy(app.now(), &json_of(&deploy)?, &Mark::new());
     (out["app"], out["app_status"]) = (row.id.to_string().into(), row.status.into());
     Ok(out)
@@ -558,19 +558,42 @@ async fn get_deploy(app: &Shared, caller: &Caller, args: &Args) -> Result<Value,
 async fn get_logs(app: &Shared, caller: &Caller, args: &Args) -> Result<Value, ApiError> {
     let (user, id) = (caller.user, text(args, "app").to_owned());
     let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(100) as usize;
-    let (row, before, mut window) = app
-        .blocking(move |app| {
-            let row = deploy::find(&app.conn(), user, &id)?;
-            let before = deploy::hidden(app, &app.conn(), row.id)?;
-            Ok((row.id, before, deployer::open_logs(app, user, &id)?))
+    let mut access = app.access.subscribe();
+    let (row, server, before) = app
+        .blocking({
+            let id = id.clone();
+            move |app| {
+                let conn = app.conn();
+                let row = deploy::find(&conn, user, &id)?;
+                Ok((row.id, row.server_id, deploy::hidden(app, &conn, row.id)?))
+            }
         })
         .await?;
+    let place = Place::take(app, Queue::AgentLogs(server))?;
+    let mut window = app.blocking({
+        let id = id.clone();
+        move |app| deployer::open_logs(app, user, &id)
+    }).await?;
+    let token = user.session;
+    let still = move |app: &App| {
+        let conn = app.conn();
+        let caller = connections::enter(&conn, &token, app.now())?.need(Right::Logs)?;
+        deploy::find(&conn, caller.user, &id).map(drop)
+    };
     // The stream has no end: it is over when nothing more comes for a moment.
     let (mut all, mut bytes, mut lost) = (VecDeque::new(), 0, false);
     let began = Instant::now();
     let (mut until, last) = (began + Duration::from_secs(5), began + Duration::from_secs(8));
     let mut end = None;
-    while let Ok(next) = timeout_at(until.min(last), window.next()).await {
+    loop {
+        let next = tokio::select! {
+            next = timeout_at(until.min(last), window.next()) => next,
+            _ = access.changed() => {
+                app.blocking(still.clone()).await?;
+                continue;
+            }
+        };
+        let Ok(next) = next else { break };
         match next {
             Some(Lines::More(new)) => {
                 bytes += new.iter().map(String::len).sum::<usize>();
@@ -591,15 +614,15 @@ async fn get_logs(app: &Shared, caller: &Caller, args: &Args) -> Result<Value, A
             }
         }
     }
-    drop(window);
-    let token = user.session;
+    drop((window, place));
     app.blocking(move |app| {
-        let conn = app.conn();
-        connections::enter(&conn, &token, app.now())?.need(Right::Logs)?;
+        still(app)?;
         let all: Vec<String> = all.into();
-        // Twice: a deploy may have started or ended in between, and brought other values.
-        let hidden = deploy::hidden(app, &conn, row)?;
-        let all = hidden.log(&before.log(&all, lost), lost);
+        // Both: a deploy may have started or ended in between, and brought other values. It is let go before the long work.
+        let hidden = before.and(deploy::hidden(app, &app.conn(), row)?);
+        // Docker counts pieces of a long line as lines, so a full tail may begin in the middle of one.
+        let cut = lost || all.len() >= deployer::TAIL as usize || all.iter().any(|line| redact::is_gap(line));
+        let all = hidden.log(&all, cut);
         let mut from = all.len().saturating_sub(lines);
         while all[from..].iter().map(|line| line.len() + 1).sum::<usize>() > LOG_BYTES {
             from += 1;
@@ -653,7 +676,7 @@ pub async fn serve(State(app): State<Shared>, req: Request) -> Response {
     let mut id = Value::Null;
     let mut res = answer(&app, req, &mut id).await.unwrap_or_else(|refusal| refusal.answer(&id));
     if res.status() == StatusCode::UNAUTHORIZED {
-        res.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        res.headers_mut().insert(header::WWW_AUTHENTICATE, oauth::challenge(&app));
     }
     res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res

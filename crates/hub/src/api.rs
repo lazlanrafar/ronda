@@ -4,7 +4,7 @@ use crate::{
     auth::{self, User},
     connections, db, deploy, deploy_api, deployer, disk,
     live::{self, Viewer},
-    mcp, monitor, notify, projects, projects_api, proposals, users, App, Shared, VERSION,
+    mcp, monitor, notify, oauth, projects, projects_api, proposals, users, App, Shared, VERSION,
 };
 use axum::{
     body::to_bytes,
@@ -182,6 +182,9 @@ pub fn router(app: Shared) -> Router {
         .route("/api/alerts", get(alert_log))
         .route("/api/connections", get(connections::list).post(connections::create))
         .route("/api/connections/{id}", delete(connections::delete))
+        .route("/api/oauth/check", post(oauth::check))
+        .route("/api/oauth/approve", post(oauth::approve))
+        .route("/api/oauth/deny", post(oauth::deny))
         .route("/api/events", get(events));
     let admins = Router::new()
         .route("/api/servers", post(create_server))
@@ -239,6 +242,13 @@ pub fn router(app: Shared) -> Router {
         .route("/api/ci/deploy", post(deploy_api::ci_deploy))
         .route("/api/ci/deploy/{deploy}", get(deploy_api::ci_wait))
         .route("/mcp", post(mcp::serve))
+        .route("/.well-known/oauth-protected-resource", get(oauth::resource))
+        .route("/.well-known/oauth-protected-resource/mcp", get(oauth::resource))
+        .route("/.well-known/oauth-authorization-server", get(oauth::server))
+        .route("/oauth/register", post(oauth::register))
+        .route("/oauth/authorize", get(oauth::page))
+        .route("/oauth/token", post(oauth::token))
+        .route("/oauth/revoke", post(oauth::revoke))
         .route("/healthz", get(|| async { "ok" }))
         .route("/install.sh", get(|| async { script(include_str!(concat!(env!("OUT_DIR"), "/agent.sh"))) }))
         .route("/install-deployer.sh", get(|| async { script(include_str!(concat!(env!("OUT_DIR"), "/deployer.sh"))) }))
@@ -261,9 +271,10 @@ fn script(text: &'static str) -> impl IntoResponse {
 #[folder = "../../web/dist"]
 struct Web;
 
-async fn web(method: Method, uri: Uri) -> Response {
+pub async fn web(method: Method, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
-    if path == "api" || path.starts_with("api/") {
+    // A program that looks for a document under .well-known must not get the web app for it.
+    if path == "api" || path.starts_with("api/") || path.starts_with(".well-known/") {
         return ApiError::not_found("This API path does not exist.").into_response();
     }
     if !matches!(method, Method::GET | Method::HEAD) {

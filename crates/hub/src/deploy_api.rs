@@ -192,7 +192,6 @@ pub async fn update(
 /// The caller works out afterwards what waits.
 pub fn change_settings(app: &App, conn: &Connection, user: User, row: &Row, mut body: Map<String, Value>) -> Result<bool, ApiError> {
     let by = actor(conn, user)?;
-    let fields = body.keys().filter(|key| *key != "name").cloned().collect::<Vec<_>>().join(", ");
     let name = text(&mut body, "name")?.unwrap_or_else(|| row.name.clone());
     let image = text(&mut body, "image")?.unwrap_or_else(|| row.image.clone());
     let tag = if body.contains_key("tag") { text(&mut body, "tag")? } else { row.tag.clone() };
@@ -205,12 +204,16 @@ pub fn change_settings(app: &App, conn: &Connection, user: User, row: &Row, mut 
     }
     if image != row.image || tag != row.tag || config != row.config {
         deploy::configure(conn, row, &image, tag.as_deref(), &config)?;
+        let settings = projects::settings((Some(&row.image), row.tag.as_deref(), &row.config), (Some(&image), tag.as_deref(), &config));
+        // The line about the domains says more than their name.
+        let names: Vec<&str> = settings.iter().map(|c| c.what.as_str()).filter(|what| *what != "domains").collect();
+        if !names.is_empty() {
+            note(&format!("settings changed: {}", names.join(", ")))?;
+        }
         if config.domains != row.config.domains {
             let what = if config.domains.is_empty() { "no domain any more".into() } else { format!("domains are now {}", config.domains.join(", ")) };
             note(&what)?;
             deploy::tell(conn, row.server_id, Some(&row.title()), &by, &what, "domains", app.now())?;
-        } else {
-            note(&format!("settings changed: {fields}"))?;
         }
     }
     Ok(renamed)
@@ -380,6 +383,9 @@ pub fn order(app: &App, user: User, id: &str, order: &Order) -> Result<Deploy, A
     } else if !matches!(order, Order::Action(_)) {
         connections::trust(&tx, row.id)?;
     }
+    // A person who waits for a stop must not get a deploy in its place.
+    let person = "SELECT 1 FROM deploys WHERE app_id = ? AND status = 'queued' AND NOT agent AND by <> ?";
+    let person_waits = agent && tx.prepare_cached(person)?.exists(params![row.id, CI])?;
     let (job, what) = match order {
         Order::Deploy { tag } => {
             let loaded = projects::load(app, &tx, row.project_id)?;
@@ -397,6 +403,10 @@ pub fn order(app: &App, user: User, id: &str, order: &Order) -> Result<Deploy, A
         }
         Order::Action(kind) => (deploy::ask_action(app, &tx, &row, kind, &by)?, format!("{kind} asked")),
     };
+    if person_waits {
+        let message = "A person asked for something else on this app, and it still waits. Look at list_deploys, and try again after it or ask your user.";
+        return Err(ApiError::conflict("a_person_waits", message));
+    }
     tx.execute("UPDATE deploys SET agent = ? WHERE id = ?", params![agent, job])?;
     deploy::note(&tx, row.server_id, Some(&row.title()), &by, &what, app.now())?;
     tx.commit()?;
@@ -565,7 +575,7 @@ pub async fn ci_wait(State(app): State<Shared>, headers: HeaderMap, Path(id): Pa
         let deploy = deploy::deploy(&conn, row.id, id)?.ok_or_else(|| ApiError::not_found("This deploy does not exist."))?;
         Ok((row, deploy))
     };
-    let (_, deploy) = wait_for(&app, query.wait.unwrap_or(0), look).await?;
+    let (_, deploy) = wait_for(&app, query.wait.unwrap_or(0), auth::Queue::Ci, look).await?;
     Ok(Json(deploy.into()))
 }
 
@@ -573,10 +583,12 @@ pub async fn ci_wait(State(app): State<Shared>, headers: HeaderMap, Path(id): Pa
 pub async fn wait_for(
     app: &Shared,
     secs: u64,
+    queue: fn(i64) -> auth::Queue,
     look: impl Fn(&App) -> Result<(Row, Deploy), ApiError> + Clone + Send + 'static,
 ) -> Result<(Row, Deploy), ApiError> {
     let mut deployed = app.deployed.subscribe();
     let mut stopping = app.stopping.subscribe();
+    let mut access = app.access.subscribe();
     let until = Instant::now() + Duration::from_secs(secs.min(MAX_HOLD));
     let mut place = None;
     loop {
@@ -585,12 +597,12 @@ pub async fn wait_for(
             return Ok((row, deploy));
         }
         if place.is_none() {
-            // Below zero, so that it never is the id of a user.
-            place = Some(auth::Place::take(app, -row.id)?);
+            place = Some(auth::Place::take(app, queue(row.id))?);
         }
         tokio::select! {
             _ = deployed.changed() => {}
             _ = stopping.changed() => {}
+            _ = access.changed() => {}
             () = tokio::time::sleep_until(until) => {}
         }
     }

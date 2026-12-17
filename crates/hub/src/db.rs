@@ -378,6 +378,21 @@ CREATE TABLE proposals (
   decided_by TEXT
 );
 CREATE INDEX proposals_open ON proposals (connection_id) WHERE status = 'open';
+",
+"
+-- Set for a connection made through the browser: who asked, with the address. Its token_hash is that of the access token.
+ALTER TABLE connections ADD COLUMN client TEXT;
+ALTER TABLE connections ADD COLUMN client_hash BLOB;
+ALTER TABLE connections ADD COLUMN access_ends INTEGER;
+-- All refresh tokens of a connection have one part in common. One with that part and another hash was used before.
+ALTER TABLE connections ADD COLUMN refresh_family BLOB;
+ALTER TABLE connections ADD COLUMN refresh_hash BLOB;
+-- Without a new token until then the connection is over, as at expires_at.
+ALTER TABLE connections ADD COLUMN refresh_ends INTEGER;
+CREATE UNIQUE INDEX connections_refresh ON connections (refresh_family);
+-- Who stands behind a proposal, also after its connection expired and is gone. Empty when somebody ended the connection.
+ALTER TABLE proposals ADD COLUMN user_id INTEGER;
+UPDATE proposals SET user_id = (SELECT user_id FROM connections c WHERE c.id = connection_id);
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,
@@ -475,7 +490,7 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
     let conn = crate::lock(lock);
     conn.execute("DELETE FROM user_sessions WHERE expires_at < ?", [now])?;
     // They stay in the list for a while, so that somebody can see why an agent stopped.
-    conn.execute("DELETE FROM connections WHERE expires_at < ?", [now - 30 * DAY])?;
+    conn.execute("DELETE FROM connections WHERE coalesce(refresh_ends, expires_at) < ?", [now - 30 * DAY])?;
     conn.execute("DELETE FROM proposals WHERE status <> 'open' AND created_at < ?", [now - 90 * DAY])?;
     Ok(())
 }

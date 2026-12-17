@@ -13,6 +13,7 @@ mod live;
 mod mcp;
 mod monitor;
 mod notify;
+mod oauth;
 mod projects;
 mod projects_api;
 mod proposals;
@@ -67,6 +68,8 @@ pub struct App {
     pub limiter: Mutex<auth::Limiter>,
     /// Open requests of AI agents, by connection.
     pub calls: Mutex<HashMap<i64, connections::Calls>>,
+    pub codes: Mutex<oauth::Codes>,
+    pub token_requests: Mutex<oauth::Requests>,
     pub hashing: Semaphore,
     pub started: i64,
     pub telegram_api: String,
@@ -91,6 +94,8 @@ impl App {
             access: watch::channel(()).0,
             limiter: Mutex::default(),
             calls: Mutex::default(),
+            codes: Mutex::default(),
+            token_requests: Mutex::default(),
             hashing: Semaphore::new(1),
             started,
             telegram_api: "https://api.telegram.org".into(),
@@ -222,7 +227,7 @@ fn reset_password() -> Result<(), Box<dyn std::error::Error>> {
     let mut password = String::new();
     std::io::stdin().read_line(&mut password)?;
     let username = auth::reset_password(&mut conn, env::args().nth(2).as_deref(), password.trim_end_matches(['\r', '\n'])).map_err(|e| e.message)?;
-    eprintln!("The password of \"{username}\" is changed, two-factor login is off and every session of this user is logged out.");
+    eprintln!("The password of \"{username}\" is changed, two-factor login is off, every session of this user is logged out and their AI agents are disconnected.");
     Ok(())
 }
 

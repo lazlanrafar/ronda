@@ -2,7 +2,7 @@
 use crate::{
     api::{ApiError, Body},
     auth::{self, User},
-    db, App, Shared,
+    connections, db, deploy, App, Shared,
 };
 use axum::{
     extract::{Path, State},
@@ -255,13 +255,14 @@ pub async fn update(
         }
         let user = load_user(&tx, id)?;
         tx.commit()?;
-        app.access_changed();
+        // Also ends the proposals of somebody who is no longer an admin.
+        connections::ended(app, &conn)?;
         Ok(Json(user))
     })
     .await
 }
 
-pub async fn delete(State(app): State<Shared>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+pub async fn delete(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     let id = parse_user(&id)?;
     app.blocking(move |app| {
         let mut conn = app.conn();
@@ -269,10 +270,11 @@ pub async fn delete(State(app): State<Shared>, Path(id): Path<String>) -> Result
         if load_user(&tx, id)?.role == Role::Admin {
             auth::void_links(&tx)?;
         }
+        connections::end_all(&tx, id, &deploy::actor(&tx, user)?, "its user was deleted", app.now())?;
         tx.execute("DELETE FROM users WHERE id = ?", [id])?;
         keep_an_admin(&tx)?;
         tx.commit()?;
-        app.access_changed();
+        connections::ended(app, &conn)?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
