@@ -110,7 +110,10 @@
 {:else}
   <AppShell {current} {title} {tools} {logout}>
     <!-- The projects have their number and a button beside the title. -->
-    {#if !projects || !store.projects}
+    {#if page === pages['/']}
+      <!-- The top bar and the menu name the first page already. -->
+      <h1 class="sr-only">{title}</h1>
+    {:else if !projects || !store.projects}
       <div class="mb-8">
         <h1 class="page-title">{title}</h1>
         {#if current}<p class="text-muted-ink text-sm break-words sm:hidden">{current.name}</p>{/if}
