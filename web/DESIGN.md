@@ -35,6 +35,8 @@ Modules: agent, alert, auth, hub, project, server, service, storage, user.
 | Textarea | `text` (default), `code`, `prose` | |
 | Ring | | `md`, `lg` |
 
+A button whose `onclick` returns a promise shows a ring over its text until the promise ends, and takes no further click. A form does the same with its button. Pass `pending` only when the work starts elsewhere.
+
 The menu molecule has `icon` (default), `more` and `row`. In a `row` the content of the button brings its own padding.
 
 ## Tokens

@@ -4,18 +4,31 @@
   type Props = (HTMLButtonAttributes | (HTMLAnchorAttributes & { href: string })) & {
     variant?: 'outline' | 'primary' | 'danger' | 'accent' | 'joined' | 'icon'
     size?: 'md' | 'sm'
+    /** Shows that the work goes on. Only needed when onclick does not return the promise of the work. */
+    pending?: boolean
     /** Only places the button. */
     class?: string
   }
-  let { variant = 'outline', size = 'md', class: place = '', children, ...rest }: Props = $props()
+  let { variant = 'outline', size = 'md', pending = false, class: place = '', children, ...rest }: Props = $props()
   const look = $derived(
     { outline: 'btn', primary: 'btn btn-primary', danger: 'btn btn-danger', accent: 'btn border-primary! text-primary', joined: 'btn border-field! px-0', icon: 'icon-btn' }[variant] + (size === 'sm' ? ' min-h-8!' : ''),
   )
+  let working = $state(false)
+  const busy = $derived(pending || working)
+
+  function onclick(e: MouseEvent) {
+    if (busy) return e.preventDefault()
+    const work: unknown = (rest.onclick as ((e: MouseEvent) => unknown) | null | undefined)?.(e)
+    if (!(work instanceof Promise)) return
+    working = true
+    return work.finally(() => (working = false))
+  }
 </script>
 
 <!-- A link with the look of a button when it has an address. -->
 {#if 'href' in rest}
   <a {...rest} class="{look} {place}">{@render children?.()}</a>
 {:else}
-  <button {...rest as HTMLButtonAttributes} class="{look} {place}">{@render children?.()}</button>
+  <!-- Not disabled while it works, so that the focus stays. -->
+  <button {...rest as HTMLButtonAttributes} {onclick} disabled={(rest as HTMLButtonAttributes).disabled && !busy} aria-busy={busy || undefined} class="{look} {place}">{@render children?.()}</button>
 {/if}

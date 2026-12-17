@@ -62,12 +62,17 @@
     if (user) return follow()
   })
 
+  let leaving = false
   async function logout() {
+    if (leaving) return
+    leaving = true
     try {
       await api('POST', '/logout')
       await loadMe()
     } catch (e) {
       store.error = message(e)
+    } finally {
+      leaving = false
     }
   }
 </script>

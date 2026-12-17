@@ -127,6 +127,22 @@
   }
 }
 
+@keyframes turn {
+  to {
+    rotate: 360deg;
+  }
+}
+@keyframes show {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes hide-text {
+  to {
+    color: transparent;
+  }
+}
+
 @layer components {
   /* Every framed box has the same corner. */
   .border {
@@ -158,7 +174,31 @@
   .btn {
     @apply bg-card hover:bg-muted inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border px-3 text-sm font-medium whitespace-nowrap shadow-xs disabled:opacity-50 lg:min-h-8 lg:text-xs;
   }
+  /* The ring lies over the text, so the width stays. Work that is done at once shows nothing. */
+  .btn[aria-busy] {
+    position: relative;
+    cursor: progress;
+    animation: hide-text 0s 150ms forwards;
+    @media (prefers-reduced-motion: reduce) {
+      color: transparent;
+    }
+    &::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      margin: auto;
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--busy, var(--c-ink));
+      border-right-color: transparent;
+      border-radius: 50%;
+      animation:
+        turn 1s linear infinite,
+        show 0s 150ms backwards;
+    }
+  }
   .btn-primary {
+    --busy: var(--c-on-primary);
     background: var(--c-primary);
     border-color: transparent;
     color: var(--c-on-primary);
@@ -170,6 +210,7 @@
     }
   }
   .btn-danger {
+    --busy: var(--c-bad);
     color: var(--c-bad);
     border-color: var(--c-bad);
   }

@@ -109,7 +109,7 @@
   {#if error}<p role="alert" class="alert">{error}</p>{/if}
   {#if items}
     <Card icon="alert" title={open.length ? `Open, ${open.length}` : 'Open'} note="Not solved yet. They close by themselves.">
-      {#if open.length}<ul>{#each open as e (e.id)}{@render row(e)}{/each}</ul>{:else}<p class="text-muted-ink">No open alerts.</p>{/if}
+      {#if open.length}<ul>{#each open as e (e.id)}{@render row(e)}{/each}</ul>{:else}<p class="text-muted-ink">{!server && only ? 'No open alerts on this server.' : 'No open alerts.'}</p>{/if}
     </Card>
     <Card icon="log" title="History" note="By start time. Kept for 90 days. Muted means nobody was told when it opened.">
       <div class="grid gap-6">
@@ -119,7 +119,9 @@
             <ul>{#each events as e (e.id)}{@render row(e)}{/each}</ul>
           </section>
         {:else}
-          <p class="text-muted-ink">No alerts have ended yet.</p>
+          {#if !server && only}
+            <div class="flex flex-wrap items-center gap-3"><p class="text-muted-ink">No alerts of this server have ended yet.</p><Button onclick={() => setQuery('server', null)}>Show all servers</Button></div>
+          {:else}<p class="text-muted-ink">No alerts have ended yet.</p>{/if}
         {/each}
       </div>
       {#if next !== null}<Button class="mt-4" disabled={busy} onclick={more}>Load more</Button>{/if}

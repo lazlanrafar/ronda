@@ -38,7 +38,7 @@
   {@render children?.()}
   {#if error}<p role="alert" class="alert">{error}</p>{/if}
   <div class="flex flex-wrap items-center gap-3">
-    <Button variant={danger ? 'danger' : 'primary'} disabled={busy || disabled}>{action}</Button>
+    <Button variant={danger ? 'danger' : 'primary'} pending={busy} {disabled}>{action}</Button>
     {@render extra?.()}
     <span role="status" class="text-muted-ink">{ok ? done : ''}</span>
   </div>
