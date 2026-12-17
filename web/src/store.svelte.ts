@@ -193,6 +193,10 @@ export function follow(): () => void {
       retry = setTimeout(connect, 5000)
     }
     es.addEventListener('server', (e) => putServer(JSON.parse(e.data)))
+    es.addEventListener('server_deleted', (e) => {
+      dropServer(JSON.parse(e.data).id)
+      projectsSoon()
+    })
     es.addEventListener('live', (e) => putLive(JSON.parse(e.data)))
     es.addEventListener('deploy', (e) => {
       onDeploy.forEach((fn) => fn(JSON.parse(e.data)))

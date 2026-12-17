@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { connectionBody, emptyDraft, RIGHTS, trusted } from '../../agents'
+  import { connectionBody, emptyDraft, RIGHTS, suggestedName, trusted } from '../../agents'
   import { absent, api, message } from '../../api'
   import Button from '../../components/atoms/button.svelte'
   import Card from '../../components/molecules/card.svelte'
@@ -24,7 +24,7 @@
     try {
       consent = await api<Consent>('POST', '/oauth/check', { query })
       // Not the name that the client chose: this one goes into the history. Half an address could look like another one.
-      if (consent.address.length <= 40) draft.name = consent.address
+      if (consent.address.length <= 40) draft.name = suggestedName(consent.address)
     } catch (e) {
       refused = absent(e) ? 'This hub does not connect agents through the browser. It needs a public address with https.' : message(e)
     }

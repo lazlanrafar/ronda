@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { connectionBody, cut, emptyDraft, filled, parts, plain, trusted, warnings } from './agents'
+import { connectionBody, cut, emptyDraft, filled, parts, plain, suggestedName, trusted, warnings } from './agents'
 import { agentsRoute, proposalHref } from './nav'
 import type { Project, ProposalChange } from './types'
 
@@ -73,4 +73,8 @@ test('only the two hosts of Claude and this computer need no second look', () =>
   const of = (address: string, loopback = false) => trusted({ client: 'Claude', address, asks: [], loopback })
   expect([of('claude.ai'), of('claude.com'), of('localhost:1234', true)]).toEqual([true, true, true])
   for (const bad of ['claude.ai.example.com', 'evil-claude.ai', 'claude.ai:8443', 'CLAUDE.AI@example.com', 'localhost']) expect(of(bad)).toBe(false)
+})
+
+test('suggests a name that the hub takes', () => {
+  expect(['claude.ai', 'localhost:3118', '127.0.0.1:3118', '[::1]:9'].map(suggestedName)).toEqual(['claude-ai', 'localhost-3118', '127-0-0-1-3118', '1-9'])
 })

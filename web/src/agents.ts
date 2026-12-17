@@ -87,3 +87,6 @@ export function filled(changes: ProposalChange[], typed: Record<string, string>)
   }
   return out
 }
+
+/** The hub takes no address as a name, because a chat would make a link of it. */
+export const suggestedName = (address: string) => address.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '')
