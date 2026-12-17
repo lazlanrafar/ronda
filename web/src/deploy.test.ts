@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { allowed, changes, DEFAULTS, fromDraft, merge, steps, toDraft, tooBig, withEvent, workflow, rebase } from './deploy'
-import { formatEnv, parseEnv } from './dotenv'
+import { formatEnv, parseEnv, parseJson } from './dotenv'
 import type { Deploy, DeployApp } from './types'
 
 const env = (text: string) => Object.fromEntries(parseEnv(text).values)
@@ -9,6 +9,14 @@ test('.env: what formatEnv writes reads back the same', () => {
   const values = { A: '1', B: 'two words', C: '', D: '#fff', E: 'a=b&c#d', F: 'say "hi"\\n', G: 'line\nnext\tend', H: '${postgres.URL}', I: " lead", J: "it's", K: 'x #y', L: '`', M: 'a\\b' }
   expect(env(formatEnv(values))).toEqual(values)
   expect(formatEnv({ A: '1', H: '${postgres.URL}' })).toBe('A=1\nH=${postgres.URL}')
+})
+
+test('.env: the JSON form', () => {
+  expect(Object.fromEntries(parseJson('{"A": "1", "B": "${x.Y}"}').values)).toEqual({ A: '1', B: '${x.Y}' })
+  expect(parseJson('{"A": 1}').problems.length).toBe(1)
+  expect(parseJson('[1]').problems.length).toBe(1)
+  expect(parseJson('{').problems.length).toBe(1)
+  expect(parseJson('  ').problems.length).toBe(0)
 })
 
 test('.env: plain values, comments and quotes', () => {

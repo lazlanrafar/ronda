@@ -74,3 +74,21 @@ export function formatEnv(values: Record<string, string>): string {
     .map(([k, v]) => `${k}=${/^[^\s"'`#\\]*$/.test(v) && !/\s#/.test(v) ? v : quoted(v)}`)
     .join('\n')
 }
+
+/** Reads {"NAME": "value"} like parseEnv reads a .env file. */
+export function parseJson(text: string): Parsed {
+  const out: Parsed = { values: new Map(), problems: [], repeated: [], references: [] }
+  if (!text.trim()) return out
+  let data: unknown
+  try {
+    data = JSON.parse(text)
+  } catch {
+    return { ...out, problems: [{ line: 1, text: 'is not valid JSON.' }] }
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { ...out, problems: [{ line: 1, text: 'needs an object of names and values.' }] }
+  for (const [key, value] of Object.entries(data)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key) || typeof value !== 'string') out.problems.push({ line: 1, text: `has ${key}, which needs a name of letters, numbers and _ and a text value.` })
+    else out.values.set(key, value)
+  }
+  return out
+}
