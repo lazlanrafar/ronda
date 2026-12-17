@@ -224,8 +224,10 @@
         <button
           class="underline underline-offset-2"
           onclick={async () => {
+            // The form hides the tip, so its key and text are read before it opens.
+            const { key: k, text } = hint
             await edit(null)
-            ;[key, value] = [hint.key, hint.text]
+            ;[key, value] = [k, text]
           }}>Add {hint.key}</button
         >
       </p>
