@@ -39,6 +39,7 @@
   let text = $state('')
   let error = $state('')
   let note = $state('')
+  let hidden = $state(false)
   let root: HTMLElement
   const parsed = $derived(parseEnv(raw ? text : ''))
   const names = $derived([...parsed.values.keys()])
@@ -56,7 +57,7 @@
     root.querySelector<HTMLElement>(next === null ? 'form input' : 'form textarea')?.focus()
   }
   // The most common first step: the address of a database of this project.
-  const hint = $derived(!connect || refs.length || adding ? undefined : offers.find((o) => o.service !== name && o.service !== 'shared' && o.key.endsWith('_URL')))
+  const hint = $derived(!connect || refs.length || adding || hidden ? undefined : offers.find((o) => o.service !== name && o.service !== 'shared' && o.key.endsWith('_URL')))
 
   function done() {
     ;[adding, editing, key, value] = [false, null, '', '']
@@ -78,6 +79,12 @@
       error = message(e)
     }
   }
+  async function copyRef(k: string) {
+    const text = `\${${name}.${k}}`
+    note = (await navigator.clipboard?.writeText(text).then(() => `Copied ${text}.`, () => '')) || `Write ${text} in another service.`
+  }
+  const shared = $derived(name !== 'shared' && offers.some((o) => o.service === 'shared'))
+  const GIVEN: Record<string, string> = { HOST: 'The name of the service on the network of the project.', PORT: 'The port the app listens on.', DOMAIN: 'The first domain of the app.' }
   function closeRaw() {
     raw = false
     text = ''
@@ -100,52 +107,56 @@
   </Form>
 {/snippet}
 
-<section bind:this={root} class="grid min-w-0 gap-4">
-  <header class="flex flex-wrap items-center gap-2">
-    <h2 class="min-w-0 flex-1 basis-40 text-base">{keys.length} {of} {keys.length === 1 ? 'variable' : 'variables'}</h2>
-    <Button onclick={() => (raw = true)}><Icon name="braces" />Raw editor</Button>
+<section bind:this={root} class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4">
+  <header class="flex flex-wrap items-center gap-2 border-b pb-4">
+    <h2 class="min-w-0 flex-1 basis-40 text-base font-medium">{keys.length} {of.charAt(0).toUpperCase() + of.slice(1)} {keys.length === 1 ? 'Variable' : 'Variables'}</h2>
+    {#if shared}<Button variant="ghost" onclick={async () => { await edit(null); value = '${shared.' }}><Icon name="project" />Shared variable</Button>{/if}
+    <Button variant="ghost" onclick={() => (raw = true)}><Icon name="braces" />Raw editor</Button>
     <Button variant="accent" onclick={() => edit(null)}><Icon name="plus" />New variable</Button>
   </header>
   {#if error}<p role="alert" class="alert">{error}</p>{/if}
-  {#if adding}<div class="bg-tile border p-3">{@render form(false)}</div>{/if}
+  {#if adding}<div class="bg-tile rounded-lg border p-3">{@render form(false)}</div>{/if}
   {#if hint}
-    <div class="tint-primary flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md px-3 py-1.5">
+    <div class="tint-primary flex min-h-12 items-center gap-3 rounded-lg px-4">
       <span class="text-primary"><Icon name={hint.icon} /></span>
-      <p class="min-w-0 flex-1 basis-40 text-xs">Connect this service to {hint.service}?</p>
-      <button
-        class="link min-h-8 text-xs"
-        onclick={async () => {
-          await edit(null)
-          ;[key, value] = [hint.key, hint.text]
-        }}>Add <code>{hint.key}</code></button
-      >
+      <p class="text-primary min-w-0 flex-1 text-sm">
+        Trying to connect {hint.service}?
+        <button
+          class="underline underline-offset-2"
+          onclick={async () => {
+            await edit(null)
+            ;[key, value] = [hint.key, hint.text]
+          }}>Add {hint.key}</button
+        >
+      </p>
+      <button type="button" class="icon-btn text-muted-ink" aria-label="Hide this tip" onclick={() => (hidden = true)}><Icon name="close" /></button>
     </div>
   {/if}
   {#if keys.length || removed.length}
-    <ul class="grid gap-1">
+    <ul class="grid gap-2">
       {#each keys as k (k)}
         {@const own = refs.filter((r) => r.key === k)}
         {@const how = changed.get(k)}
-        <li class="group min-w-0 rounded-md {how ? 'tint-s2' : 'hover:bg-tile'}">
+        <li class="min-w-0 rounded-lg {how ? 'tint-s2' : 'bg-tile'}">
           {#if editing === k}
             <div class="p-3">{@render form(true)}</div>
           {:else}
-            <div class="flex min-h-11 items-center gap-3 pl-3">
+            <div class="flex min-h-14 items-center gap-3 pl-4">
               <span class="text-muted-ink"><Icon name="braces" /></span>
-              <div class="grid min-w-0 flex-1 items-center gap-x-3 gap-y-0.5 py-1.5 sm:grid-cols-2">
+              <div class="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-0.5 py-2 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
                 <code class="truncate text-[13px]" title={k}>{k}</code>
-                <span class="flex min-w-0 flex-wrap items-center gap-x-2 text-xs">
-                  {#if !own[0]?.alone}<span class="text-muted-ink" aria-label="Hidden value">*******</span>{/if}
+                <span class="flex min-w-0 flex-wrap items-center gap-x-2 text-[13px]">
+                  {#if !own[0]?.alone}<span class="text-muted-ink tracking-widest" aria-label="Hidden value">*******</span>{/if}
                   {#each own as r, i (i)}
-                    <code class="min-w-0 break-all {r.broken ? 'text-bad' : 'text-primary'}">{'${'}{r.service}.{r.target}}</code>{#if r.broken}<span class="text-bad">does not exist</span>{/if}
+                    <code class="min-w-0 break-all {r.broken ? 'text-bad' : 'text-primary'}">{'${'}{r.service}.{r.target}}</code>{#if r.broken}<span class="text-bad text-xs">does not exist</span>{/if}
                   {/each}
-                  {#if how}<span class="text-s2">{how === 'added' ? 'New' : 'Edited'}</span>{/if}
+                  {#if how}<span class="text-s2 text-xs">{how === 'added' ? 'New' : 'Edited'}</span>{/if}
                 </span>
               </div>
               <Menu label="More for {k}" variant="more" panelClass="right-0 w-48">
                 {#snippet button()}<Icon name="more" />{/snippet}
                 <button type="button" role="menuitem" tabindex="-1" class="menu-item" onclick={() => edit(k)}>Edit</button>
-                <button type="button" role="menuitem" tabindex="-1" class="menu-item" onclick={async () => (note = (await navigator.clipboard?.writeText(`\${${name}.${k}}`).then(() => `Copied \${${name}.${k}}.`, () => '')) || `Write \${${name}.${k}} in another service.`)}>Copy reference</button>
+                <button type="button" role="menuitem" tabindex="-1" class="menu-item" onclick={() => copyRef(k)}>Copy reference</button>
                 <button type="button" role="menuitem" tabindex="-1" class="menu-item text-bad" onclick={() => remove(k)}>Remove</button>
               </Menu>
             </div>
@@ -153,20 +164,33 @@
         </li>
       {/each}
       {#each removed as k (k)}
-        <li class="tint-s2 text-muted-ink flex min-h-11 items-center gap-3 rounded-md px-3"><Icon name="braces" /><code class="min-w-0 flex-1 truncate text-[13px] line-through" title={k}>{k}</code><span class="text-xs">Removed with the next deploy</span></li>
+        <li class="tint-s2 text-muted-ink flex min-h-14 items-center gap-3 rounded-lg px-4"><Icon name="braces" /><code class="min-w-0 flex-1 truncate text-[13px] line-through" title={k}>{k}</code><span class="text-xs">Removed with the next deploy</span></li>
       {/each}
     </ul>
   {:else if !adding}
-    <div class="text-muted-ink grid justify-items-center gap-1 border border-dashed px-6 py-10 text-center">
+    <div class="text-muted-ink grid justify-items-center gap-1 rounded-lg border border-dashed px-6 py-10 text-center">
       <p>No variables yet.</p>
       <p class="text-xs">Add one, or paste a whole .env file in the raw editor.</p>
     </div>
   {/if}
   <p role="status" class="text-muted-ink text-xs empty:hidden">{note}</p>
   {#if given.length}
-    <details class="group text-xs">
-      <summary class="text-muted-ink flex min-h-10 list-none items-center gap-2 [&::-webkit-details-marker]:hidden"><span class="group-open:rotate-90"><Icon name="right" /></span>{given.length} more that other services can use</summary>
-      <ul class="text-muted-ink grid gap-2 pl-6">{#each given as k (k)}<li><code>{'${'}{name}.{k}}</code></li>{/each}</ul>
+    <details class="group/given border-t pt-2" open>
+      <summary class="flex min-h-11 cursor-pointer list-none items-center gap-2 text-sm [&::-webkit-details-marker]:hidden">
+        <span class="text-muted-ink -rotate-90 transition-transform group-open/given:rotate-0"><Icon name="down" /></span>{given.length} {given.length === 1 ? 'variable' : 'variables'} added by Temuku
+      </summary>
+      <p class="text-muted-ink border-t px-4 pt-4 pb-2 text-sm">Other services can refer to these, as <code>{'${'}{name}.{given[0]}}</code>. They are not put into the container, and a variable of the same name above wins.</p>
+      <ul class="grid gap-1 px-4">
+        {#each given as k (k)}
+          <li class="flex min-h-14 min-w-0 items-center gap-4 py-1">
+            <div class="min-w-0 flex-1">
+              <code class="block truncate text-[13px]">{k}</code>
+              <p class="text-muted-ink truncate text-xs">{GIVEN[k] ?? ''}</p>
+            </div>
+            <Button size="sm" aria-label="Copy the reference to {k}" onclick={() => copyRef(k)}>Reference</Button>
+          </li>
+        {/each}
+      </ul>
     </details>
   {/if}
 </section>
