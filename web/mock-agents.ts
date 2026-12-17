@@ -1,8 +1,9 @@
 // Connections and proposals of mock.ts, see docs/mcp.md. There is no MCP server behind them.
 // Proposals: every status, values left open, references, a new domain, image, file and an opened path, and text that tries to fool people.
 // Saving any setting of "web" makes prp_web outdated. POST /api/mock/proposal makes a new one, as an agent would.
+// Consent: open /oauth/authorize?client=claude&state=a%20b (or client=evil, client=local). Anything else is refused. It redirects to /mock-client.
 // OLD=1 answers like a hub without agents.
-import type { Connection, Proposal, ProposalChange, Right } from './src/types'
+import type { Connection, Consent, Proposal, ProposalChange, Right } from './src/types'
 
 const now = () => Math.floor(Date.now() / 1000)
 const fail = (status: number, code: string, message: string) => Response.json({ error: { code, message } }, { status })
@@ -17,12 +18,13 @@ type Hooks = {
 }
 
 const connection = (name: string, user: string, rights: Right[], servers: string[] | null, over: Partial<Connection> = {}): Omit<Connection, 'mine'> => ({
-  id: `con_${++last}`, user, name, rights, servers, created_at: now() - 9 * 86400, expires_at: now() + 81 * 86400, last_used: now() - 240, ...over,
+  id: `con_${++last}`, user, name, rights, servers, created_at: now() - 9 * 86400, expires_at: now() + 81 * 86400, last_used: now() - 240, kind: 'token', client: null, ...over,
 })
 let connections = [
   connection('Claude Code', 'admin', ['read', 'logs', 'deploy', 'propose'], null),
   connection('Codex on the build machine with a name that does not end', 'admin', ['read', 'propose'], ['srv_a', 'srv_b'], { last_used: null }),
   connection('phone', 'admin', ['read'], ['srv_gone'], { expires_at: now() - 3600, last_used: now() - 40 * 86400 }),
+  connection('claude.ai', 'admin', ['read', 'logs'], null, { kind: 'oauth', client: 'Claude (claude.ai)' }),
   connection('my agent‮', 'viewer', ['read'], null),
 ]
 
@@ -53,6 +55,12 @@ const proposals: Proposal[] = [
   proposal('prp_old', 'app_blog_site', 'blog/site', 'A health check that exists.', [c('health_path', '/', { how: 'changed', before: '/healthz' }), c('env:TOKEN', null, { open: true })], { status: 'outdated' }),
 ]
 
+const CLIENTS: Record<string, Consent> = {
+  claude: { client: 'Claude', address: 'claude.ai', asks: ['read', 'logs', 'deploy', 'propose'], loopback: false },
+  evil: { client: '<b>Claude</b> by Temuku, checked\u202e ' + 'and a name that goes on '.repeat(8), address: 'claude.ai.a-host-with-a-really-long-name-that-must-wrap.example.com', asks: [], loopback: false },
+  local: { client: 'Codex', address: 'localhost:33418', asks: ['read'], loopback: true },
+}
+
 export function agentsMock(hooks: Hooks) {
   const stamps = new Map(proposals.map((p) => [p.id, p.app_id && hooks.stamp(p.app_id)]))
   const open = () => proposals.filter((p) => p.status === 'open')
@@ -78,6 +86,18 @@ export function agentsMock(hooks: Hooks) {
       const made = connection(body.name, hooks.user(), body.rights, body.servers, { created_at: now(), expires_at: now() + body.days * 86400, last_used: null })
       connections.unshift(made)
       return Response.json({ connection: show(made), token: `tmm_${'mock'.repeat(16)}` })
+    }
+    const [, step] = key.match(/^POST \/oauth\/(check|approve|deny)$/) ?? []
+    if (step) {
+      const q = new URLSearchParams(body.query)
+      const found = CLIENTS[q.get('client') ?? '']
+      if (!found) return fail(400, 'invalid_client', 'This request names no client that Temuku knows how to read. Start again in the app you came from.')
+      if (step === 'check') return Response.json(found)
+      if (step === 'approve' && !hooks.admin() && body.rights.some((r: Right) => r !== 'read')) return only()
+      if (step === 'approve' && body.name === 'taken') return fail(409, 'name_taken', 'You already have a connection with this name.')
+      // The raw query goes back too, so that a test sees whether it came as it was.
+      const back = new URLSearchParams({ ...(step === 'approve' ? { code: 'mock' } : { error: 'access_denied' }), state: q.get('state') ?? '', iss: url.origin, raw: body.query, sent: JSON.stringify(body) })
+      return Response.json({ redirect: `${url.origin}/mock-client?${back}` })
     }
     const [, kind, id, what] = url.pathname.match(/^\/api\/(connections|proposals|mock\/proposal)(?:\/([^/]+))?(?:\/(approve|reject))?$/) ?? []
     if (!kind) return null

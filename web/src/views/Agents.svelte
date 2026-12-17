@@ -1,33 +1,26 @@
 <script lang="ts">
   import { names } from '../access'
-  import { RIGHTS } from '../agents'
+  import { connectionBody, emptyDraft, RIGHTS } from '../agents'
   import { api, message } from '../api'
   import Badge from '../components/Badge.svelte'
   import Card from '../components/Card.svelte'
+  import ConnectionFields from '../components/ConnectionFields.svelte'
   import CopyLine from '../components/CopyLine.svelte'
   import Foreign from '../components/Foreign.svelte'
   import Form from '../components/Form.svelte'
   import Icon from '../components/Icon.svelte'
   import Modal from '../components/Modal.svelte'
-  import Picks from '../components/Picks.svelte'
-  import Segmented from '../components/Segmented.svelte'
   import { ago, dateTime, duration } from '../format'
   import { proposalHref } from '../nav'
   import { isAdmin, store } from '../store.svelte'
-  import type { Connection, Right } from '../types'
+  import type { Connection } from '../types'
 
   let connections = $state.raw<Connection[] | null>(null)
   let error = $state('')
   let making = $state(false)
   let ending = $state.raw<Connection | null>(null)
   let token = $state('')
-  let name = $state('')
-  let rights = $state<Right[]>([])
-  let scope = $state<'all' | 'some'>('all')
-  let chosen = $state<string[]>([])
-  let days = $state(90)
-  const servers = $derived(store.servers?.toSorted((a, b) => a.name.localeCompare(b.name)) ?? [])
-  const offered = $derived((Object.keys(RIGHTS) as Right[]).filter((r) => r === 'read' || isAdmin()))
+  let draft = $state(emptyDraft())
   const address = `${location.origin}/mcp`
   const header = $derived(`Authorization: Bearer ${token}`)
 
@@ -47,11 +40,11 @@
   function close() {
     making = false
     ending = null
-    token = name = ''
-    ;[rights, chosen, scope, days] = [[], [], 'all', 90]
+    token = ''
+    draft = emptyDraft()
   }
   async function create() {
-    token = (await api<{ token: string }>('POST', '/connections', { name: name.trim(), rights: ['read', ...rights], servers: scope === 'all' ? null : chosen, days })).token
+    token = (await api<{ token: string }>('POST', '/connections', connectionBody(draft))).token
     await load()
   }
   async function end() {
@@ -97,7 +90,8 @@
                   {#if !c.mine}<span class="text-muted-ink text-xs break-all">of {c.user}</span>{/if}
                   {#each c.rights as r (r)}<Badge>{RIGHTS[r]?.label ?? r}</Badge>{/each}
                 </div>
-                <p class="text-muted-ink text-xs break-words">{c.servers ? names(c.servers, servers).join(', ') || 'No server that still exists' : c.mine ? 'All servers you see' : 'All servers they see'}</p>
+                <p class="text-muted-ink text-xs break-words">{c.servers ? names(c.servers, store.servers ?? []).join(', ') || 'No server that still exists' : c.mine ? 'All servers you see' : 'All servers they see'}</p>
+                {#if c.kind === 'oauth'}<div class="text-muted-ink text-xs"><Foreign text="Connected through the browser by {c.client ?? 'an unknown client'}" chars={160} lines={1} /></div>{/if}
                 <p class="text-muted-ink text-xs">
                   {c.last_used ? `Last used ${ago(c.last_used, store.now)}` : 'Never used'}.
                   {#if c.expires_at <= store.now}<span class="text-bad">Ended on {dateTime(c.expires_at)}.</span>{:else}Ends in {duration(c.expires_at - store.now)}, on {dateTime(c.expires_at)}.{/if}
@@ -110,6 +104,13 @@
       {:else}
         <p class="text-muted-ink">No connections yet. Make one to ask an agent such as Claude Code about your servers.</p>
       {/if}
+    </Card>
+    <Card icon="network" title="Claude on the web and phone" note="It connects through the browser, without a token.">
+      <div class="grid grid-cols-[minmax(0,1fr)] gap-3">
+        <p>In the settings of claude.ai, open the connectors, add a custom one and paste this address. Then you choose here what it may do.</p>
+        <div><CopyLine text={address} label="Address for claude.ai" /></div>
+        <p class="text-muted-ink text-xs">The hub needs a public address with https for this.</p>
+      </div>
     </Card>
   {:else if !error}
     <p class="text-muted-ink" role="status">Loading connections.</p>
@@ -126,34 +127,8 @@
         <div class="grid gap-1"><span>Other tools: the header</span><div><CopyLine text={header} label="Header" /></div></div>
       </div>
     {:else}
-      <Form run={create} action="Create connection" disabled={!name.trim() || (scope === 'some' && !chosen.length)}>
-        <label class="grid gap-1">
-          <span>Name</span>
-          <input class="input" bind:value={name} required maxlength="40" placeholder="Claude Code" autocomplete="off" spellcheck="false" />
-          <span class="text-muted-ink text-xs">It stands in the history next to your name.</span>
-        </label>
-        <fieldset class="min-w-0">
-          <legend class="mb-1">What it may do</legend>
-          <div class="border p-1">
-            {#each offered as r (r)}
-              <label class="hover:bg-muted flex min-h-10 items-start gap-2.5 rounded-md px-2 py-2">
-                {#if r === 'read'}<input type="checkbox" class="accent-primary mt-0.5 size-4 shrink-0" checked disabled />{:else}<input type="checkbox" class="accent-primary mt-0.5 size-4 shrink-0" value={r} bind:group={rights} />{/if}
-                <span class="min-w-0"><span class="block">{RIGHTS[r].label}</span><span class="text-muted-ink block text-xs">{RIGHTS[r].note}</span></span>
-              </label>
-            {/each}
-          </div>
-          {#if !isAdmin()}<p class="text-muted-ink mt-1 text-xs">Only an admin can allow more.</p>{/if}
-        </fieldset>
-        <div class="grid justify-items-start gap-1">
-          <span>Servers</span>
-          <Segmented label="Servers" options={{ all: 'All you see', some: 'Chosen ones' }} value={scope} onpick={(s) => (scope = s)} />
-          {#if scope === 'all'}<span class="text-muted-ink text-xs">Servers that you get later too.</span>{/if}
-        </div>
-        {#if scope === 'some'}<Picks legend="Chosen servers" options={servers} empty="There are no servers yet." bind:value={chosen} />{/if}
-        <label class="grid max-w-52 gap-1">
-          <span>Works for (days)</span>
-          <input class="input" type="number" min="1" max="365" step="1" required bind:value={days} />
-        </label>
+      <Form run={create} action="Create connection" disabled={!connectionBody(draft)}>
+        <ConnectionFields bind:draft />
       </Form>
     {/if}
   </Modal>

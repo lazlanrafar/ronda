@@ -128,7 +128,7 @@
         {#if c.how !== 'removed' || c.before !== null}
           <dl class="grid grid-cols-[minmax(0,1fr)] gap-3 {c.how === 'changed' && c.before !== null ? 'sm:grid-cols-2' : ''}">
             {#if c.how !== 'added' && !hiddenBefore(c)}<div class="grid min-w-0 content-start gap-1"><dt class="text-muted-ink text-xs">Now</dt><dd class="min-w-0">{@render foreign(c.before, 'None')}</dd></div>{/if}
-            {#if c.how !== 'removed' && !c.open}<div class="grid min-w-0 content-start gap-1"><dt class="text-muted-ink text-xs">Proposed by the agent</dt><dd class="min-w-0">{@render foreign(c.after, c.what === 'new' ? 'A service that does not exist yet' : 'None')}</dd></div>{/if}
+            {#if c.how !== 'removed' && !c.open}<div class="grid min-w-0 content-start gap-1"><dt class="text-muted-ink text-xs">Proposed by the agent</dt><dd class="min-w-0">{@render foreign(c.after, !open && /^(env|file):/.test(c.what) ? 'No longer stored' : c.what === 'new' ? 'A service that does not exist yet' : 'None')}</dd></div>{/if}
           </dl>
         {/if}
         {#if c.open && typed[c.what] !== undefined && (open || typed[c.what])}

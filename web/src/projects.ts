@@ -17,7 +17,7 @@ export const services = (p: Project): Service[] => [
   ...p.apps.map((app) => ({ id: app.id, name: app.name, x: app.x, y: app.y, icon: 'coolify' as const, volumes: app.volumes, uses: app.uses, app })),
   ...p.externals.map((external) => ({
     id: external.id, name: external.name, x: external.x, y: external.y, icon: EXTERNALS[external.icon].icon, volumes: [], external,
-    uses: [...new Set(external.refs.flatMap((r) => r.service_id ?? []))],
+    uses: external.uses ?? [],
   })),
 ]
 

@@ -29,7 +29,7 @@ A 401 of `/mcp` says `WWW-Authenticate: Bearer resource_metadata="HUB/.well-know
 
 ## Consent
 
-The web app shows `/oauth/authorize` after login, also with two-step login, and asks the hub. It sends the query as it came.
+The web app shows `/oauth/authorize` after login, also with two-step login, and asks the hub. It sends the query as it came, without the `?`.
 
 | Method and path | Body | Result |
 |---|---|---|
@@ -42,7 +42,7 @@ type Consent = { client: string; address: string; asks: Right[]; loopback: boole
   // client: chosen by the client, foreign text. address: the host the person goes back to
 ```
 
-The browser goes to `redirect` itself. The connection is made when the code is exchanged, so a code nobody uses leaves nothing behind. `Connection` gets `kind: 'token' | 'oauth'`, and `client` with the address for the second kind.
+The browser goes to `redirect` itself. The connection is made when the code is exchanged, so a code nobody uses leaves nothing behind. `Connection` gets `kind: 'token' | 'oauth'`, and `client`, for the second kind name and address in one text such as `Claude (claude.ai)`.
 
 ## Web
 

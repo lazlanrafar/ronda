@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { cut, filled, parts, plain, warnings } from './agents'
+import { connectionBody, cut, emptyDraft, filled, parts, plain, trusted, warnings } from './agents'
 import { agentsRoute, proposalHref } from './nav'
 import type { Project, ProposalChange } from './types'
 
@@ -60,4 +60,17 @@ test('approving waits for everything that was left open', () => {
   const changes = [change('env:A', null, { open: true }), change('file:/etc/a:b', null, { open: true }), change('env:C', 'x')]
   expect(filled(changes, { 'env:A': '' }).missing).toEqual(['env:A', 'file:/etc/a:b'])
   expect(filled(changes, { 'env:A': '1', 'file:/etc/a:b': 'two' })).toEqual({ values: { A: '1' }, files: { '/etc/a:b': 'two' }, missing: [] })
+})
+
+test('a connection starts with read alone, and waits for a name and for servers', () => {
+  expect(connectionBody(emptyDraft())).toBeNull()
+  expect(connectionBody({ ...emptyDraft(), name: ' x ' })).toEqual({ name: 'x', rights: ['read'], servers: null, days: 90 })
+  expect(connectionBody({ ...emptyDraft(), name: 'x', scope: 'some' })).toBeNull()
+  expect(connectionBody({ ...emptyDraft(), name: 'x', scope: 'some', servers: ['1'], rights: ['logs'] })).toMatchObject({ rights: ['read', 'logs'], servers: ['1'] })
+})
+
+test('only the two hosts of Claude and this computer need no second look', () => {
+  const of = (address: string, loopback = false) => trusted({ client: 'Claude', address, asks: [], loopback })
+  expect([of('claude.ai'), of('claude.com'), of('localhost:1234', true)]).toEqual([true, true, true])
+  for (const bad of ['claude.ai.example.com', 'evil-claude.ai', 'claude.ai:8443', 'CLAUDE.AI@example.com', 'localhost']) expect(of(bad)).toBe(false)
 })

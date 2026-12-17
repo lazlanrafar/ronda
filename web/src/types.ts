@@ -137,6 +137,7 @@ export type ExternalIcon = 'postgres' | 'redis' | 'mysql' | 'mongodb' | 'other'
 export type External = {
   id: string; project_id: string; name: string; icon: ExternalIcon
   container: string | null; status: 'running' | 'down' | 'unknown'; x: number; y: number
+  uses: string[]
   env_keys: string[]; refs: Ref[] // both empty for a viewer
 }
 
@@ -145,7 +146,10 @@ export type Right = 'read' | 'logs' | 'deploy' | 'propose'
 export type Connection = {
   id: string; user: string; name: string; rights: Right[]; servers: string[] | null // null: all that the user sees
   created_at: number; expires_at: number; last_used: number | null; mine: boolean
+  kind: 'token' | 'oauth'; client?: string | null // client: who connected through the browser, with its address. Foreign text
 }
+/** What the hub read from the request of an OAuth client. client is foreign text. See docs/oauth.md. */
+export type Consent = { client: string; address: string; asks: Right[]; loopback: boolean }
 /** open: the admin fills it in. before is null for env and files. */
 export type ProposalChange = Change & { open: boolean }
 /** reason, after and note are foreign text: show them with Foreign.svelte only. */

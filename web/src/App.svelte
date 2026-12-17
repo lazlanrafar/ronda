@@ -36,6 +36,7 @@
   const title = $derived(
     denied ? 'Page not found'
     : path === '/welcome' ? 'Welcome'
+    : path === '/oauth/authorize' ? 'Connect an AI agent'
     : page ? page[0]
     : path === '/' ? 'Projects'
     : project ? (projectName ?? 'Project')
@@ -103,6 +104,8 @@
   <Lazy load={() => import('./views/Setup.svelte')} />
 {:else if !authenticated}
   <Lazy load={() => import('./views/Login.svelte')} />
+{:else if path === '/oauth/authorize'}
+  <Lazy load={() => import('./views/Consent.svelte')} />
 {:else if project}
   <Lazy load={() => import('./views/Project.svelte')}>{#snippet children(Project)}{#key project.id}<Project at={project} {tools} {logout} />{/key}{/snippet}</Lazy>
 {:else}

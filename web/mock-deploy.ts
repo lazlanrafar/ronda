@@ -28,7 +28,7 @@ type App = Config & {
   /** What the current deploy was made of, with its env filled in. */
   served: (Config & { filled: Env }) | null
 }
-type Ext = Omit<External, 'env_keys' | 'refs' | 'status'> & { env: Env }
+type Ext = Omit<External, 'env_keys' | 'refs' | 'uses' | 'status'> & { env: Env }
 type Proj = { id: string; server_id: string; name: string; shared: Env }
 
 const deployers = new Map<string, NonNullable<DeployOverview['deployer']>>([
@@ -129,16 +129,17 @@ serve(worker, { env: { DATABASE_URL: '${postgres.DATABASE_URL}' } })
 
 type Hooks = { emit: (server: string, event: string, data: unknown) => void; admin: () => boolean; user: () => string; sees: (server: string) => boolean }
 
+const usesOf = (refs: Ref[]) => [...new Set(refs.flatMap((r) => r.service_id ?? []))]
 function shown(a: App, full: boolean): DeployApp {
   const changes = changesOf(a)
   const refs = refsOf(a.project_id, a.env)
   const { id, server_id, project_id, name, slug, image, status, current, latest, x, y } = a
   return {
-    id, server_id, project_id, name, slug, image, status, current, latest, x, y, domains: a.settings.domains, volumes: a.settings.volumes.map((v) => v.name), uses: [...new Set(refs.flatMap((r) => r.service_id ?? []))],
+    id, server_id, project_id, name, slug, image, status, current, latest, x, y, domains: a.settings.domains, volumes: a.settings.volumes.map((v) => v.name), uses: usesOf(refs),
     config: full ? { ...a.settings, tag: a.tag, env_keys: Object.keys(a.env).sort(), file_paths: Object.keys(a.files).sort(), token: a.token, refs, changes, pending: changes.length > 0 } : null,
   }
 }
-const shownExternal = ({ env, ...e }: Ext, full: boolean): External => ({ ...e, status: e.container ? (e.container === 'gone' ? 'down' : 'running') : 'unknown', env_keys: full ? Object.keys(env).sort() : [], refs: full ? refsOf(e.project_id, env) : [] })
+const shownExternal = ({ env, ...e }: Ext, full: boolean): External => ({ ...e, status: e.container ? (e.container === 'gone' ? 'down' : 'running') : 'unknown', uses: usesOf(refsOf(e.project_id, env)), env_keys: full ? Object.keys(env).sort() : [], refs: full ? refsOf(e.project_id, env) : [] })
 const shownProject = (p: Proj, full: boolean): Project => ({
   id: p.id, server_id: p.server_id, name: p.name, shared: full ? { keys: Object.keys(p.shared).sort(), refs: refsOf(p.id, p.shared) } : null,
   apps: apps.filter((a) => a.project_id === p.id).map((a) => shown(a, full)), externals: externals.filter((e) => e.project_id === p.id).map((e) => shownExternal(e, full)),

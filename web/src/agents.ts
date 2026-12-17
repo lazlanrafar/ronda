@@ -1,5 +1,5 @@
 import { refsIn } from './projects'
-import type { Project, Proposal, ProposalChange, Right } from './types'
+import type { Consent, Project, Proposal, ProposalChange, Right } from './types'
 
 /** What each right allows, for the person who gives it. `read` is always on. */
 export const RIGHTS: Record<Right, { label: string; note: string }> = {
@@ -8,6 +8,17 @@ export const RIGHTS: Record<Right, { label: string; note: string }> = {
   deploy: { label: 'Deploy', note: 'It deploys, rolls back and restarts apps that exist, without asking. Saved changes go along.' },
   propose: { label: 'Propose changes', note: 'It suggests settings, variables and new apps. Nothing changes until an admin approves it here.' },
 }
+
+export type ConnectionDraft = { name: string; rights: Right[]; scope: 'all' | 'some'; servers: string[]; days: number }
+export const emptyDraft = (): ConnectionDraft => ({ name: '', rights: [], scope: 'all', servers: [], days: 90 })
+/** What the hub takes, or null while something is missing. */
+export const connectionBody = (d: ConnectionDraft) =>
+  !d.name.trim() || (d.scope === 'some' && !d.servers.length)
+    ? null
+    : { name: d.name.trim(), rights: ['read', ...d.rights] as Right[], servers: d.scope === 'all' ? null : d.servers, days: d.days }
+
+/** Whole hosts only: claude.ai.example.com belongs to somebody else. */
+export const trusted = (c: Consent) => c.loopback || ['claude.ai', 'claude.com'].includes(c.address)
 
 export const PROPOSAL_STATUS: Record<Proposal['status'], [text: string, tone: '' | 'ok' | 'warn' | 'bad']> = {
   open: ['Open', 'warn'],
