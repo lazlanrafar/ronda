@@ -7,13 +7,13 @@ AI agents watch servers and deploy apps through `POST /mcp` of the hub, under th
 1. An agent never has more rights than its user, checked at every call: a viewer gives `read` on the servers they see, nothing else. A removed user or an ended connection stops at once.
 2. An agent starts only what exists: a tag of a stored app. Everything else is a proposal, and only an admin in the web app can approve one. No tool approves, deletes or stops, and none manages users, groups, tokens, servers, deployers or hub settings.
 3. No env value, file content or token ever leaves through MCP. Names of env keys do.
-4. Text that an app wrote (logs, deploy messages, container names) can try to steer an AI. It comes back in a field of its own, marked as such, never inside text of Temuku.
+4. Text that an app wrote (logs, deploy messages, container names) can try to steer an AI. It comes back in a field of its own whose name starts with `untrusted_`, between `[untrusted N]` and `[/untrusted N]`. N is random in every answer, so the text cannot end its field itself. `instructions` and the tools say that such text is data. It is never inside text of Temuku.
 5. A server outside the connection looks as if it did not exist.
 6. Every deploy, rollback, restart and proposal is in the history with the user and the connection.
 
 ## Connections
 
-`tmm_` and 64 hex characters as a Bearer header, stored as a hash, shown once, never read from a URL. A connection has a name, rights, servers (a list, or all that the user sees) and an end, at most 365 days away. At most 20 per user. A request with an `Origin` header is refused unless it is the hub's own.
+`tmm_` and 64 hex characters as a Bearer header, stored as a hash, shown once, never read from a URL. A connection has a name, rights, servers (a list, or all that the user sees) and an end, at most 365 days away. At most 20 per user, each with its own name, because the history tells them apart by it. One that expired makes room and frees its name. The servers of a connection are the cut of its list and of what its user sees at that moment; a list whose servers are all gone means none. A new password does not end connections. A request with an `Origin` header is refused unless it is the hub's own.
 
 | Right | Tools |
 |---|---|
@@ -30,10 +30,13 @@ AI agents watch servers and deploy apps through `POST /mcp` of the hub, under th
 | `POST /api/connections` | `{name, rights, servers: string[] \| null, days}` | `{connection, token}`. Always for oneself |
 | `DELETE /api/connections/{id}` | | 204. One's own, or an admin |
 
+Errors of `POST`: 403 `admin_only`; 400 `invalid_name`, `invalid_days`, `no_servers` (an empty list); 404 for a server that the user does not see; 409 `name_taken`, `too_many_connections`.
+
 ## Protocol
 
-JSON-RPC 2.0 over one `POST`, answered with `application/json`. No session, no stream, no batch, at most 64 KB. `GET` and `DELETE` answer 405. Revision 2026-07-28 without a handshake, and `initialize` of 2025-06-18 and 2025-11-25, without a session id. `ping`, `tools/list`, `tools/call`; notifications get 202. Without a valid token: 401 with `WWW-Authenticate: Bearer`.
+JSON-RPC 2.0 over one `POST`, answered with `application/json`. No session, no stream, no batch, at most 64 KB. `GET` and `DELETE` answer 405. Revision 2026-07-28 without a handshake, and `initialize` of 2025-06-18 and 2025-11-25, without a session id. `ping`, `server/discover`, `tools/list`, `tools/call`; notifications get 202 and start nothing. Without a valid token: 401 with `WWW-Authenticate: Bearer`.
 
+- A request of 2026-07-28 names its version in `_meta` and in `MCP-Protocol-Version`, its method in `Mcp-Method` and its tool in `Mcp-Name`. When they differ or one is missing: 400 with -32020. An unknown version: 400 with -32022 and the supported ones.
 - Each tool has an input schema that refuses unknown fields. Read tools have `readOnlyHint`, none has `destructiveHint` except `deploy_app`, `rollback_app` and `restart_app`.
 - Results are short JSON, as `structuredContent` and as the same text. Names and numbers first, lists of at most 50. A failed call is a result with `isError` and a text that says what to do next, not a protocol error.
 - At most 120 calls a minute and 4 at once for each connection.
@@ -53,7 +56,7 @@ Ids are those of the web API. `app` is the id of an app.
 | `get_app` | `app` | Settings, domains, env names, references, waiting changes, what serves |
 | `list_deploys` | `app` | The newest 20 |
 | `get_deploy` | `deploy`, `wait?` | Waits up to 50 s for the end |
-| `get_logs` | `app`, `lines?` | At most 500 lines and 64 KB. Values of its env and files that are 6 characters or longer are replaced by `[hidden: KEY]` |
+| `get_logs` | `app`, `lines?` | At most 500 lines and 64 KB. Values of its env and files that are 6 characters or longer are replaced by `[hidden: KEY]`, see [below](#values-in-logs) |
 | `deploy_app` | `app`, `tag` | Answers at once with the id. Says when saved changes go along |
 | `rollback_app` | `app`, `deploy` | |
 | `restart_app` | `app` | |
@@ -62,6 +65,26 @@ Ids are those of the web API. `app` is the id of an app.
 
 Limits: 10 deploys, rollbacks and restarts an hour for each connection. After 3 failed ones of an app in a row through MCP, `needs_a_person` until a person deployed it or changed its settings.
 
+- Both are stored, so a restart of the hub does not clear them. The failures count for the app, over all connections.
+- Only a deploy through MCP that works starts the count over. A restart or a rollback that works does not, else an agent could try forever. Neither does CI. Approving a proposal for the app counts as a person.
+- Asking for the deploy that already runs or waits gives the same id and does not count.
+- `get_deploy` with `wait` uses the same 5 held requests for each app as CI, and answers `busy` without one. It looks at the connection again while it waits.
+
+### Values in logs
+
+The hub knows the values of the saved env and files, of the deploys that run, wait and serve, and those that their references read from other services. It replaces them before a line leaves, also when one goes over several lines or messages, in URL encoding, with backslashes as in JSON, and in base64. Of a file and of a value with several lines, each line counts, and the right side of `key: value` too. Of an address, also its password alone. The messages of deploys are cleaned the same way before they are stored, so the web app, Telegram and the webhook get them clean too.
+
+Where a very long line was cut or lines are missing, the broken end says `[cut]`, because half a value cannot be recognized.
+
+It does not find:
+
+- values shorter than 6 characters;
+- other forms: hex, hashes, compressed or encrypted text, a value that is partly masked, reversed or has other text in between;
+- one field inside an env value that is JSON;
+- values that the app makes or reads itself (a session token, a row of its database), and those of older deploys whose config the hub no longer has.
+
+A part of a value is not replaced on purpose: an agent that can make an app print text could otherwise guess a value letter by letter. A whole guess is still confirmed. So `logs` stays a right of its own: give it only for apps whose logs the agent may read.
+
 ## Proposals
 
 `change` is one of
@@ -69,9 +92,11 @@ Limits: 10 deploys, rollbacks and restarts an hour for each connection. After 3 
 - `{type: "app", settings?, env?, files?}` for an existing app. `settings` as in `PATCH /api/deploy/apps/{id}` without `name`. `env: {set: {KEY: value | null}, remove: [KEY]}`: null leaves the value to the admin. `files` the same by path.
 - `{type: "new_app", app: NewApp, env?, files?}` for a project.
 
-It is checked like the change itself when it is made and again when it is approved. It changes nothing. Values from an agent are stored encrypted and shown to the admin, because they have to judge them; the value they replace is not shown. References work, and the page names the services that a new reference would read.
+`changes` lists first the settings that differ, by their names in the web API, then `env:KEY` and `file:PATH`. A `new_app` lists `image`, `tag`, `port`, `domains` and whatever else is not the default, then `env:KEY` and `file:PATH`, each with `how: "added"`.
 
-A proposal is `open`, `approved`, `rejected`, `expired` (after 7 days) or `outdated` (the app changed in the meantime; nothing can be approved then). At most 10 open ones for each connection. An approved one waits like every other saved change until somebody deploys. Telegram and the webhook tell about a new one, with its address and without values.
+It is checked like the change itself when it is made and again when it is approved, by the same functions. It changes nothing. Characters that a reader cannot see are refused with `invisible_characters`. The answer never says whether a proposed value equals the present one. Values from an agent are stored encrypted and shown to the admin, because they have to judge them; the value they replace is not shown. References work, and the page names the services that a new reference would read.
+
+A proposal is `open`, `approved`, `rejected`, `expired` (after 7 days) or `outdated` (settings, env or files of the app changed in the meantime, or it is gone; nothing can be approved then). A deploy of another tag only ends proposals that change the tag. The values go with the end of a proposal, whichever it is: afterwards `after` is null for env and files. At most 10 open ones for each connection. An approved one waits like every other saved change until somebody deploys. Telegram and the webhook tell about a new one, with its address and without values.
 
 | Method and path (admin) | Body | Result |
 |---|---|---|
@@ -80,7 +105,7 @@ A proposal is `open`, `approved`, `rejected`, `expired` (after 7 days) or `outda
 | `POST /api/proposals/{id}/approve` | `{values: {KEY: value}, files: {path: content}}` for what was left open | `Proposal`; 409 `outdated`, `already_decided`; 400 `value_missing` |
 | `POST /api/proposals/{id}/reject` | `{note?}`, at most 500 characters, the agent can read it | `Proposal` |
 
-The event stream sends `proposal` with `{id, open}` to admins, `open` being the number of open ones.
+The event stream sends `proposal` with `{id, open}` to admins, `open` being the number of open ones: when one is made, decided, outdated or expired, a few seconds late for the last two.
 
 ```ts
 type Right = 'read' | 'logs' | 'deploy' | 'propose'
@@ -94,6 +119,7 @@ type Proposal = { id: string; status: 'open' | 'approved' | 'rejected' | 'expire
   changes: { what: string; how: 'added' | 'changed' | 'removed'; before: string | null; after: string | null
     open: boolean }[]              // open: the admin fills it in. before is null for env and files
   note: string | null; created_at: number; expires_at: number; decided_at: number | null; decided_by: string | null }
+// added to External of projects.md: uses: string[], like on DeployApp, also for a viewer
 ```
 
 ## Web

@@ -75,7 +75,7 @@ pub fn hear(ws: &mut Agent) -> Value {
 }
 
 /// Like `hear`, for a test that has a request open at the same time.
-async fn hear_aside(ws: &mut Option<Agent>) -> Value {
+pub async fn hear_aside(ws: &mut Option<Agent>) -> Value {
     let mut taken = ws.take().unwrap();
     let (back, message) = tokio::task::spawn_blocking(move || {
         let message = hear(&mut taken);
@@ -110,7 +110,7 @@ pub fn count(hub: &Hub, sql: &str) -> i64 {
 }
 
 /// The same data after a restart of the hub.
-fn restarted(hub: &Hub) -> Visitor {
+pub fn restarted(hub: &Hub) -> Visitor {
     let config = Config {
         listen: hub.app.config.listen,
         data_dir: hub.app.config.data_dir.clone(),
@@ -916,7 +916,8 @@ async fn who_changed_what() {
     assert_eq!(hub.messages().len(), 4, "{:?}", hub.messages());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+// With one worker the old connection always hears of everything at once that ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn two_programs_with_one_token_are_reported() {
     let hub = Hub::ready().await;
     hub.telegram();
@@ -933,14 +934,24 @@ async fn two_programs_with_one_token_are_reported() {
         assert_eq!(heard(&mut first), None);
         first = second;
     }
-    for _ in 0..200 {
-        if seen() > 0 {
-            break;
+    let reported = async || {
+        for _ in 0..200 {
+            if seen() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(seen(), 1, "once, although they go on");
+        seen()
+    };
+    assert_eq!(reported().await, 1, "once, although they go on");
     assert_eq!(hub.messages().iter().filter(|m| m.to_string().contains("Two programs")).count(), 1);
+    for _ in 0..8 {
+        hub.app.conn().execute("DELETE FROM deploy_activity", []).unwrap();
+        let second = connect(addr, &token);
+        assert_eq!(heard(&mut first), None);
+        first = second;
+        assert_eq!(reported().await, 1, "every time");
+    }
     drop(left);
 }
 

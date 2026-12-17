@@ -4,7 +4,8 @@ use crate::{
     api::{self, parse_id, ApiError, Body},
     auth::{self, User},
     db,
-    deploy::{self, actor, Activity, Deploy, DeployApp},
+    connections,
+    deploy::{self, actor, Activity, Deploy, DeployApp, Row},
     deployer, monitor, projects, App, Shared, VERSION,
 };
 use axum::{
@@ -170,34 +171,13 @@ pub async fn update(
     State(app): State<Shared>,
     Extension(user): Extension<User>,
     Path(id): Path<String>,
-    Body(mut body): Body<Map<String, Value>>,
+    Body(body): Body<Map<String, Value>>,
 ) -> Result<Json<DeployApp>, ApiError> {
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
         let row = deploy::find(&tx, user, &id)?;
-        let by = actor(&tx, user)?;
-        let fields = body.keys().filter(|key| *key != "name").cloned().collect::<Vec<_>>().join(", ");
-        let name = text(&mut body, "name")?.unwrap_or_else(|| row.name.clone());
-        let image = text(&mut body, "image")?.unwrap_or_else(|| row.image.clone());
-        let tag = if body.contains_key("tag") { text(&mut body, "tag")? } else { row.tag.clone() };
-        let config = row.config.with(body, &row.file_paths)?;
-        let note = |what: &str| deploy::note(&tx, row.server_id, Some(&row.title()), &by, what, app.now());
-        let renamed = name != row.name;
-        if renamed {
-            projects::rename(app, &tx, row.project_id, row.id, &row.name, &name)?;
-            note(&format!("renamed to {name}"))?;
-        }
-        if image != row.image || tag != row.tag || config != row.config {
-            deploy::configure(&tx, &row, &image, tag.as_deref(), &config)?;
-            if config.domains != row.config.domains {
-                let what = if config.domains.is_empty() { "no domain any more".into() } else { format!("domains are now {}", config.domains.join(", ")) };
-                note(&what)?;
-                deploy::tell(&tx, row.server_id, Some(&row.title()), &by, &what, "domains", app.now())?;
-            } else {
-                note(&format!("settings changed: {fields}"))?;
-            }
-        }
+        let renamed = change_settings(app, &tx, user, &row, body)?;
         let different = projects::refresh(app, &tx, row.project_id)?;
         tx.commit()?;
         if renamed {
@@ -206,6 +186,34 @@ pub async fn update(
         shown(app, &conn, user, row.id, &different)
     })
     .await
+}
+
+/// The one way to other settings, for the web app and for proposals. Returns whether the app has another name now.
+/// The caller works out afterwards what waits.
+pub fn change_settings(app: &App, conn: &Connection, user: User, row: &Row, mut body: Map<String, Value>) -> Result<bool, ApiError> {
+    let by = actor(conn, user)?;
+    let fields = body.keys().filter(|key| *key != "name").cloned().collect::<Vec<_>>().join(", ");
+    let name = text(&mut body, "name")?.unwrap_or_else(|| row.name.clone());
+    let image = text(&mut body, "image")?.unwrap_or_else(|| row.image.clone());
+    let tag = if body.contains_key("tag") { text(&mut body, "tag")? } else { row.tag.clone() };
+    let config = row.config.with(body, &row.file_paths)?;
+    let note = |what: &str| deploy::note(conn, row.server_id, Some(&row.title()), &by, what, app.now());
+    let renamed = name != row.name;
+    if renamed {
+        projects::rename(app, conn, row.project_id, row.id, &row.name, &name)?;
+        note(&format!("renamed to {name}"))?;
+    }
+    if image != row.image || tag != row.tag || config != row.config {
+        deploy::configure(conn, row, &image, tag.as_deref(), &config)?;
+        if config.domains != row.config.domains {
+            let what = if config.domains.is_empty() { "no domain any more".into() } else { format!("domains are now {}", config.domains.join(", ")) };
+            note(&what)?;
+            deploy::tell(conn, row.server_id, Some(&row.title()), &by, &what, "domains", app.now())?;
+        } else {
+            note(&format!("settings changed: {fields}"))?;
+        }
+    }
+    Ok(renamed)
 }
 
 #[derive(Deserialize)]
@@ -228,15 +236,15 @@ struct FileChange {
 
 pub async fn set_env(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Value>) -> Result<Json<DeployApp>, ApiError> {
     let change: EnvChange = quietly(body)?;
-    change_secrets(app, user, id, "env", change.set, change.remove).await
+    set_secrets(app, user, id, "env", change.set, change.remove).await
 }
 
 pub async fn set_files(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Value>) -> Result<Json<DeployApp>, ApiError> {
     let change: FileChange = quietly(body)?;
-    change_secrets(app, user, id, "files", change.set.into_iter().map(|f| (f.path, f.content)).collect(), change.remove).await
+    set_secrets(app, user, id, "files", change.set.into_iter().map(|f| (f.path, f.content)).collect(), change.remove).await
 }
 
-async fn change_secrets(
+async fn set_secrets(
     app: Shared,
     user: User,
     id: String,
@@ -248,20 +256,33 @@ async fn change_secrets(
         let mut conn = app.conn();
         let tx = conn.transaction()?;
         let row = deploy::find(&tx, user, &id)?;
-        let mut secrets = projects::secrets(app, &tx, projects::Owner::Service(row.id))?;
-        let values = if kind == "env" { &mut secrets.env } else { &mut secrets.files };
-        let mut different = Vec::new();
-        if let Some(what) = projects::edit(kind, values, set, &remove) {
-            deploy::set_secrets(app, &tx, row.id, &row.config, &secrets)?;
-            different = projects::refresh(app, &tx, row.project_id)?;
-            let by = actor(&tx, user)?;
-            deploy::note(&tx, row.server_id, Some(&row.title()), &by, &what, app.now())?;
-            deploy::tell(&tx, row.server_id, Some(&row.title()), &by, &what, kind, app.now())?;
-        }
+        change_secrets(app, &tx, user, &row, kind, set, &remove)?;
+        let different = projects::refresh(app, &tx, row.project_id)?;
         tx.commit()?;
         shown(app, &conn, user, row.id, &different)
     })
     .await
+}
+
+/// The one way to other `env` or `files`, like `change_settings`.
+pub fn change_secrets(
+    app: &App,
+    conn: &Connection,
+    user: User,
+    row: &Row,
+    kind: &str,
+    set: BTreeMap<String, String>,
+    remove: &[String],
+) -> Result<(), ApiError> {
+    let mut secrets = projects::secrets(app, conn, projects::Owner::Service(row.id))?;
+    let values = if kind == "env" { &mut secrets.env } else { &mut secrets.files };
+    if let Some(what) = projects::edit(kind, values, set, remove) {
+        deploy::set_secrets(app, conn, row.id, &row.config, &secrets)?;
+        let by = actor(conn, user)?;
+        deploy::note(conn, row.server_id, Some(&row.title()), &by, &what, app.now())?;
+        deploy::tell(conn, row.server_id, Some(&row.title()), &by, &what, kind, app.now())?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -353,17 +374,30 @@ pub fn order(app: &App, user: User, id: &str, order: &Order) -> Result<Deploy, A
     let tx = conn.transaction()?;
     let row = deploy::find(&tx, user, id)?;
     let by = actor(&tx, user)?;
+    let agent = user.connection.is_some();
+    if agent {
+        connections::start(&tx, user, &row, app.now())?;
+    } else if !matches!(order, Order::Action(_)) {
+        connections::trust(&tx, row.id)?;
+    }
     let (job, what) = match order {
         Order::Deploy { tag } => {
             let loaded = projects::load(app, &tx, row.project_id)?;
-            (deploy::ask_deploy(app, &tx, &row, &loaded, tag, &by, false)?.0, format!("deploy of {tag} asked"))
-        },
+            // An agent asks again when its first answer got lost, like CI.
+            let (job, new) = deploy::ask_deploy(app, &tx, &row, &loaded, tag, &by, agent)?;
+            if !new {
+                // Without a commit, so it does not count as a start either.
+                return deploy::deploy(&tx, row.id, job)?.ok_or_else(|| ApiError::internal("deploy", "the running deploy is gone"));
+            }
+            (job, format!("deploy of {tag} asked"))
+        }
         Order::Rollback { to } => (deploy::ask_rollback(app, &tx, &row, to, &by)?, format!("rollback to deploy {to} asked")),
         Order::Action(kind) if !["restart", "stop", "start"].contains(&kind.as_str()) => {
             return Err(ApiError::bad("invalid_action", "Use restart, stop or start."));
         }
         Order::Action(kind) => (deploy::ask_action(app, &tx, &row, kind, &by)?, format!("{kind} asked")),
     };
+    tx.execute("UPDATE deploys SET agent = ? WHERE id = ?", params![agent, job])?;
     deploy::note(&tx, row.server_id, Some(&row.title()), &by, &what, app.now())?;
     tx.commit()?;
     queued(app, &conn, &row, job)
@@ -525,25 +559,34 @@ pub struct Wait {
 pub async fn ci_wait(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<String>, Query(query): Query<Wait>) -> Result<Json<CiDeploy>, ApiError> {
     let hash = api::agent_token(&headers)?;
     let id: i64 = id.parse().unwrap_or_default();
+    let look = move |app: &App| {
+        let conn = app.conn();
+        let row = deploy::find_by_token(&conn, &hash, app.now())?;
+        let deploy = deploy::deploy(&conn, row.id, id)?.ok_or_else(|| ApiError::not_found("This deploy does not exist."))?;
+        Ok((row, deploy))
+    };
+    let (_, deploy) = wait_for(&app, query.wait.unwrap_or(0), look).await?;
+    Ok(Json(deploy.into()))
+}
+
+/// Waits for the end of a deploy, at most 50 seconds. `look` also checks every time whether the caller still may see it.
+pub async fn wait_for(
+    app: &Shared,
+    secs: u64,
+    look: impl Fn(&App) -> Result<(Row, Deploy), ApiError> + Clone + Send + 'static,
+) -> Result<(Row, Deploy), ApiError> {
     let mut deployed = app.deployed.subscribe();
     let mut stopping = app.stopping.subscribe();
-    let until = Instant::now() + Duration::from_secs(query.wait.unwrap_or(0).min(MAX_HOLD));
+    let until = Instant::now() + Duration::from_secs(secs.min(MAX_HOLD));
     let mut place = None;
     loop {
-        let (row, deploy) = app
-            .blocking(move |app| {
-                let conn = app.conn();
-                let row = deploy::find_by_token(&conn, &hash, app.now())?;
-                let deploy = deploy::deploy(&conn, row.id, id)?.ok_or_else(|| ApiError::not_found("This deploy does not exist."))?;
-                Ok((row, deploy))
-            })
-            .await?;
+        let (row, deploy) = app.blocking(look.clone()).await?;
         if deploy.finished() || Instant::now() >= until || *stopping.borrow_and_update() {
-            return Ok(Json(deploy.into()));
+            return Ok((row, deploy));
         }
         if place.is_none() {
             // Below zero, so that it never is the id of a user.
-            place = Some(auth::Place::take(&app, -row.id)?);
+            place = Some(auth::Place::take(app, -row.id)?);
         }
         tokio::select! {
             _ = deployed.changed() => {}

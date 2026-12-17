@@ -108,7 +108,20 @@ pub fn rename(text: &str, from: &str, to: &str) -> String {
 
 /// The env of one service with every reference replaced, or why that is not possible, for each variable.
 pub fn resolve(scope: &Scope, service: &str) -> BTreeMap<String, Result<String, Broken>> {
-    let Some((service, vars)) = scope.get_key_value(service) else { return BTreeMap::new() };
+    walk(scope, service).0
+}
+
+/// The values of other services that went into the env of this one, by reference like `db.PASSWORD`. Each is a secret of its own.
+pub fn borrowed(scope: &Scope, service: &str) -> BTreeMap<String, String> {
+    let known = walk(scope, service).1;
+    let of_env = |other: &str, key: &str| other != service && scope[other].env.contains_key(key);
+    known.into_iter().filter(|((other, key), _)| of_env(other, key)).map(|((other, key), (text, _))| (format!("{other}.{key}"), text)).collect()
+}
+
+type Known<'a> = HashMap<(&'a str, &'a str), (String, usize)>;
+
+fn walk<'a>(scope: &'a Scope, service: &str) -> (BTreeMap<String, Result<String, Broken>>, Known<'a>) {
+    let Some((service, vars)) = scope.get_key_value(service) else { return Default::default() };
     let mut walk = Walk { scope, known: HashMap::new(), path: Vec::new(), bytes: 0 };
     let mut all = BTreeMap::new();
     for key in vars.env.keys() {
@@ -116,13 +129,13 @@ pub fn resolve(scope: &Scope, service: &str) -> BTreeMap<String, Result<String, 
         walk.path.clear();
         all.insert(key.clone(), walk.value(service, key).map(|(text, _)| text));
     }
-    all
+    (all, walk.known)
 }
 
 struct Walk<'a> {
     scope: &'a Scope,
     /// Values that are done, and how deep their own references go.
-    known: HashMap<(&'a str, &'a str), (String, usize)>,
+    known: Known<'a>,
     path: Vec<(&'a str, &'a str)>,
     bytes: usize,
 }

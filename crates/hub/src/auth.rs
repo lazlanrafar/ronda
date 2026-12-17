@@ -318,19 +318,25 @@ fn device_cookie(app: &App, password_hash: &str) -> (header::HeaderName, String)
 pub struct User {
     pub id: i64,
     pub admin: bool,
+    /// The hash of the session, or of the token of the connection.
     pub session: [u8; 32],
+    /// The AI agent that asks for this user.
+    pub connection: Option<i64>,
 }
 
 impl User {
-    /// The id to filter by, or None for an admin, who sees everything.
+    /// The id to filter by in `visible`, or None for an admin in the web app, who sees everything.
     pub fn viewer(self) -> Option<i64> {
-        (!self.admin).then_some(self.id)
+        match self.connection {
+            Some(connection) => Some(-connection),
+            None => (!self.admin).then_some(self.id),
+        }
     }
 }
 
 pub fn user_of(conn: &Connection, session: [u8; 32]) -> rusqlite::Result<Option<User>> {
     conn.prepare_cached("SELECT u.id, u.admin FROM user_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?")?
-        .query_row(params![session, now()], |r| Ok(User { id: r.get(0)?, admin: r.get(1)?, session }))
+        .query_row(params![session, now()], |r| Ok(User { id: r.get(0)?, admin: r.get(1)?, session, connection: None }))
         .optional()
 }
 

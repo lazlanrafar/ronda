@@ -3,6 +3,7 @@
 use crate::{
     api::ApiError,
     auth::User,
+    connections,
     deploy::{self, Config, Deploy, DeployApp, Row},
     deployer, live, monitor,
     references::{self, Scope, Used, Vars, SHARED},
@@ -356,15 +357,15 @@ pub fn load(app: &App, conn: &Connection, project: i64) -> Result<Loaded, ApiErr
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Change {
-    what: String,
-    how: String,
-    before: Option<String>,
-    after: Option<String>,
+    pub what: String,
+    pub how: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
 }
 
 impl Change {
     /// Added, changed or removed, depending on which side is there.
-    fn new(what: String, before: Option<String>, after: Option<String>, was: bool, is: bool) -> Change {
+    pub fn new(what: String, before: Option<String>, after: Option<String>, was: bool, is: bool) -> Change {
         let how = match (was, is) {
             (false, _) => "added",
             (_, false) => "removed",
@@ -379,19 +380,7 @@ fn changes(app: &App, conn: &Connection, row: &Row, loaded: &Loaded) -> Result<V
     let Some(current) = row.current_id else { return Ok(vec![Change::new("new".into(), None, None, false, true)]) };
     // Only a deploy that nobody can go back to has no config any more.
     let Some(old) = deploy::stored(app, conn, current)? else { return Ok(Vec::new()) };
-    let mut all = Vec::new();
-    let mut compare = |what: &str, before: Option<String>, after: Option<String>| {
-        if before != after {
-            let (was, is) = (before.is_some(), after.is_some());
-            all.push(Change::new(what.into(), before, after, was, is));
-        }
-    };
-    compare("image", Some(old.source.image.clone()), Some(row.image.clone()));
-    compare("tag", Some(old.source.tag.clone()), row.tag.clone());
-    let (before, after) = (old.source.config.fields(), row.config.fields());
-    for (key, value) in &after {
-        compare(key, shown(&before[key]), shown(value));
-    }
+    let mut all = settings((Some(&old.source.image), Some(&old.source.tag), &old.source.config), (Some(&row.image), row.tag.as_deref(), &row.config));
 
     let empty = BTreeMap::new();
     let env = loaded.scope.get(&row.name).map_or(&empty, |vars| &vars.env);
@@ -415,6 +404,19 @@ fn changes(app: &App, conn: &Connection, row: &Row, loaded: &Loaded) -> Result<V
         }
     }
     Ok(all)
+}
+
+/// The settings that are different between two times. Each is an image, a tag and the rest.
+pub fn settings(before: (Option<&str>, Option<&str>, &Config), after: (Option<&str>, Option<&str>, &Config)) -> Vec<Change> {
+    let text = |text: Option<&str>| text.map(String::from);
+    let mut pairs = vec![("image".to_string(), text(before.0), text(after.0)), ("tag".to_string(), text(before.1), text(after.1))];
+    let old = before.2.fields();
+    pairs.extend(after.2.fields().into_iter().map(|(key, value)| { let was = shown(&old[&key]); (key, was, shown(&value)) }));
+    pairs
+        .into_iter()
+        .filter(|(_, before, after)| before != after)
+        .map(|(what, before, after)| { let (was, is) = (before.is_some(), after.is_some()); Change::new(what, before, after, was, is) })
+        .collect()
 }
 
 /// A setting as text. None when it is not set.
@@ -488,6 +490,7 @@ pub fn apply(app: &App, user: User, id: &str, apps: Option<&[String]>) -> Result
         if new {
             deploy::note(&tx, row.server_id, Some(&row.title()), &by, &format!("deploy of {tag} asked"), app.now())?;
         }
+        connections::trust(&tx, row.id)?;
         jobs.push((row.id, job));
     }
     tx.commit()?;
@@ -553,6 +556,8 @@ pub struct External {
     status: String,
     x: i64,
     y: i64,
+    /// As for an app. Names no variable, so a viewer may see it.
+    uses: Vec<String>,
     env_keys: Vec<String>,
     refs: Vec<Ref>,
 }
@@ -592,6 +597,7 @@ impl ExternalRow {
             status: self.status,
             x: self.x,
             y: self.y,
+            uses: names.uses(self.id, &self.refs),
             refs: if admin { names.refs(&self.refs) } else { Vec::new() },
             env_keys: if admin { self.env_keys } else { Vec::new() },
         }

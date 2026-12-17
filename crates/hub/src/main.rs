@@ -3,16 +3,20 @@ mod alerts;
 mod api;
 mod apps;
 mod auth;
+mod connections;
 mod db;
 mod deploy;
 mod deploy_api;
 mod deployer;
 mod disk;
 mod live;
+mod mcp;
 mod monitor;
 mod notify;
 mod projects;
 mod projects_api;
+mod proposals;
+mod redact;
 mod references;
 #[cfg(test)]
 mod tests;
@@ -61,6 +65,8 @@ pub struct App {
     /// Says that a session ended or that somebody may see other servers now, so event streams look again.
     pub access: watch::Sender<()>,
     pub limiter: Mutex<auth::Limiter>,
+    /// Open requests of AI agents, by connection.
+    pub calls: Mutex<HashMap<i64, connections::Calls>>,
     pub hashing: Semaphore,
     pub started: i64,
     pub telegram_api: String,
@@ -84,6 +90,7 @@ impl App {
             stopping: watch::channel(false).0,
             access: watch::channel(()).0,
             limiter: Mutex::default(),
+            calls: Mutex::default(),
             hashing: Semaphore::new(1),
             started,
             telegram_api: "https://api.telegram.org".into(),
@@ -265,6 +272,7 @@ fn spawn_background(app: &Shared) -> std::io::Result<()> {
         loop {
             log("alerts", alerts::tick(&ticker, now()));
             log("deploys", deploy::tick(&ticker, now()));
+            log("proposals", proposals::settle(&ticker, &ticker.conn()));
             if (now() - maintained).abs() >= 600 {
                 maintained = now();
                 log("rollup", db::maintain(&ticker.db, now()).map_err(Into::into));

@@ -66,6 +66,14 @@ Under **Users**, choose **Invite**, then send the link yourself: Temuku sends no
 
 Alerts go to the one Telegram chat or webhook of the hub. Viewers see the alerts of their servers in Temuku.
 
+## AI agents
+
+Claude Code, Codex and other programs with MCP can watch your servers and deploy your apps. Open **AI agents**, choose **New connection** and run the command it shows.
+
+A connection only reads, on the servers you choose. An admin can also let it read logs, deploy a tag of an app that exists, and propose changes. A proposal changes nothing until an admin approves it in Temuku. An agent never sees the values of env variables and files, and you can end a connection at any time.
+
+Logs are searched for those values before an agent gets them, but [not every form is found](docs/mcp.md#values-in-logs). And an app can write text into its logs to mislead an agent: Temuku marks such text, but give **deploy** only to an agent whose work you look at.
+
 ## Alerts
 
 Temuku sends one message when an alert opens and one when it ends. The limits are 90% CPU for 10 minutes, 90% RAM for 2 minutes, 85% SSD and 2 minutes offline. Change them per server under **Server settings**. It also warns when the SSD will be full within 7 days.

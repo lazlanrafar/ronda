@@ -33,7 +33,7 @@ pub fn check(app: &App) -> Result<(), ApiError> {
 fn has_values(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM services WHERE secrets IS NOT NULL) OR EXISTS (SELECT 1 FROM projects WHERE secrets IS NOT NULL)
-           OR EXISTS (SELECT 1 FROM deploys WHERE spec IS NOT NULL)",
+           OR EXISTS (SELECT 1 FROM deploys WHERE spec IS NOT NULL) OR EXISTS (SELECT 1 FROM proposals WHERE content IS NOT NULL)",
         [],
         |r| r.get(0),
     )

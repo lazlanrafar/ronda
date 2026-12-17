@@ -308,6 +308,76 @@ CREATE TABLE deploy_activity (
   what TEXT NOT NULL
 );
 CREATE INDEX deploy_activity_server ON deploy_activity (server_id, id);
+",
+"
+-- An AI agent that may do a part of what its user may.
+CREATE TABLE connections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  token_hash BLOB NOT NULL UNIQUE,
+  rights TEXT NOT NULL,
+  -- 0: only those in connection_servers. Kept apart, so that a list whose last server is deleted does not turn into all.
+  all_servers INTEGER NOT NULL,
+  -- When it started something in the last hour, as a list of times.
+  starts TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  last_used INTEGER,
+  UNIQUE (user_id, name)
+);
+CREATE TABLE connection_servers (
+  connection_id INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  PRIMARY KEY (connection_id, server_id)
+) WITHOUT ROWID;
+CREATE INDEX connection_servers_server ON connection_servers (server_id);
+DROP VIEW visible;
+-- What was given to a viewer.
+CREATE VIEW granted AS
+  SELECT user_id, server_id FROM user_servers
+  UNION
+  SELECT u.user_id, s.server_id FROM user_server_groups u JOIN server_group_servers s ON s.group_id = u.group_id;
+-- What somebody who is not an admin in the web app may see. The one place that says so.
+-- A connection has the negative of its id here: its servers are those of its list that its user sees now.
+CREATE VIEW visible AS
+  SELECT user_id, server_id FROM granted
+  UNION ALL
+  SELECT -c.id, s.id FROM connections c JOIN users u ON u.id = c.user_id JOIN servers s
+  WHERE (c.all_servers OR EXISTS (SELECT 1 FROM connection_servers l WHERE l.connection_id = c.id AND l.server_id = s.id))
+    AND (u.admin OR EXISTS (SELECT 1 FROM granted g WHERE g.user_id = c.user_id AND g.server_id = s.id));
+-- Started through a connection.
+ALTER TABLE deploys ADD COLUMN agent INTEGER NOT NULL DEFAULT 0;
+-- Failed ones in a row that were started through a connection.
+ALTER TABLE deploy_apps ADD COLUMN agent_failures INTEGER NOT NULL DEFAULT 0;
+-- Counts the changes of settings, env and files, so that a proposal knows that it is out of date.
+ALTER TABLE deploy_apps ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE proposals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  connection_id INTEGER REFERENCES connections(id) ON DELETE SET NULL,
+  by TEXT NOT NULL,
+  server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  -- Without REFERENCES: a proposal for something that was deleted ends as outdated.
+  project_id INTEGER NOT NULL,
+  app_id INTEGER,
+  new_app INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  -- For the page, without a value of env and files.
+  changes TEXT NOT NULL,
+  -- Encrypted: the change with its values. Empty once it is decided.
+  content BLOB,
+  revision INTEGER,
+  -- The tag at that time, when the proposal changes it. A deploy moves the tag and nothing else.
+  tag TEXT,
+  note TEXT,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  decided_at INTEGER,
+  decided_by TEXT
+);
+CREATE INDEX proposals_open ON proposals (connection_id) WHERE status = 'open';
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,
@@ -402,6 +472,10 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
         crate::disk::refresh_forecast(&tx, id, now)?;
         tx.commit()?;
     }
-    crate::lock(lock).execute("DELETE FROM user_sessions WHERE expires_at < ?", [now])?;
+    let conn = crate::lock(lock);
+    conn.execute("DELETE FROM user_sessions WHERE expires_at < ?", [now])?;
+    // They stay in the list for a while, so that somebody can see why an agent stopped.
+    conn.execute("DELETE FROM connections WHERE expires_at < ?", [now - 30 * DAY])?;
+    conn.execute("DELETE FROM proposals WHERE status <> 'open' AND created_at < ?", [now - 90 * DAY])?;
     Ok(())
 }

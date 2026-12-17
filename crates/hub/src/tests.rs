@@ -17,6 +17,7 @@ use std::{
 use tower::ServiceExt;
 
 mod deploy;
+mod mcp;
 mod projects;
 
 const PASSWORD: &str = "correct horse battery";
@@ -1129,6 +1130,9 @@ const EVERYONE: &[(&str, &str)] = &[
     ("GET", "/api/deploy/apps/{app}"),
     ("GET", "/api/deploy/apps/{app}/deploys"),
     ("GET", "/api/alerts"),
+    ("GET", "/api/connections"),
+    ("POST", "/api/connections"),
+    ("DELETE", "/api/connections/{id}"),
     ("GET", "/api/events"),
 ];
 const ADMINS: &[(&str, &str)] = &[
@@ -1162,6 +1166,10 @@ const ADMINS: &[(&str, &str)] = &[
     ("POST", "/api/deploy/apps/{app}/token"),
     ("DELETE", "/api/deploy/apps/{app}/token"),
     ("GET", "/api/deploy/apps/{app}/logs"),
+    ("GET", "/api/proposals"),
+    ("GET", "/api/proposals/{id}"),
+    ("POST", "/api/proposals/{id}/approve"),
+    ("POST", "/api/proposals/{id}/reject"),
     ("POST", "/api/mute"),
     ("GET", "/api/settings"),
     ("PUT", "/api/settings"),
@@ -1227,7 +1235,7 @@ async fn who_may_call_what() {
         assert_eq!((res.status().as_u16(), code(res).await.as_str()), (403, "admin_only"), "{method} {path}");
     }
     let query = |path: &str| if path.ends_with("/history") { format!("{path}?range=1h") } else { path.to_owned() };
-    for (_, path) in EVERYONE.iter().filter(|(_, p)| p.contains("{id}")) {
+    for (_, path) in EVERYONE.iter().filter(|(_, p)| p.starts_with("/api/servers/{id}")) {
         let path = query(path);
         assert_eq!(viewer.call("GET", &path.replace("{id}", &mine), Value::Null).await.status(), 200, "{path}");
         let hidden = viewer.call("GET", &path.replace("{id}", &other), Value::Null).await;

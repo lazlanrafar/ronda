@@ -5,7 +5,7 @@ use crate::{
     deploy::{self, Deploy, DeployApp},
     deploy_api::{quietly, text, EnvChange},
     monitor,
-    projects::{self, External, Owner, Summary, View},
+    projects::{self, External, Owner, Project, Summary, View},
     App, Shared,
 };
 use axum::{
@@ -13,6 +13,7 @@ use axum::{
     http::StatusCode,
     Extension, Json,
 };
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -163,24 +164,14 @@ pub async fn create_app(
     State(app): State<Shared>,
     Extension(user): Extension<User>,
     Path(id): Path<String>,
-    Body(mut body): Body<Map<String, Value>>,
+    Body(body): Body<Map<String, Value>>,
 ) -> Result<Json<DeployApp>, ApiError> {
     app.blocking(move |app| {
-        let (name, image) = (text(&mut body, "name")?.unwrap_or_default(), text(&mut body, "image")?.unwrap_or_default());
-        let tag = text(&mut body, "tag")?;
-        let mut place = |key: &str| match body.remove(key) {
-            None => Ok(0),
-            Some(n) => n.as_i64().ok_or_else(|| ApiError::bad("invalid_place", "Use whole numbers from -20000 to 20000 for x and y.")),
-        };
-        let (x, y) = (place("x")?, place("y")?);
-        let config = deploy::Config::default().with(body, &[])?;
         let mut conn = app.conn();
         let tx = conn.transaction()?;
         let project = projects::find(&tx, user, &id)?;
-        let id = projects::add_service(&tx, project.id, &name, x, y)?;
-        deploy::create(&tx, &project, id, &name, &image, tag.as_deref(), &config)?;
+        let id = add_app(app, &tx, user, &project, body)?;
         let different = projects::refresh(app, &tx, project.id)?;
-        deploy::note(&tx, project.server_id, Some(&format!("{}/{name}", project.name)), &deploy::actor(&tx, user)?, &format!("app added with the image {image}"), app.now())?;
         tx.commit()?;
         for other in different.into_iter().filter(|other| *other != id) {
             deploy::publish(app, &conn, other)?;
@@ -192,6 +183,23 @@ pub async fn create_app(
         deploy::read(app, user, &id.to_string()).map(Json)
     })
     .await
+}
+
+/// The one way to a new app, for the web app and for proposals. The caller works out afterwards what waits.
+pub fn add_app(app: &App, conn: &Connection, user: User, project: &Project, mut body: Map<String, Value>) -> Result<i64, ApiError> {
+    let (name, image) = (text(&mut body, "name")?.unwrap_or_default(), text(&mut body, "image")?.unwrap_or_default());
+    let tag = text(&mut body, "tag")?;
+    let mut place = |key: &str| match body.remove(key) {
+        None => Ok(0),
+        Some(n) => n.as_i64().ok_or_else(|| ApiError::bad("invalid_place", "Use whole numbers from -20000 to 20000 for x and y.")),
+    };
+    let (x, y) = (place("x")?, place("y")?);
+    let config = deploy::Config::default().with(body, &[])?;
+    let id = projects::add_service(conn, project.id, &name, x, y)?;
+    deploy::create(conn, project, id, &name, &image, tag.as_deref(), &config)?;
+    let title = format!("{}/{name}", project.name);
+    deploy::note(conn, project.server_id, Some(&title), &deploy::actor(conn, user)?, &format!("app added with the image {image}"), app.now())?;
+    Ok(id)
 }
 
 #[derive(Deserialize)]

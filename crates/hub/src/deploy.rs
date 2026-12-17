@@ -6,6 +6,7 @@ use crate::{
     auth::User,
     deployer, live, notify,
     projects::{self, Change, Loaded, Names, Owner, Project, Ref, Secrets},
+    redact::Hidden,
     references::{self, Used},
     vault, App,
 };
@@ -136,7 +137,7 @@ pub struct Row {
     pub image: String,
     pub tag: Option<String>,
     pub config: Config,
-    env_keys: Vec<String>,
+    pub env_keys: Vec<String>,
     refs: Vec<Used>,
     pub file_paths: Vec<String>,
     pub changes: Vec<Change>,
@@ -146,6 +147,8 @@ pub struct Row {
     token_last_used: Option<i64>,
     x: i64,
     y: i64,
+    pub agent_failures: i64,
+    pub revision: i64,
 }
 
 impl Row {
@@ -160,7 +163,7 @@ impl Row {
 }
 
 const APPS: &str = "SELECT a.id, s.project_id, a.server_id, p.name, s.name, a.slug, a.image, a.tag, a.config, s.env_keys, s.refs, a.file_paths, a.changes,
-    a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y
+    a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision
     FROM deploy_apps a JOIN services s ON s.id = a.id JOIN projects p ON p.id = s.project_id";
 
 pub fn parsed<T: DeserializeOwned>(r: &rusqlite::Row, column: usize) -> rusqlite::Result<T> {
@@ -189,6 +192,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         token_last_used: r.get(16)?,
         x: r.get(17)?,
         y: r.get(18)?,
+        agent_failures: r.get(19)?,
+        revision: r.get(20)?,
     })
 }
 
@@ -396,12 +401,16 @@ pub fn create(conn: &Connection, project: &Project, id: i64, name: &str, image: 
     set_domains(conn, server, id, &config.domains)
 }
 
+/// Only people call this and `set_secrets`, so agents may try again afterwards.
 pub fn configure(conn: &Connection, app: &Row, image: &str, tag: Option<&str>, config: &Config) -> Result<(), ApiError> {
     if image != app.image {
         check_image(image)?;
     }
     tag.map_or(Ok(()), check_tag)?;
-    conn.execute("UPDATE deploy_apps SET image = ?, tag = ?, config = ? WHERE id = ?", params![image, tag, to_json(config)?, app.id])?;
+    conn.execute(
+        "UPDATE deploy_apps SET image = ?, tag = ?, config = ?, revision = revision + 1, agent_failures = 0 WHERE id = ?",
+        params![image, tag, to_json(config)?, app.id],
+    )?;
     set_domains(conn, app.server_id, app.id, &config.domains)
 }
 
@@ -443,7 +452,7 @@ pub fn set_secrets(app: &App, conn: &Connection, id: i64, config: &Config, secre
     }
     let paths: Vec<String> = secrets.files.keys().cloned().collect();
     check_mounts(config, &paths)?;
-    conn.execute("UPDATE deploy_apps SET file_paths = ? WHERE id = ?", params![to_json(&paths)?, id])?;
+    conn.execute("UPDATE deploy_apps SET file_paths = ?, revision = revision + 1, agent_failures = 0 WHERE id = ?", params![to_json(&paths)?, id])?;
     projects::set_secrets(app, conn, Owner::Service(id), secrets)
 }
 
@@ -494,6 +503,16 @@ fn deploy_row(r: &rusqlite::Row) -> rusqlite::Result<Deploy> {
     })
 }
 
+/// A deploy and its app, for somebody who names only the deploy.
+pub fn find_deploy(conn: &Connection, user: User, id: &str) -> Result<(Row, Deploy), ApiError> {
+    let missing = || ApiError::not_found("This deploy does not exist.");
+    let id: i64 = id.parse().map_err(|_| missing())?;
+    let app: Option<i64> = conn.prepare_cached("SELECT app_id FROM deploys WHERE id = ?")?.query_row([id], |r| r.get(0)).optional()?;
+    let row = find(conn, user, &app.ok_or_else(missing)?.to_string()).map_err(|_| missing())?;
+    let deploy = deploy(conn, row.id, id)?.ok_or_else(missing)?;
+    Ok((row, deploy))
+}
+
 /// A deploy of this app. One of another app does not exist here.
 pub fn deploy(conn: &Connection, app: i64, id: i64) -> rusqlite::Result<Option<Deploy>> {
     conn.prepare_cached(&format!("{DEPLOYS} WHERE d.id = ? AND d.app_id = ?"))?.query_row([id, app], deploy_row).optional()
@@ -532,6 +551,9 @@ fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, by: &
 pub struct Stored {
     pub spec: Spec,
     pub source: Source,
+    /// The values that came from other services, by reference. Only to find them in what the app writes.
+    #[serde(default)]
+    borrowed: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -594,7 +616,30 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
     if to_json(&spec)?.len() > MAX_SPEC {
         return Err(ApiError::too_large("Env and files with everything they reference are too large for one deploy."));
     }
-    Ok(Stored { spec, source })
+    Ok(Stored { spec, source, borrowed: references::borrowed(&loaded.scope, &row.name) })
+}
+
+/// Every value that the containers of an app may know: what it was deployed with, and what is saved now.
+pub fn hidden(app: &App, conn: &Connection, id: i64) -> Result<Hidden, ApiError> {
+    let row = by_id(conn, id)?.ok_or_else(no_app)?;
+    let mut hidden = Hidden::default();
+    let mut add = |stored: Stored| {
+        stored.spec.env.iter().chain(&stored.borrowed).for_each(|(key, value)| hidden.value(key, value));
+        stored.spec.files.iter().for_each(|file| hidden.file(&file.path, &file.content));
+    };
+    let deploys: Vec<i64> = conn
+        .prepare_cached("SELECT id FROM deploys WHERE app_id = ?1 AND spec IS NOT NULL AND (status <> 'succeeded' OR id = ?2)")?
+        .query_map(params![id, row.current_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in deploys {
+        stored(app, conn, id)?.map(&mut add);
+    }
+    let loaded = projects::load(app, conn, row.project_id)?;
+    // A broken reference only means that this value never reached a container.
+    let env = references::resolve(&loaded.scope, &row.name).into_iter().filter_map(|(key, value)| Some((key, value.ok()?)));
+    env.chain(references::borrowed(&loaded.scope, &row.name)).for_each(|(key, value)| hidden.value(&key, &value));
+    loaded.files.get(&id).into_iter().flatten().for_each(|(path, content)| hidden.file(path, content));
+    Ok(hidden)
 }
 
 /// Asks for a deploy and returns it, and whether it is a new one. The tag becomes the one the app wants.
@@ -718,8 +763,13 @@ pub fn step(app: &App, server: i64, job: i64, step: Step) -> Result<(), ApiError
 
 /// The result of a job, perhaps not for the first time.
 pub fn done(app: &App, server: i64, mut result: JobResult) -> Result<(), ApiError> {
+    result.warnings.truncate(10);
+    if without_values(app, server, &mut result).is_err() {
+        result.message = "The message of the deployer is not shown, because the hub cannot check it for secret values.".into();
+        result.warnings.clear();
+    }
     result.message = plain(&result.message);
-    result.warnings = result.warnings.iter().take(10).map(|w| plain(w)).collect();
+    result.warnings = result.warnings.iter().map(|w| plain(w)).collect();
     result.digest = result.digest.filter(|d| check::digest(d));
     if end(app, server, result.job, "running", &result, false)? || !result.ok {
         return Ok(());
@@ -736,22 +786,39 @@ pub fn done(app: &App, server: i64, mut result: JobResult) -> Result<(), ApiErro
     changed.map_or(Ok(()), |id| publish(app, &conn, id))
 }
 
+/// Docker quotes what it refuses. The message goes to browsers, agents and Telegram, so values leave it here.
+fn without_values(app: &App, server: i64, result: &mut JobResult) -> Result<(), ApiError> {
+    let conn = app.conn();
+    let of_server = "SELECT d.app_id FROM deploys d JOIN deploy_apps a ON a.id = d.app_id WHERE d.id = ? AND a.server_id = ?";
+    let Some(id) = conn.prepare_cached(of_server)?.query_row([result.job, server], |r| r.get(0)).optional()? else { return Ok(()) };
+    let hidden = hidden(app, &conn, id)?;
+    for text in std::iter::once(&mut result.message).chain(&mut result.warnings) {
+        *text = hidden.text(text);
+    }
+    Ok(())
+}
+
 /// Ends a job that has the status `from`. False when it has another one or belongs to another server.
 /// With `late` nobody said how it ended: it may serve after all, so it keeps its config.
 fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bool) -> Result<bool, ApiError> {
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let status = if result.ok { "succeeded" } else { "failed" };
-    let ended: Option<(i64, String, String, String)> = tx
+    let ended: Option<(i64, String, String, String, bool)> = tx
         .prepare_cached(
             "UPDATE deploys SET status = ?1, message = ?2, digest = ?3, warnings = ?4, finished_at = ?5, step = NULL, spec = iif(?1 = 'succeeded' OR ?9, spec, NULL)
-             WHERE id = ?6 AND status = ?7 AND app_id IN (SELECT id FROM deploy_apps WHERE server_id = ?8) RETURNING app_id, kind, tag, by",
+             WHERE id = ?6 AND status = ?7 AND app_id IN (SELECT id FROM deploy_apps WHERE server_id = ?8) RETURNING app_id, kind, tag, by, agent",
         )?
         .query_row(params![status, result.message, result.digest, to_json(&result.warnings)?, app.now(), id, from, server, late], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?;
-    let Some((app_id, kind, tag, by)) = ended else { return Ok(false) };
+    let Some((app_id, kind, tag, by, agent)) = ended else { return Ok(false) };
+    // A restart or a rollback that works says nothing about the version that an agent keeps trying.
+    if agent && (!result.ok || kind == "deploy") {
+        let failures = if result.ok { "0" } else { "agent_failures + 1" };
+        tx.execute(&format!("UPDATE deploy_apps SET agent_failures = {failures} WHERE id = ?"), [app_id])?;
+    }
     if result.ok {
         let (current, now) = match kind.as_str() {
             "deploy" | "rollback" => (Some(id), "running"),
@@ -902,9 +969,13 @@ pub fn activity(conn: &Connection, server: i64, before: Option<i64>) -> rusqlite
         .collect()
 }
 
-/// How the history names a user.
+/// How the history names a user, or their agent like `admin through Claude Code`.
 pub fn actor(conn: &Connection, user: User) -> rusqlite::Result<String> {
-    conn.query_row("SELECT username FROM users WHERE id = ?", [user.id], |r| r.get(0))
+    conn.query_row(
+        "SELECT username || coalesce((SELECT ' through ' || name FROM connections WHERE id = ?), '') FROM users WHERE id = ?",
+        params![user.connection, user.id],
+        |r| r.get(0),
+    )
 }
 
 /// Call it in the transaction of the change. `what` holds names, never a value.

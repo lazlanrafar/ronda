@@ -2,20 +2,20 @@
 use super::{deploy::*, *};
 
 /// A server with a deployer and an empty project `p`.
-async fn project(hub: &Hub) -> (String, String, String) {
+pub async fn project(hub: &Hub) -> (String, String, String) {
     let (server, token) = server(hub).await;
     let project = project_on(hub, &server).await;
     (server, token, project)
 }
 
-async fn external(hub: &Hub, project: &str, name: &str, env: Value) -> String {
+pub async fn external(hub: &Hub, project: &str, name: &str, env: Value) -> String {
     let made = hub.json("POST", &format!("/api/projects/{project}/externals"), json!({ "name": name, "icon": "postgres" })).await;
     let id = made["id"].as_str().unwrap().to_owned();
     hub.json("PUT", &format!("/api/projects/externals/{id}/env"), json!({ "set": env })).await;
     id
 }
 
-async fn set_env(hub: &Hub, app: &str, set: Value) -> Value {
+pub async fn set_env(hub: &Hub, app: &str, set: Value) -> Value {
     hub.json("PUT", &format!("/api/deploy/apps/{app}/env"), json!({ "set": set })).await
 }
 
@@ -24,7 +24,7 @@ async fn read_project(hub: &Hub, id: &str) -> Value {
 }
 
 /// Deploys a tag and lets it succeed.
-async fn deployed(hub: &Hub, ws: &mut Agent, app: &str, tag: &str) -> (String, Value) {
+pub async fn deployed(hub: &Hub, ws: &mut Agent, app: &str, tag: &str) -> (String, Value) {
     let job = ask(hub, app, json!({ "tag": tag })).await;
     let run = hear(ws);
     say(ws, done(&job, true));

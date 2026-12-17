@@ -2,9 +2,9 @@
 use crate::{
     alerts, apps,
     auth::{self, User},
-    db, deploy, deploy_api, deployer, disk,
+    connections, db, deploy, deploy_api, deployer, disk,
     live::{self, Viewer},
-    monitor, notify, projects, projects_api, users, App, Shared, VERSION,
+    mcp, monitor, notify, projects, projects_api, proposals, users, App, Shared, VERSION,
 };
 use axum::{
     body::to_bytes,
@@ -15,7 +15,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, patch, post, put},
+    routing::{delete, get, patch, post, put},
     Extension, Json, Router,
 };
 use futures_util::stream::{self, Stream};
@@ -105,6 +105,23 @@ impl<T: DeserializeOwned> FromRequest<Shared> for Body<T> {
     }
 }
 
+/// False when a page of another site asks. Programs send no Origin.
+pub fn same_origin(app: &App, headers: &HeaderMap) -> bool {
+    if !headers.contains_key(header::ORIGIN) {
+        return true;
+    }
+    let text = |name: HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+    let origin = text(header::ORIGIN).unwrap_or_default();
+    let public = app.config.public_url.as_str();
+    if public.is_empty() {
+        let host = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"));
+        return host.is_some() && host == text(header::HOST);
+    }
+    // Browsers leave the default port out.
+    let port = if public.starts_with("https://") { ":443" } else { ":80" };
+    origin == public.strip_suffix(port).unwrap_or(public)
+}
+
 /// A foreign page cannot send JSON or a custom header without a preflight, which the hub never answers.
 async fn csrf(State(app): State<Shared>, req: Request, next: Next) -> Response {
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
@@ -115,20 +132,8 @@ async fn csrf(State(app): State<Shared>, req: Request, next: Next) -> Response {
         if !json && !h.contains_key("x-temuku") {
             return ApiError::new(StatusCode::FORBIDDEN, "csrf", "Send Content-Type: application/json or an X-Temuku header.").into_response();
         }
-        if h.contains_key(header::ORIGIN) {
-            let origin = text(header::ORIGIN).unwrap_or_default();
-            let public = app.config.public_url.as_str();
-            let same = if public.is_empty() {
-                let host = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"));
-                host.is_some() && host == text(header::HOST)
-            } else {
-                // Browsers leave the default port out.
-                let port = if public.starts_with("https://") { ":443" } else { ":80" };
-                origin == public.strip_suffix(port).unwrap_or(public)
-            };
-            if !same {
-                return ApiError::new(StatusCode::FORBIDDEN, "wrong_origin", "Open Temuku at the address in TEMUKU_PUBLIC_URL.").into_response();
-            }
+        if !same_origin(&app, h) {
+            return ApiError::new(StatusCode::FORBIDDEN, "wrong_origin", "Open Temuku at the address in TEMUKU_PUBLIC_URL.").into_response();
         }
     }
     let mut res = next.run(req).await;
@@ -175,6 +180,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/deploy/apps/{app}", get(deploy_api::get))
         .route("/api/deploy/apps/{app}/deploys", get(deploy_api::deploys))
         .route("/api/alerts", get(alert_log))
+        .route("/api/connections", get(connections::list).post(connections::create))
+        .route("/api/connections/{id}", delete(connections::delete))
         .route("/api/events", get(events));
     let admins = Router::new()
         .route("/api/servers", post(create_server))
@@ -201,6 +208,10 @@ pub fn router(app: Shared) -> Router {
         .route("/api/deploy/apps/{app}/action", post(deploy_api::action))
         .route("/api/deploy/apps/{app}/token", post(deploy_api::set_token).delete(deploy_api::delete_token))
         .route("/api/deploy/apps/{app}/logs", get(deployer::logs))
+        .route("/api/proposals", get(proposals::list))
+        .route("/api/proposals/{id}", get(proposals::get))
+        .route("/api/proposals/{id}/approve", post(proposals::approve))
+        .route("/api/proposals/{id}/reject", post(proposals::reject))
         .route("/api/mute", post(mute_all))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/test-telegram", post(test_telegram))
@@ -227,6 +238,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/deployer/live", get(deployer::connect))
         .route("/api/ci/deploy", post(deploy_api::ci_deploy))
         .route("/api/ci/deploy/{deploy}", get(deploy_api::ci_wait))
+        .route("/mcp", post(mcp::serve))
         .route("/healthz", get(|| async { "ok" }))
         .route("/install.sh", get(|| async { script(include_str!(concat!(env!("OUT_DIR"), "/agent.sh"))) }))
         .route("/install-deployer.sh", get(|| async { script(include_str!(concat!(env!("OUT_DIR"), "/deployer.sh"))) }))
@@ -610,7 +622,7 @@ async fn alert_log(
         if let Some(id) = server {
             monitor::server_for(&conn, user, id)?;
         }
-        Ok(Json(alerts::page(&conn, user.viewer(), server, q.before, q.limit.unwrap_or(50).clamp(1, 200))?))
+        Ok(Json(alerts::page(&conn, user.viewer(), server, false, q.before, q.limit.unwrap_or(50).clamp(1, 200))?))
     })
     .await
 }
@@ -810,6 +822,8 @@ async fn events(
                 Ok(live::Event::Live { id, brief, full }) if allowed(id) => queue.push_back(("live", if chosen == Some(id) { full } else { brief })),
                 Ok(live::Event::Deploy { id, json }) if allowed(id) => queue.push_back(("deploy", json)),
                 Ok(live::Event::Project { id, json }) if allowed(id) => queue.push_back(("project", json)),
+                // Only an admin has no limits.
+                Ok(live::Event::Proposal { json }) if scope.is_none() => queue.push_back(("proposal", json)),
                 Ok(_) => {}
                 // A slow browser missed updates: send the current state of every server and app instead.
                 Err(RecvError::Lagged(_)) => {
@@ -820,6 +834,10 @@ async fn events(
                     queue.extend(apps.into_iter().map(|json| ("deploy", json.into())));
                     let projects = app.blocking(move |app| Ok(projects::events(&app.conn(), user.viewer())?)).await.ok()?;
                     queue.extend(projects.into_iter().map(|json| ("project", json.into())));
+                    if scope.is_none() {
+                        let proposal = app.blocking(move |app| Ok(proposals::latest(&app.conn())?)).await.ok()?;
+                        queue.extend(proposal.map(|json| ("proposal", json.into())));
+                    }
                 }
                 Err(RecvError::Closed) => return None,
             },

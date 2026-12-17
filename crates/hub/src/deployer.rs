@@ -261,7 +261,8 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
                             return;
                         }
                     }
-                    None => return,
+                    // Closed together with `ended`, which knows why.
+                    None => {}
                 }
                 continue;
             }
@@ -368,6 +369,13 @@ pub struct Window {
     tell: mpsc::Sender<Tell>,
 }
 
+impl Window {
+    /// None when the deployer is gone.
+    pub async fn next(&mut self) -> Option<Lines> {
+        self.lines.recv().await
+    }
+}
+
 impl Drop for Window {
     fn drop(&mut self) {
         self.lines.close();
@@ -400,7 +408,7 @@ pub async fn logs(
     let next = async move || loop {
         let open = window.as_mut()?;
         tokio::select! {
-            lines = open.lines.recv() => {
+            lines = open.next() => {
                 let end = match lines {
                     Some(Lines::More(lines)) => {
                         let json = serde_json::to_string(&lines).ok()?;

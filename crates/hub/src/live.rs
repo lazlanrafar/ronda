@@ -43,6 +43,8 @@ pub enum Event {
     Deploy { id: i64, json: Arc<str> },
     /// Says which project of the server `id` has to be read again.
     Project { id: i64, json: Arc<str> },
+    /// How many proposals of agents wait. For admins only.
+    Proposal { json: Arc<str> },
 }
 
 #[derive(Serialize)]
