@@ -728,7 +728,7 @@ fn fingerprint(spec: &Spec) -> u64 {
 
 /// Nobody else on the shared network may already answer to the name of the app, or requests of others would end up here.
 fn name_free(cfg: &Config, app: &str) -> Result<(), String> {
-    for c in docker::list().map_err(text)?.iter().filter(|c| c.label(docker::MANAGED).is_none()) {
+    for c in docker::list().map_err(text)?.iter().filter(|c| !c.made_by_us()) {
         let Some(full) = docker::inspect(&c.id).map_err(text)? else { continue };
         let names = full.network_settings.networks.and_then(|mut n| n.remove(&cfg.network)).and_then(|n| n.names).unwrap_or_default();
         if names.iter().any(|n| n == app) || c.name() == app {

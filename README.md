@@ -127,7 +127,9 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 
 ## Security
 
-- The hub cannot run anything on your servers. Agents open a WebSocket to it for the live numbers, and the only words they accept there are "fast" and "normal". On anything else they hang up. The install command does trust the hub, because it downloads the agent from it.
+- A server without the deployer runs nothing for the hub. Agents open a WebSocket to it for the live numbers, and the only words they accept there are "fast" and "normal". On anything else they hang up. The install command does trust the hub, because it downloads the program from it.
+- With the deployer, whoever controls the hub or an admin account can run code in containers on that server: the list of images limits which image starts, not what its env values and files make it do. The containers get no access to the server itself. So protect the hub like the servers behind it, and turn on two-step login for every admin.
+- A deploy token for GitHub Actions can deploy every tag of its one image, also an old one, at most 10 a minute.
 - The agent runs as root, because Docker access and folder sizes need it. Its systemd unit blocks direct writes to the file system, but access to the Docker socket still equals root. The agent only sends read requests to it.
 - Each server has its own token, which you can rotate. Processes are reported by name, never with arguments.
 - Passwords are stored as argon2id hashes, and session, invitation and agent tokens as SHA-256 hashes.

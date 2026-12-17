@@ -21,7 +21,8 @@ const MAX_RUN: i64 = 30 * 60;
 /// Good deploys of an app that can be rolled back to, and the rows of its history.
 const KEPT_SPECS: i64 = 20;
 const KEPT_DEPLOYS: i64 = 200;
-const KEPT_ACTIVITY: i64 = 1000;
+/// Of each person and app, so that nobody can push out what another one did.
+const KEPT_ACTIVITY: i64 = 500;
 pub const MAX_APPS: usize = 100;
 /// Of a deploy as JSON, below the largest message to the deployer.
 const MAX_SPEC: usize = 1000 * 1024;
@@ -522,6 +523,7 @@ fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, by: &
     if let Some(stored) = stored {
         store(app, conn, id, stored)?;
     }
+    forget(conn, row.id)?;
     Ok(id)
 }
 
@@ -909,9 +911,10 @@ pub fn actor(conn: &Connection, user: User) -> rusqlite::Result<String> {
 pub fn note(conn: &Connection, server: i64, app: Option<&str>, by: &str, what: &str, now: i64) -> rusqlite::Result<()> {
     conn.prepare_cached("INSERT INTO deploy_activity (server_id, at, by, app, what) VALUES (?, ?, ?, ?, ?)")?.execute(params![server, now, by, app, clip(what.into())])?;
     conn.prepare_cached(
-        "DELETE FROM deploy_activity WHERE server_id = ?1 AND id <= (SELECT id FROM deploy_activity WHERE server_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+        "DELETE FROM deploy_activity WHERE server_id = ?1 AND by = ?2 AND app IS ?3
+           AND id <= (SELECT id FROM deploy_activity WHERE server_id = ?1 AND by = ?2 AND app IS ?3 ORDER BY id DESC LIMIT 1 OFFSET ?4)",
     )?
-    .execute([server, KEPT_ACTIVITY])?;
+    .execute(params![server, by, app, KEPT_ACTIVITY])?;
     Ok(())
 }
 

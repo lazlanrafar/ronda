@@ -20,6 +20,7 @@
   let error = $state('')
   let dialog = $state<'install' | 'new' | 'remove' | null>(null)
   let command = $state('')
+  let images = $state('')
   const deployer = $derived(view?.deployer)
   const projects = $derived((store.projects ?? []).filter((p) => p.server_id === id).sort((a, b) => a.name.localeCompare(b.name)))
   // No event tells about the deployer itself, so it is asked for.
@@ -44,7 +45,8 @@
   })
 
   async function install() {
-    command = (await api<{ install_command: string }>('POST', `${path}/deployer`)).install_command
+    const list = images.split(/[\s,]+/).filter(Boolean).join(',')
+    command = (await api<{ install_command: string }>('POST', `${path}/deployer`)).install_command + (list && ` --images '${list}'`)
     load()
     loadProjects()
   }
@@ -129,6 +131,11 @@
     {:else}
       <Form run={install} action="Create install command">
         <p>It installs or updates the deployer on this server, as root. Apps that run are not touched.</p>
+        <label class="grid gap-1">
+          <span>Images it may run{deployer?.last_seen ? ' (empty keeps the list)' : ''}</span>
+          <input class="input" bind:value={images} required={!deployer?.last_seen} pattern="[a-z0-9:\/.,*_\-\s]+" placeholder="ghcr.io/acme/*" autocapitalize="off" spellcheck="false" />
+          <span class="text-muted-ink">Separate several with commas. <code>/*</code> allows everything of one owner. The list is kept on the server, and only there can it be changed.</span>
+        </label>
         {#if deployer}<p>The old token stops working at once. The deployer stays offline until you run the new command.</p>{/if}
       </Form>
     {/if}

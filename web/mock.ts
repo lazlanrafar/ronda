@@ -199,7 +199,7 @@ function usersRoute(req: Request, url: URL, body: any): Response | null {
   return Response.json(u)
 }
 
-const enrolled = (server: ServerSummary) => ({ server, install_command: `curl -fsSL https://temuku.example.com/install.sh | sudo TEMUKU_HUB=https://temuku.example.com TEMUKU_TOKEN=tmk_mock_${server.id} sh` })
+const enrolled = (server: ServerSummary) => ({ server, install_command: `(echo temuku_token=tmk_mock_${server.id}; curl -fsSL https://temuku.example.com/install.sh) | sudo sh -s -- --hub https://temuku.example.com` })
 
 async function apiRoute(req: Request, url: URL): Promise<Response> {
   const key = `${req.method} ${url.pathname.slice(4)}`

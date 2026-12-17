@@ -1,6 +1,6 @@
 #!/bin/sh
 # Temuku deployer installer. Run it again to update; it keeps the saved settings.
-#   curl -fsSL https://HUB/install-deployer.sh | sudo sh -s -- --hub https://HUB --token tmr_... --images ghcr.io/acme/*
+#   (echo temuku_token=tmr_...; curl -fsSL https://HUB/install-deployer.sh) | sudo sh -s -- --hub https://HUB --images ghcr.io/acme/*
 #   ... | sudo sh -s -- --uninstall
 # It can start containers on this server, so it has the power of root here. --images limits what it starts.
 set -eu
@@ -100,7 +100,7 @@ start_traefik() {
 }
 
 main() {
-  hub='' token='' images='' routes='' network='' entrypoints='' resolver='' wildcard='' uninstall='' allow_http=''
+  hub='' token=${temuku_token:-} images='' routes='' network='' entrypoints='' resolver='' wildcard='' uninstall='' allow_http=''
   while [ $# -gt 0 ]; do
     case "$1" in
       --allow-http) allow_http=1; shift; continue ;;
@@ -153,7 +153,7 @@ main() {
   [ -n "$wildcard" ] || wildcard=$(saved WILDCARD_RESOLVER)
   proxy=$(saved PROXY)
 
-  if [ -z "$hub" ] || [ -z "$token" ]; then die "--hub and --token are required"; fi
+  if [ -z "$hub" ] || [ -z "$token" ]; then die "the address or the token is missing. Copy the whole command from the hub"; fi
   [ -n "$images" ] || die "--images is required: what may run here, like ghcr.io/acme/shop or ghcr.io/acme/* for everything of one owner"
   case "$token" in *[!A-Za-z0-9_-]*) die "the token has unexpected characters" ;; esac
   case "$images" in *[!a-z0-9:/.,*_-]*) die "--images has unexpected characters. Separate images with commas, without spaces" ;; esac

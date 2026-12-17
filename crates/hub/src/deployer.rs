@@ -44,9 +44,9 @@ const TAIL: u32 = 500;
 /// Of one log message. With the 16 messages that may wait for a browser this bounds the memory of a stream.
 const MAX_LOG: usize = 64 * 1024;
 
-/// Dropping it ends the connection.
+/// Dropping it ends the connection. `replaced` says that another one took its place.
 pub struct Link {
-    _end: oneshot::Sender<()>,
+    replaced: oneshot::Sender<()>,
     tell: mpsc::Sender<Tell>,
 }
 
@@ -124,8 +124,10 @@ async fn greet(app: &Shared, hash: [u8; 32], server: i64, ws: &mut WebSocket, te
     let (keep, mut ended) = oneshot::channel();
     let (tell, mut told) = mpsc::channel(16);
     if same {
-        // Dropping the link that was there ends the server's previous connection.
-        lock(&app.deployers).insert(server, Link { _end: keep, tell });
+        let old = lock(&app.deployers).insert(server, Link { replaced: keep, tell });
+        if let Some(old) = old {
+            let _ = old.replaced.send(());
+        }
     }
     // After disconnect() can find this connection: the token may have just been revoked.
     let known = app.blocking(move |app| {
@@ -176,6 +178,34 @@ struct Tail {
     dropped: usize,
 }
 
+/// A deployer that connects again after a broken network has left its old connection. Only a second program still answers there.
+async fn answers(ws: &mut WebSocket) -> bool {
+    const WORD: &[u8] = b"still there?";
+    let asked = async {
+        ws.send(Message::Ping(WORD.into())).await.ok()?;
+        loop {
+            if matches!(ws.recv().await?.ok()?, Message::Pong(word) if word == WORD) {
+                return Some(());
+            }
+        }
+    };
+    matches!(timeout(Duration::from_secs(5), asked).await, Ok(Some(())))
+}
+
+/// The token may be in the wrong hands, and whoever has it gets the env values of every deploy.
+fn two_deployers(app: &App, server: i64) -> Result<(), ApiError> {
+    const WHAT: &str = "Two programs use the token of this deployer at the same time. If you did not start a second one, make a new install command now and change the secrets of its apps.";
+    let mut conn = app.conn();
+    let tx = conn.transaction()?;
+    // They push each other out again and again.
+    let known = tx.prepare_cached("SELECT 1 FROM deploy_activity WHERE server_id = ? AND what = ? AND at > ?")?.exists(params![server, WHAT, app.now() - 3600])?;
+    if !known {
+        deploy::note(&tx, server, None, "Temuku", WHAT, app.now())?;
+        deploy::tell(&tx, server, None, "Temuku", WHAT, "deployer", app.now())?;
+    }
+    Ok(tx.commit()?)
+}
+
 /// Returns when the connection should end.
 async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut oneshot::Receiver<()>, told: &mut mpsc::Receiver<Tell>) {
     let mut stopping = app.stopping.subscribe();
@@ -204,7 +234,12 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
             }
         }
         let message = tokio::select! {
-            _ = &mut *ended => return,
+            end = &mut *ended => {
+                if end.is_ok() && answers(ws).await {
+                    let _ = app.blocking(move |app| two_deployers(app, server)).await;
+                }
+                return;
+            }
             _ = async { let _ = stopping.wait_for(|s| *s).await; } => return,
             _ = ping.tick() => {
                 if heard.elapsed() > SILENCE || !matches!(timeout(SEND, ws.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) {

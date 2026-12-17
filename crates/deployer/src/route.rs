@@ -40,6 +40,17 @@ pub fn proof_path(job: i64) -> String {
     format!("/.well-known/temuku/{job}")
 }
 
+/// Closes `path` and what is below it. Traefik passes `%2F` on as it is, while many apps read it as a slash, and some
+/// servers drop `;x` or read a backslash as a slash. So in a path with one of those, the last part is refused anywhere.
+fn blocked(path: &str) -> String {
+    // Traefik decodes %5C before it compares, but not %2F.
+    const SEP: &str = r"(/|\\|%2f|%5c)";
+    const END: &str = r"([/;\\]|%2f|%5c|$)";
+    let parts: Vec<_> = path.split('/').filter(|p| !p.is_empty()).map(|p| p.replace('.', "\\.")).collect();
+    let (all, last) = (parts.join(&format!("{SEP}+")), parts.last().cloned().unwrap_or_default());
+    format!(r"PathRegexp(`(?i)^/{all}{END}`) || (PathRegexp(`(?i)(;|\\|%2f|%5c)`) && PathRegexp(`(?i)([/;\\]|%2f|%5c){last}{END}`))")
+}
+
 /// The server is a name on the shared network, never an address: Docker hands addresses out again.
 pub fn render(cfg: &Config, app: &str, job: i64, single: bool, port: u16, spec: &Spec, reached: &[String]) -> String {
     let (plain, main) = match &cfg.entrypoints[..] {
@@ -64,7 +75,7 @@ pub fn render(cfg: &Config, app: &str, job: i64, single: bool, port: u16, spec: 
     };
     let service = format!("temuku-{app}");
     let (retry, https) = (format!("{service}-retry"), format!("{service}-https"));
-    let mut hosts = vec![];
+    let (mut exact, mut wild) = (vec![], vec![]);
     for (i, domain) in spec.domains.iter().enumerate() {
         // A wildcard comes last: its longer rule would else win over the exact name of another app.
         let (rule, priority, cert) = match domain.strip_prefix("*.") {
@@ -80,12 +91,14 @@ pub fn render(cfg: &Config, app: &str, job: i64, single: bool, port: u16, spec: 
         if let Some(plain) = plain {
             add(format!("{i}-http"), &rule, plain, "noop@internal", priority, Some(&https), None);
         }
-        hosts.push(rule);
+        if priority == 0 { exact.push(rule) } else { wild.push(rule) }
     }
-    let hosts = hosts.join(" || ");
-    if !spec.blocked_paths.is_empty() {
-        let paths: Vec<_> = spec.blocked_paths.iter().map(|p| p.trim_end_matches('/')).map(|p| format!("Path(`{p}`) || PathPrefix(`{p}/`)")).collect();
-        add("blocked".into(), &format!("({hosts}) && ({})", paths.join(" || ")), main, "noop@internal", 100_000, None, tls.then(|| json!({})));
+    let paths = spec.blocked_paths.iter().map(|p| blocked(p)).collect::<Vec<_>>().join(" || ");
+    // Just above the route of the wildcard, so that it closes nothing on a name that another app has.
+    for (name, hosts, priority) in [("blocked", exact, 100_000), ("blocked-wild", wild, 6)] {
+        if !paths.is_empty() && !hosts.is_empty() {
+            add(name.into(), &format!("({}) && ({paths})", hosts.join(" || ")), main, "noop@internal", priority, None, tls.then(|| json!({})));
+        }
     }
     let proof = format!("Host(`{}`) && Path(`{}`)", proof_host(&spec.domains[0]), proof_path(job));
     add("proof".into(), &proof, main, "noop@internal", 1_000_000, None, tls.then(|| json!({})));
@@ -228,7 +241,11 @@ mod tests {
         assert_eq!(r["temuku-shop-2"]["tls"]["certResolver"], "dns");
         assert_eq!(r["temuku-shop-0-http"]["entryPoints"], json!(["http"]));
         assert_eq!(r["temuku-shop-proof"]["rule"], "Host(`a.test`) && Path(`/.well-known/temuku/12`)");
-        assert!(r["temuku-shop-blocked"]["rule"].as_str().unwrap().ends_with("&& (Path(`/internal`) || PathPrefix(`/internal/`))"));
+        let rule = |name: &str| r[name]["rule"].as_str().unwrap().to_string();
+        assert!(rule("temuku-shop-blocked").starts_with("(Host(`a.test`) || Host(`b.test`)) && (PathRegexp(`(?i)^/internal("));
+        assert!(rule("temuku-shop-blocked-wild").starts_with("(HostRegexp(") && !rule("temuku-shop-blocked-wild").contains("a.test"));
+        assert_eq!((&r["temuku-shop-2"]["priority"], &r["temuku-shop-blocked-wild"]["priority"]), (&json!(5), &json!(6)));
+        assert!(blocked("/v1.0/in").starts_with(r"PathRegexp(`(?i)^/v1\.0(/|\\|%2f|%5c)+in([/;\\]|"));
 
         let one = config(&[("TEMUKU_ENTRYPOINTS", "web"), ("TEMUKU_PROXY", "http://127.0.0.1:80")]).unwrap();
         let v: Value = serde_json::from_str(&render(&one, "shop", 1, true, 80, &spec(&["a.test"]), &[])).unwrap();

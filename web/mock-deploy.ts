@@ -358,7 +358,7 @@ export function deployMock(hooks: Hooks) {
           deployers.set(server, { connected: true, version: '0.6.0', outdated: false, last_seen: now(), images: ['ghcr.io/acme/*'] })
           for (const a of apps) if (a.server_id === server && a.status === 'unknown') (a.status = 'running'), changed(a)
         }, 9000)
-        return Response.json({ install_command: `curl -fsSL https://temuku.example.com/install-deployer.sh | sudo TEMUKU_HUB=https://temuku.example.com TEMUKU_TOKEN=tmr_mock_${server} sh` })
+        return Response.json({ install_command: `(echo temuku_token=tmr_mock_${server}; curl -fsSL https://temuku.example.com/install-deployer.sh) | sudo sh -s -- --hub https://temuku.example.com` })
       }
       const found = deployers.get(server) ?? null
       if (found?.connected) found.last_seen = now()

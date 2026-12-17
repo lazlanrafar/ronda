@@ -20,6 +20,7 @@ use temuku_proto::deploy::DEPLOY_PROTOCOL;
 use tokio::time::Instant;
 
 const CI: &str = "GitHub Actions";
+const CI_A_MINUTE: i64 = 10;
 /// Below the 60 seconds after which proxies usually give up.
 const MAX_HOLD: u64 = 50;
 
@@ -504,6 +505,10 @@ pub fn order_by_token(app: &App, hash: &[u8; 32], tag: &str) -> Result<Deploy, A
     let loaded = projects::load(app, &tx, row.project_id)?;
     let (job, new) = deploy::ask_deploy(app, &tx, &row, &loaded, tag, CI, true)?;
     if new {
+        let asked = "SELECT count(*) FROM deploys WHERE app_id = ? AND by = ? AND created_at > ?";
+        if tx.prepare_cached(asked)?.query_row(params![row.id, CI, app.now() - 60], |r| r.get::<_, i64>(0))? > CI_A_MINUTE {
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_deploys", "More than 10 deploys of this app in one minute. Try again in a minute."));
+        }
         deploy::note(&tx, row.server_id, Some(&row.title()), CI, &format!("deploy of {tag} asked"), app.now())?;
     }
     tx.execute("UPDATE deploy_apps SET token_last_used = ? WHERE id = ?", params![app.now(), row.id])?;

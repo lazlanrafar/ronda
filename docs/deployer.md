@@ -6,10 +6,10 @@
 
 1. The hub never sends a command, a Docker option or a Compose file. It sends typed fields, and the deployer checks each one again with `temuku_proto::deploy::check`.
 2. No shell and no docker command anywhere in the deployer. It calls the Docker API on its socket.
-3. What may run is decided on the server: `TEMUKU_IMAGES` in `/etc/temuku/deployer.env`. The hub reads the list, it cannot change it. An empty list refuses everything.
+3. Which images may run is decided on the server: `TEMUKU_IMAGES` in `/etc/temuku/deployer.env`. The hub reads the list, it cannot change it. An empty list refuses everything. The list limits images, not code: env values and files come from the hub and can change what an image does, inside its container.
 4. The running version is never touched before the new image is on the disk and its digest is known.
 5. "Unknown" never means "remove". When Docker or Traefik cannot be asked, nothing is stopped or deleted.
-6. Only containers, volumes, images and route files that the deployer made and labelled are ever changed.
+6. Only containers, volumes, images and route files that the deployer made are ever changed. For a container, label and name must both fit, because an image can carry any label.
 7. A deploy belongs to the deployer. Losing the hub in the middle does not change how it ends.
 8. The result is stored before anything else happens with it. A failing message or cleanup never turns a good deploy into a failed one.
 9. Env values, files, tokens and registry logins never reach a log, an error, a message or a read of the API.
@@ -65,11 +65,13 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 - Retry of failed connections, 3 attempts. For apps that stop first 30 attempts over about 20 seconds, which turns the gap into waiting, and no connection to the container is reused, because Traefik does not retry on those. A longer gap still loses requests.
 - http redirects to https. The certificate resolver is set only when the proof of the domain was once seen through its public name (which also works behind a proxy like Cloudflare), so that a missing DNS record does not use up the limit of Let's Encrypt.
 - A domain that another container or file already serves is refused, with its name.
+- Closed paths answer 418, in any case of letters. Traefik passes `%2F` on while many apps read it as a slash, so a path with `%2F`, `%5C` or `;` is refused as soon as it also holds the last part of a closed path. Closed paths are a second lock: an app must still check who may use its internal pages.
+- On a wildcard domain they rank just above the wildcard's own route, so they close nothing on an exact name of another app.
 - A broken file of somebody else blocks every change in Traefik. Traefik does not say which one, so when a switch is not confirmed the message names the files of others that changed last.
 
 ## Connection
 
-`GET /api/deployer/live`, a WebSocket with `Authorization: Bearer tmr_...`, opened by the deployer over TLS. Refused with an `Origin` header. One per server: a new one ends the old one, and so does a new token. Pings every 20 s, silence of 60 s ends it, retry from 2 s to 60 s with spread.
+`GET /api/deployer/live`, a WebSocket with `Authorization: Bearer tmr_...`, opened by the deployer over TLS. Refused with an `Origin` header. One per server: a new one ends the old one, and so does a new token. If the old one still answers a ping, two programs use the token: that goes into the history and out as a message, at most once an hour. Pings every 20 s, silence of 60 s ends it, retry from 2 s to 60 s with spread.
 
 - First message `hello`. Another protocol number: the hub answers by closing, and shows that the deployer needs an update.
 - `run` with a job id that is finished returns the stored result. One that runs goes on.
@@ -99,11 +101,13 @@ Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to the
 | `POST /api/deploy/apps/{id}/token` (admin) | `{days}`, 1 to 365 | `{token, expires_at}`, shown once, the old one stops |
 | `DELETE /api/deploy/apps/{id}/token` (admin) | | 204 |
 | `GET /api/deploy/apps/{id}/logs` (admin) | | SSE: `log` with `string[]`, `end` with a reason |
-| `POST /api/ci/deploy` (`Bearer tmd_...`) | `{tag}` | 202 `CiDeploy`. The same tag while it waits or runs returns that deploy |
+| `POST /api/ci/deploy` (`Bearer tmd_...`) | `{tag}` | 202 `CiDeploy`; 429 `too_many_deploys` after 10 new ones in a minute. The same tag while it waits or runs returns that deploy |
 | `GET /api/ci/deploy/{id}?wait=50` (`Bearer tmd_...`) | | `CiDeploy`, as soon as it is finished or after `wait` seconds |
 | `GET /install-deployer.sh`, `GET /download/temuku-deployer-linux-{amd64,arm64}[.sha256]` | | as for the agent |
 
 The event stream gets `deploy` with `{server_id, app: DeployApp}` (`config` null) on every change, only for those who see the server.
+
+The history keeps the last 500 entries of each person and app, so nobody can push out what another one did.
 
 A deploy token belongs to one app, can only deploy it and read its own deploys, is stored as a hash, expires, and shows when it was last used. Telegram and the webhook get one message per finished deploy and per change of env, files, domains, token or deployer, with the user or `GitHub Actions` (event `deploy`). Never a value.
 

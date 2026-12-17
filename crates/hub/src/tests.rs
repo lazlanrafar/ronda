@@ -91,8 +91,8 @@ impl Hub {
     async fn enroll(&self) -> (String, String) {
         let e = self.json("POST", "/api/servers", json!({ "name": "web-1; rm -rf /" })).await;
         let command = e["install_command"].as_str().unwrap();
-        let token = command.rsplit(' ').next().unwrap();
-        assert_eq!(command, format!("curl -fsSL https://temuku.test/install.sh | sudo sh -s -- --hub https://temuku.test --token {token}"));
+        let token = &token_in(command);
+        assert_eq!(command, format!("(echo temuku_token={token}; curl -fsSL https://temuku.test/install.sh) | sudo sh -s -- --hub https://temuku.test"));
         assert_eq!(e["server"]["status"], "pending");
         (e["server"]["id"].as_str().unwrap().into(), token.into())
     }
@@ -198,6 +198,11 @@ fn sample(cpu: f32, mem: u64, disk: u64) -> Report {
 
 fn pack(report: &Report) -> Vec<u8> {
     gzip(&serde_json::to_vec(report).unwrap())
+}
+
+/// The token in an install command.
+fn token_in(command: &str) -> String {
+    command.split_once("temuku_token=").unwrap().1.split_once(';').unwrap().0.into()
 }
 
 #[tokio::test]
@@ -336,7 +341,7 @@ async fn reports_and_history() {
 
     let rotated = hub.json("POST", &format!("/api/servers/{id}/rotate"), Value::Null).await;
     assert_eq!(hub.report(&token, pack(&r)).await.status(), 401, "revoked");
-    let token = rotated["install_command"].as_str().unwrap().rsplit(' ').next().unwrap().to_owned();
+    let token = token_in(rotated["install_command"].as_str().unwrap());
     assert_eq!(hub.report(&token, pack(&r)).await.status(), 204);
     assert_eq!(hub.call("DELETE", &format!("/api/servers/{id}"), Value::Null).await.status(), 204);
     assert_eq!(hub.report(&token, pack(&r)).await.status(), 401);
@@ -1059,7 +1064,7 @@ async fn live_channel_ends_with_its_token() {
     assert_eq!(heard(&mut second), None, "rotated");
     assert_eq!(dial(addr, "/api/agent/live", &[("authorization", format!("Bearer {token}"))]).err(), Some(401));
 
-    let mut third = agent(addr, command.rsplit(' ').next().unwrap());
+    let mut third = agent(addr, &token_in(&command));
     let (_, neighbour) = hub.enroll().await;
     let mut neighbour = agent(addr, &neighbour);
     assert_eq!(hub.call("DELETE", &format!("/api/servers/{id}"), Value::Null).await.status(), 204);

@@ -346,7 +346,8 @@ fn enroll_command(app: &App) -> Result<(String, String), ApiError> {
 pub fn install_command(app: &App, script: &str, prefix: &str) -> Result<(String, String), ApiError> {
     let url = app.public_url()?;
     let token = format!("{prefix}_{}", auth::random_hex(32));
-    let command = format!("curl -fsSL {url}/{script} | sudo sh -s -- --hub {url} --token {token}");
+    // Through the pipe, because every user of the server can read the arguments of a program.
+    let command = format!("(echo temuku_token={token}; curl -fsSL {url}/{script}) | sudo sh -s -- --hub {url}");
     Ok((token, command))
 }
 

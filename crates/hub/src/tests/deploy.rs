@@ -12,8 +12,8 @@ pub async fn server(hub: &Hub) -> (String, String) {
     let (id, _) = hub.enroll().await;
     let install = hub.json("POST", &format!("/api/servers/{id}/deployer"), Value::Null).await;
     let command = install["install_command"].as_str().unwrap();
-    let token = command.rsplit(' ').next().unwrap().to_owned();
-    assert_eq!(command, format!("curl -fsSL https://temuku.test/install-deployer.sh | sudo sh -s -- --hub https://temuku.test --token {token}"));
+    let token = token_in(command);
+    assert_eq!(command, format!("(echo temuku_token={token}; curl -fsSL https://temuku.test/install-deployer.sh) | sudo sh -s -- --hub https://temuku.test"));
     assert!(token.starts_with("tmr_"));
     (id, token)
 }
@@ -332,7 +332,7 @@ async fn only_the_right_token_opens_a_door() {
     let addr = listen(&hub).await;
     let (id, agent_token) = hub.enroll().await;
     let install = hub.json("POST", &format!("/api/servers/{id}/deployer"), Value::Null).await;
-    let token = install["install_command"].as_str().unwrap().rsplit(' ').next().unwrap().to_owned();
+    let token = token_in(install["install_command"].as_str().unwrap());
     let shop = app_on(&hub, &id, "shop").await;
     let deploy_token = token_of(&hub, &shop).await;
 
@@ -395,8 +395,7 @@ async fn a_connection_ends_with_its_token() {
     assert!(connected().await);
     let install = hub.json("POST", &format!("/api/servers/{id}/deployer"), Value::Null).await;
     assert_eq!(heard(&mut second), None, "a new token ends the old connection");
-    let token = install["install_command"].as_str().unwrap().rsplit(' ').next().unwrap();
-    let mut third = connect(addr, token);
+    let mut third = connect(addr, &token_in(install["install_command"].as_str().unwrap()));
     wait(true).await;
     let app = app_on(&hub, &id, "shop").await;
     let path = format!("/api/servers/{id}/deployer");
@@ -915,6 +914,56 @@ async fn who_changed_what() {
     assert_eq!(older.as_array().unwrap().len(), 3);
     // A setting is no message, and neither is a deploy that only waits.
     assert_eq!(hub.messages().len(), 4, "{:?}", hub.messages());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_programs_with_one_token_are_reported() {
+    let hub = Hub::ready().await;
+    hub.telegram();
+    let addr = listen(&hub).await;
+    let (_, token) = server(&hub).await;
+    let seen = || count(&hub, "SELECT count(*) FROM deploy_activity WHERE what LIKE 'Two programs%'");
+    // It connects again and does not answer on the old connection any more.
+    let left = connect(addr, &token);
+    let mut first = connect(addr, &token);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(seen(), 0);
+    for _ in 0..2 {
+        let second = connect(addr, &token);
+        assert_eq!(heard(&mut first), None);
+        first = second;
+    }
+    for _ in 0..200 {
+        if seen() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(seen(), 1, "once, although they go on");
+    assert_eq!(hub.messages().iter().filter(|m| m.to_string().contains("Two programs")).count(), 1);
+    drop(left);
+}
+
+#[tokio::test]
+async fn a_deploy_token_hides_nothing() {
+    let hub = Hub::ready().await;
+    let (server, _) = server(&hub).await;
+    let id = app_on(&hub, &server, "shop").await;
+    let token = token_of(&hub, &id).await;
+    let tag = async |n: i64| ci(&hub, "POST", "/api/ci/deploy", &token, json!({ "tag": format!("v{n}") })).await.status().as_u16();
+    for n in 0..10 {
+        assert_eq!(tag(n).await, 202);
+    }
+    assert_eq!((tag(9).await, tag(11).await), (202, 429), "the same tag is no new deploy");
+    for n in 0..60 {
+        hub.app.conn().execute("UPDATE deploys SET created_at = created_at - 61", []).unwrap();
+        for m in 0..10 {
+            assert_eq!(tag(100 + 10 * n + m).await, 202);
+        }
+    }
+    assert_eq!(count(&hub, "SELECT count(*) FROM deploy_activity WHERE by = 'GitHub Actions'"), 500);
+    assert_eq!(count(&hub, "SELECT count(*) FROM deploy_activity WHERE by = 'admin'"), 4, "what people did stays");
+    assert!(count(&hub, "SELECT count(*) FROM deploys") <= 201);
 }
 
 #[tokio::test]

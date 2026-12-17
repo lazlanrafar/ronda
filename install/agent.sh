@@ -1,6 +1,6 @@
 #!/bin/sh
 # Temuku agent installer. Run it again to update; it keeps the saved hub and token.
-#   curl -fsSL https://HUB/install.sh | sudo sh -s -- --hub https://HUB --token tmk_...
+#   (echo temuku_token=tmk_...; curl -fsSL https://HUB/install.sh) | sudo sh -s -- --hub https://HUB
 #   ... | sudo sh -s -- --uninstall
 set -eu
 umask 077
@@ -22,7 +22,7 @@ remove_old() {
 die() { echo "temuku: $*" >&2; exit 1; }
 
 main() {
-  hub='' token='' uninstall='' allow_http=''
+  hub='' token=${temuku_token:-} uninstall='' allow_http=''
   while [ $# -gt 0 ]; do
     case "$1" in
       --hub) [ $# -ge 2 ] || die "--hub needs a value"; hub=${2%/}; shift 2 ;;
@@ -53,7 +53,7 @@ main() {
     [ -n "$token" ] || token=$(sed -n 's/^[A-Z]*_TOKEN=//p' "$saved")
     [ -n "$allow_http" ] || allow_http=$(sed -n 's/^[A-Z]*_ALLOW_HTTP=//p' "$saved")
   fi
-  if [ -z "$hub" ] || [ -z "$token" ]; then die "--hub and --token are required"; fi
+  if [ -z "$hub" ] || [ -z "$token" ]; then die "the address or the token is missing. Copy the whole command from the hub"; fi
   case "$token" in *[!A-Za-z0-9_-]*) die "the token has unexpected characters" ;; esac
   case "$hub" in
     *[!A-Za-z0-9:/._-]*) die "the hub address has unexpected characters" ;;

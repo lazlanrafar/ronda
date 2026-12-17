@@ -409,7 +409,12 @@ fn main() {
     println!("     says: {} {:?}", r.message, r.warnings);
     assert!(r.warnings[0].contains("does not lead to this server"));
     assert_eq!(t.one("shop", "shop.test", &[201]), 201);
-    assert_eq!(web::get("127.0.0.1:443", true, "shop.test", "/internal/x", ms(3000)), Ok(418), "a blocked path");
+    for path in ["/internal", "/internal/x", "/INTERNAL/x", "//internal/x", "/%69nternal/x", "/internal%2Fx", "/internal%5cx", "/internal;a/x", "/x%2F..%2Finternal", "/x/..;/internal/y", "/%2Finternal"] {
+        assert_eq!(web::get("127.0.0.1:443", true, "shop.test", path, ms(3000)), Ok(418), "a blocked path: {path}");
+    }
+    for path in ["/internals", "/x/internal", "/a%2Fb/internals"] {
+        assert_eq!(web::get("127.0.0.1:443", true, "shop.test", path, ms(3000)), Ok(201), "an open path: {path}");
+    }
     assert!(matches!(web::get("127.0.0.1:80", false, "shop.test", "/", ms(3000)), Ok(301 | 308)), "http goes to https");
     let r = t.good("shop", t.spec("v1", "shop.test", 201));
     assert!(r.message.contains("already runs"), "{}", r.message);

@@ -318,6 +318,9 @@ impl Listed {
     pub fn label(&self, key: &str) -> Option<&str> {
         self.labels.as_ref()?.get(key).map(String::as_str)
     }
+    pub fn made_by_us(&self) -> bool {
+        self.label(MANAGED).is_some() && self.label(APP).is_some_and(|app| self.name().strip_prefix("temuku-").is_some_and(|n| n.strip_prefix(app).is_some_and(|n| n.starts_with('-'))))
+    }
     pub fn name(&self) -> &str {
         self.names.iter().flatten().next().map_or("", |n| n.trim_start_matches('/'))
     }
@@ -328,10 +331,11 @@ pub fn list() -> Result<Vec<Listed>> {
     get("/containers/json?all=1")
 }
 
-/// The containers that we made.
+/// The containers that we made. An image can carry our labels too, so the name has to fit as well.
 pub fn ours() -> Result<Vec<Listed>> {
     // {"label":["temuku.managed=true"]}
-    get("/containers/json?all=1&filters=%7B%22label%22%3A%5B%22temuku.managed%3Dtrue%22%5D%7D")
+    let all: Vec<Listed> = get("/containers/json?all=1&filters=%7B%22label%22%3A%5B%22temuku.managed%3Dtrue%22%5D%7D")?;
+    Ok(all.into_iter().filter(Listed::made_by_us).collect())
 }
 
 pub fn find(app: &str, job: i64) -> Result<Option<Listed>> {
@@ -454,6 +458,13 @@ impl<R: Read> Read for Frames<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_label_of_an_image_is_not_enough() {
+        let made = |name: &str, app: &str| serde_json::from_value::<Listed>(serde_json::json!({ "Id": "x", "Names": [format!("/{name}")], "State": "running", "Status": "Up", "Labels": { MANAGED: "true", APP: app } })).unwrap().made_by_us();
+        assert!(made("temuku-p-shop-12", "p-shop") && made("temuku-p-shop-live", "p-shop"));
+        assert!(!made("web-1", "p-shop") && !made("temuku-p-shop", "p-shop") && !made("temuku-blog-1", "p-shop") && !made("xtemuku-p-shop-1", "p-shop"));
+    }
 
     #[test]
     fn log_frames_are_joined() {
