@@ -160,7 +160,7 @@
     {/if}
     {#if error}<p role="alert" class="alert bg-card absolute bottom-4 left-1/2 max-w-[80vw] -translate-x-1/2 border px-3 py-2">{error}</p>{/if}
     {#if at.service}
-      <aside class="panel bg-card absolute inset-0 z-20 flex min-w-0 flex-col lg:top-4 lg:left-[36%] lg:rounded-tl-xl lg:border-t lg:border-l" aria-label={service?.name ?? 'Service'}>
+      <aside class="panel bg-card absolute inset-0 z-20 flex min-w-0 flex-col lg:left-[36%] lg:border-l" aria-label={service?.name ?? 'Service'}>
         {#if service}
           {#key service.id}
             <Lazy load={() => import('../../components/organisms/service/service-panel.svelte')}>
