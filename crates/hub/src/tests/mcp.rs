@@ -1559,3 +1559,44 @@ async fn a_proposal_has_the_name_of_now() {
     hub.app.conn().execute("DELETE FROM services WHERE id = ?", [&app]).unwrap();
     assert_eq!(title().await, "p/shop", "the name it had then");
 }
+
+/// The workflow tries 429 and 5xx again and fails on a 409, with the message in its log.
+#[tokio::test(flavor = "multi_thread")]
+async fn ci_does_not_start_what_a_person_stops() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, deployer) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let mut ws = connect(addr, &deployer);
+    let (_, running) = busy(&hub, &mut ws, &app).await;
+    let token = token_of(&hub, &app).await;
+    let asks = async |tag: &str| ci(&hub, "POST", "/api/ci/deploy", &token, json!({ "tag": tag })).await;
+    let action = async |action: &str| assert_eq!(hub.call("POST", &format!("/api/deploy/apps/{app}/action"), json!({ "action": action })).await.status(), 202);
+
+    action("stop").await;
+    let res = asks("v3").await;
+    assert_eq!(res.status(), 409);
+    let error = read(res).await["error"].clone();
+    assert!(error["code"] == "stop_waiting" && error["message"].as_str().unwrap().contains("stop"), "{error}");
+    assert_eq!(latest(&hub, &app).await, ("stop v1".into(), "queued".into(), "admin".into()));
+    assert_eq!(deploy::app(&hub, &app).await["config"]["tag"], "v2", "a refusal changes nothing");
+    // The one that runs already is no new start.
+    assert_eq!(read(asks("v2").await).await["id"], running);
+
+    // Anything else of a person gives way, as before.
+    action("restart").await;
+    assert_eq!(asks("v4").await.status(), 202);
+    hub.app.conn().execute("UPDATE deploys SET status = 'superseded' WHERE status = 'queued'", []).unwrap();
+    ask(&hub, &app, json!({ "tag": "v5" })).await;
+    assert_eq!(asks("v6").await.status(), 202);
+    assert_eq!(latest(&hub, &app).await.0, "deploy v6");
+
+    // Once the app has stopped, CI may start it.
+    hub.app.conn().execute("UPDATE deploys SET status = 'superseded' WHERE status = 'queued'", []).unwrap();
+    action("stop").await;
+    say(&mut ws, done(&running, true));
+    let stop = hear(&mut ws)["job"].to_string();
+    say(&mut ws, done(&stop, true));
+    until(&hub, &app, "/latest/status", "succeeded").await;
+    assert_eq!(asks("v3").await.status(), 202);
+}

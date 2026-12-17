@@ -587,10 +587,19 @@ fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, asker
     if conn.prepare_cached(removing)?.exists([row.id])? {
         return Err(ApiError::conflict("being_removed", "This app is being removed."));
     }
-    // A person who waits for a stop must not get a deploy of an agent in its place.
-    if asker.rank() == Rank::Agent && waiting(conn, row.id)?.is_some_and(|(.., of)| of == Rank::Person) {
-        let message = "A person asked for something else on this app, and it still waits. Look at list_deploys, and try again after it or ask your user.";
-        return Err(ApiError::conflict("a_person_waits", message));
+    // A person who waits for a stop must not get a new version in its place.
+    if let Some((_, waits, Rank::Person)) = waiting(conn, row.id)? {
+        match asker.rank() {
+            Rank::Agent => {
+                let message = "A person asked for something else on this app, and it still waits. Look at list_deploys, and try again after it or ask your user.";
+                return Err(ApiError::conflict("a_person_waits", message));
+            }
+            // A 409, because the workflow tries a 429 again.
+            Rank::Ci if waits == "stop" => {
+                return Err(ApiError::conflict("stop_waiting", "Somebody asked to stop this app, and the stop still waits. Nothing was deployed. Run this again once the app may start."));
+            }
+            _ => {}
+        }
     }
     let now = app.now();
     conn.execute(

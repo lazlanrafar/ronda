@@ -79,7 +79,7 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 
 ## Hub
 
-Deploys: `queued`, `running`, `succeeded`, `failed`, `superseded`. A finished one never changes its status. One runs, one waits, a newer one replaces the waiting one. An order of an agent never replaces one of a person. A stop, start or restart is refused with `deploy_waiting` while a deploy waits, except when an agent asked for that deploy and a person asks now. Who asks for the same deploy that already waits joins it, and it then belongs to the highest who asked: a person, then CI, then an agent. Waiting longer than 15 minutes for a deployer, or running longer than 30, ends in `failed`. The hub starts with what the database says and asks the deployer; a restart of the hub fails nothing.
+Deploys: `queued`, `running`, `succeeded`, `failed`, `superseded`. A finished one never changes its status. One runs, one waits, a newer one replaces the waiting one. An order of an agent never replaces one of a person. CI does, except a stop: until that is done, a deploy of CI gets 409 `stop_waiting` and its workflow fails. A stop, start or restart is refused with `deploy_waiting` while a deploy waits, except when an agent asked for that deploy and a person asks now. Who asks for the same deploy that already waits joins it, and it then belongs to the highest who asked: a person, then CI, then an agent. Waiting longer than 15 minutes for a deployer, or running longer than 30, ends in `failed`. The hub starts with what the database says and asks the deployer; a restart of the hub fails nothing.
 
 Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to their row, with the key in `temuku.key` beside the database (or `TEMUKU_KEY_FILE`). The key is made once, when the first value is stored. If values exist and the key does not, the hub says so and never makes a new one. A backup needs both files. Each deploy stores its own encrypted spec, so a rollback brings back env, domains and settings too. The last 20 are kept.
 
@@ -101,7 +101,7 @@ Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to the
 | `POST /api/deploy/apps/{id}/token` (admin) | `{days}`, 1 to 365 | `{token, expires_at}`, shown once, the old one stops |
 | `DELETE /api/deploy/apps/{id}/token` (admin) | | 204 |
 | `GET /api/deploy/apps/{id}/logs` (admin) | | SSE: `log` with `string[]`, `end` with a reason |
-| `POST /api/ci/deploy` (`Bearer tmd_...`) | `{tag}` | 202 `CiDeploy`; 429 `too_many_deploys` after 10 new ones in a minute. The same tag while it waits or runs returns that deploy |
+| `POST /api/ci/deploy` (`Bearer tmd_...`) | `{tag}` | 202 `CiDeploy`; 429 `too_many_deploys` after 10 new ones in a minute; 409 `stop_waiting` while a stop of a person waits. The same tag while it waits or runs returns that deploy |
 | `GET /api/ci/deploy/{id}?wait=50` (`Bearer tmd_...`) | | `CiDeploy`, as soon as it is finished or after `wait` seconds |
 | `GET /install-deployer.sh`, `GET /download/temuku-deployer-linux-{amd64,arm64}[.sha256]` | | as for the agent |
 

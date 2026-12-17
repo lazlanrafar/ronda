@@ -71,7 +71,7 @@ Limits: 10 deploys, rollbacks and restarts an hour for each connection. After 3 
 - Only a deploy through MCP that works starts the count over. A restart or a rollback that works does not, else an agent could try forever. Neither does CI. Approving a proposal for the app counts as a person.
 - Asking for the deploy that already runs or waits gives the same id and does not count.
 - While an order of a person waits for an app, agents get `a_person_waits`: theirs would take its place. An order of CI can be replaced. An order of a person always replaces one of an agent that waits.
-- When a connection is ended, or its user is no longer an admin, its orders that still wait are dropped (`superseded`). One that runs goes on.
+- When a connection is ended, or its user is no longer an admin, its orders that still wait are dropped (`superseded`). One that runs goes on. The tag of a dropped deploy stays in the settings as a waiting change, which the canvas shows before anybody applies it.
 - `get_deploy` with `wait` has 5 held requests for each app, apart from the 5 of CI. `get_logs` uses at most 2 of the 4 log windows of a server. Without a free place: `busy`. Both end as soon as the connection does.
 
 ### Values in logs
