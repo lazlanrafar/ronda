@@ -163,7 +163,7 @@
     note = (await navigator.clipboard?.writeText(text).then(() => `Copied ${text}.`, () => '')) || `Write ${text} in another service.`
   }
   const shared = $derived(name !== 'shared' && offers.some((o) => o.service === 'shared'))
-  const GIVEN: Record<string, string> = { HOST: 'The name of the service on the network of the project.', PORT: 'The port the app listens on.', DOMAIN: 'The first domain of the app.' }
+  const GIVEN: Record<string, string> = { HOST: 'Its name on the network of the project.', PORT: 'The port the app listens on.', DOMAIN: 'The first domain of the app.' }
   function closeRaw() {
     raw = false
     text = ''
