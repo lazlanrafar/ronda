@@ -18,7 +18,7 @@
     {@const on = value === key}
     <button
       type="button"
-      class="text-sm whitespace-nowrap {line ? 'min-h-11 border-b' : `min-h-10 rounded-md lg:min-h-7 ${icon ? 'grid min-w-10 place-items-center lg:min-w-8' : 'min-w-11 px-3'}`} {on ? (line ? 'border-ink' : 'bg-muted') : 'text-muted-ink hover:text-ink border-transparent'}"
+      class="text-sm whitespace-nowrap {line ? 'min-h-11 border-b' : `min-h-10 rounded-md ${icon ? 'grid min-w-10 place-items-center lg:min-h-6.5 lg:min-w-8' : 'min-w-11 px-3 lg:min-h-7'}`} {on ? (line ? 'border-ink' : 'bg-muted') : 'text-muted-ink hover:text-ink border-transparent'}"
       aria-pressed={on}
       aria-label={icon && text}
       title={icon && text}

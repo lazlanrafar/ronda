@@ -41,7 +41,7 @@
 <ul class={view === 'list' && projects.length ? 'card bg-card divide-y overflow-hidden border' : 'grid grid-cols-[repeat(auto-fill,minmax(min(100%,19rem),1fr))] gap-4'}>
   {#each projects as p (p.id)}
     {#if view === 'list'}
-      <li class="hover:bg-muted relative grid min-w-0 items-center gap-x-6 gap-y-1 px-5 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_11rem] lg:grid-cols-[minmax(0,1fr)_17rem_minmax(0,1fr)_11rem]">
+      <li class="hover:bg-muted relative grid min-w-0 items-center gap-x-6 gap-y-1 px-5 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_12rem] lg:grid-cols-[minmax(0,1fr)_17rem_minmax(0,1fr)_12rem]">
         <div class="min-w-0">{@render name(p)}</div>
         <ul class="flex items-center gap-1.5 max-lg:hidden" aria-label="Services">{@render services(p)}</ul>
         <p class="text-muted-ink flex flex-wrap items-center gap-x-2 text-xs">{@render health(p)}</p>

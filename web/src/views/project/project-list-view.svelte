@@ -16,23 +16,24 @@
   const view = $derived(route.current.query.get('view') === 'list' ? 'list' : 'grid')
 </script>
 
-<div class="mb-6 flex items-start justify-between gap-3">
-  <div>
+<!-- On a phone the search and the choice of the look go below the title and the button. -->
+<div class="mb-6 flex flex-wrap items-center gap-3">
+  <div class="mr-auto">
     <h1 class="page-title">Projects</h1>
     <p class="text-muted-ink mt-1 text-xs/4" role="status">{shown.length < projects.length ? `${shown.length} of ` : ''}{projects.length} {projects.length === 1 ? 'project' : 'projects'}</p>
   </div>
+  {#if projects.length}
+    <div class="min-w-0 max-sm:order-1 max-sm:flex-1 max-sm:basis-3/5 sm:w-56 lg:w-64">
+      <Input size="sm" type="search" value={search} oninput={(e) => setQuery('search', e.currentTarget.value || null)} placeholder="Search projects" aria-label="Search by project, service or server" autocomplete="off" spellcheck="false" />
+    </div>
+    <div class="max-sm:order-1">
+      <Segmented label="Show projects as" options={{ grid: 'Grid', list: 'List' }} value={view} onpick={(v) => setQuery('view', v === 'grid' ? null : v)}>
+        {#snippet icon(v)}<Icon name={v} />{/snippet}
+      </Segmented>
+    </div>
+  {/if}
   {#if isAdmin()}<Button variant="primary" onclick={() => (making = true)}><Icon name="plus" />New</Button>{/if}
 </div>
-{#if projects.length}
-  <div class="mb-4 flex items-center justify-between gap-3">
-    <div class="min-w-0 flex-1 sm:max-w-xs">
-      <Input type="search" value={search} oninput={(e) => setQuery('search', e.currentTarget.value || null)} placeholder="Search projects" aria-label="Search by project, service or server" autocomplete="off" spellcheck="false" />
-    </div>
-    <Segmented label="Show projects as" options={{ grid: 'Grid', list: 'List' }} value={view} onpick={(v) => setQuery('view', v === 'grid' ? null : v)}>
-      {#snippet icon(v)}<Icon name={v} />{/snippet}
-    </Segmented>
-  </div>
-{/if}
 {#if projects.length && !shown.length}
   <div class="grid justify-items-center gap-3 border border-dashed px-6 py-14 text-center">
     <p class="font-medium">No project matches</p>
