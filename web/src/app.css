@@ -252,6 +252,14 @@
   :root[data-theme='dark'] select.input {
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a1a1a1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   }
+  /* A button that looks like a field shows its focus like one. */
+  .btn-field {
+    font-weight: 400;
+    &:focus-visible {
+      border-color: var(--c-ring);
+      outline-color: transparent;
+    }
+  }
   .link {
     /* Underlined, because the colour alone does not set it apart. */
     @apply text-primary decoration-field underline underline-offset-4 hover:decoration-current;

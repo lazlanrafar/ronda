@@ -27,7 +27,7 @@
 
 <svelte:window {onkeydown} />
 
-<Button class="w-72 max-lg:hidden xl:w-96" aria-keyshortcuts={mac ? 'Meta+K' : 'Control+K'} onclick={show}>
+<Button variant="field" class="w-72 max-lg:hidden xl:w-96" aria-keyshortcuts={mac ? 'Meta+K' : 'Control+K'} onclick={show}>
   <span class="text-muted-ink flex w-full items-center gap-2 font-normal"><Icon name="search" />Search<kbd class="ml-auto rounded border px-1.5 text-xs" aria-hidden="true">{mac ? '⌘K' : 'Ctrl K'}</kbd></span>
 </Button>
 <Button variant="icon" class="lg:hidden" aria-label="Search" onclick={show}><Icon name="search" /></Button>
