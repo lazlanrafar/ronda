@@ -1,7 +1,8 @@
 <script lang="ts">
   import { api } from '../../api'
   import Input from '../../components/atoms/input.svelte'
-  import Card from '../../components/molecules/card.svelte'
+  import SettingsTabs from '../../components/molecules/settings-tabs.svelte'
+  import { ACCOUNT_SETTINGS } from '../../nav'
   import Form from '../../components/molecules/form.svelte'
   import UserIdentityFields from '../../components/organisms/user/user-identity-fields.svelte'
   import NewPassword from '../../components/molecules/new-password.svelte'
@@ -24,24 +25,29 @@
     await api('POST', '/me/password', { current, password })
     current = password = ''
   }
+  const NOTES: Record<string, string> = {
+    profile: 'You log in with either of them.',
+    password: 'A new password logs you out on every other device.',
+    totp: 'A code from your phone on top of the password.',
+  }
 </script>
 
-<div class="grid max-w-3xl grid-cols-[minmax(0,1fr)] gap-4">
-  <Card icon="user" title="Profile" note="You log in with either of them.">
-    <Form run={save} action="Save" done="Saved." disabled={username.trim() === user?.username && email.trim() === (user?.email ?? '')}>
-      <UserIdentityFields bind:username bind:email />
-    </Form>
-  </Card>
-  <Card icon="lock" title="Password" note="A new password logs you out on every other device.">
-    <Form run={change} action="Change password" done="Changed.">
-      <!-- For password managers. -->
-      <input hidden autocomplete="username" readonly value={user?.username} />
-      <label class="grid gap-1">
-        <span>Current password</span>
-        <Input type="password" bind:value={current} required autocomplete="current-password" />
-      </label>
-      <NewPassword bind:value={password} label="New password" />
-    </Form>
-  </Card>
-  <UserTotp />
-</div>
+{#snippet profile()}
+  <Form run={save} action="Save" done="Saved." disabled={username.trim() === user?.username && email.trim() === (user?.email ?? '')}>
+    <UserIdentityFields bind:username bind:email />
+  </Form>
+{/snippet}
+{#snippet secret()}
+  <Form run={change} action="Change password" done="Changed.">
+    <!-- For password managers. -->
+    <input hidden autocomplete="username" readonly value={user?.username} />
+    <label class="grid gap-1">
+      <span>Current password</span>
+      <Input type="password" bind:value={current} required autocomplete="current-password" />
+    </label>
+    <NewPassword bind:value={password} label="New password" />
+  </Form>
+{/snippet}
+{#snippet totp()}<UserTotp />{/snippet}
+
+<SettingsTabs sections={ACCOUNT_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { profile, password: secret, totp }[id]! }))} />

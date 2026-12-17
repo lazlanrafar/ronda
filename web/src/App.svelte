@@ -8,7 +8,7 @@
   import Lazy from './components/molecules/lazy.svelte'
   import ThemeMenu from './components/molecules/theme-menu.svelte'
   import SettingsNav from './components/molecules/settings-nav.svelte'
-  import { agentsRoute, HUB_SETTINGS, inTrouble, projectRoute, PROJECT_SETTINGS, PROJECT_TITLES, serverRoute, SERVER_PAGES } from './nav'
+  import { ACCOUNT_SETTINGS, agentsRoute, HUB_SETTINGS, inTrouble, projectRoute, PROJECT_SETTINGS, PROJECT_TITLES, serverRoute, SERVER_PAGES, SERVER_SETTINGS } from './nav'
   import { route } from './router.svelte'
   import { follow, isAdmin, loadMe, store, watchServer } from './store.svelte'
   import AlertListView from './views/alert/alert-list-view.svelte'
@@ -37,6 +37,10 @@
   const page = $derived(pages[path === '/servers' ? '/' : path])
   // Without a deployer there is nothing to show about projects.
   const projects = $derived(path === '/projects' && store.deploys !== false)
+  // The pages whose sections are picked in the second side bar.
+  const sections = $derived(
+    project?.page === 'settings' ? PROJECT_SETTINGS : at?.page === 'settings' ? SERVER_SETTINGS : path === '/settings' ? HUB_SETTINGS : path === '/account' ? ACCOUNT_SETTINGS : undefined,
+  )
   const denied = $derived(!isAdmin() && (page?.[2] || at?.page === 'settings' || agents?.proposal))
   const title = $derived(
     denied ? 'Page not found'
@@ -89,7 +93,7 @@
 {#snippet settingsBar()}
   <div class="p-2">
     <p class="text-muted-ink flex h-8 items-center px-2 text-xs font-medium">Settings</p>
-    <SettingsNav items={project ? PROJECT_SETTINGS : HUB_SETTINGS} />
+    <SettingsNav items={sections!} />
   </div>
 {/snippet}
 
@@ -120,7 +124,7 @@
 {:else if path === '/oauth/authorize'}
   <Lazy load={() => import('./views/agent/agent-consent-view.svelte')} />
 {:else}
-  <AppShell {current} {title} parent={project ? projectParent : undefined} full={project?.page === 'canvas' && !denied} second={(project?.page === 'settings' || path === '/settings') && !denied ? settingsBar : undefined} {search} {tools} {logout}>
+  <AppShell {current} {title} parent={project ? projectParent : undefined} full={project?.page === 'canvas' && !denied} second={sections && !denied ? settingsBar : undefined} {search} {tools} {logout}>
     <!-- The projects have their number and a button beside the title. A project names itself. -->
     {#if project}
       <!-- Nothing here: the canvas fills the shell. -->

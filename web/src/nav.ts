@@ -32,6 +32,20 @@ export const PROJECT_PAGES = ['canvas', 'metrics', 'logs', 'settings'] as const
 export type ProjectPage = (typeof PROJECT_PAGES)[number]
 export const PROJECT_TITLES: Record<ProjectPage, string> = { canvas: 'Canvas', metrics: 'Metrics', logs: 'Logs', settings: 'Project settings' }
 export const PROJECT_ICONS: Record<ProjectPage, IconName> = { canvas: 'canvas', metrics: 'chart', logs: 'process', settings: 'settings' }
+/** The sections of the settings of a server, in the second side bar. */
+export const SERVER_SETTINGS: [string, string, IconName][] = [
+  ['general', 'General', 'settings'],
+  ['alerts', 'Alert limits', 'bell'],
+  ['mute', 'Mute', 'mute'],
+  ['token', 'Agent token', 'lock'],
+  ['danger', 'Danger', 'alert'],
+]
+/** The sections of the own account, in the second side bar. */
+export const ACCOUNT_SETTINGS: [string, string, IconName][] = [
+  ['profile', 'Profile', 'user'],
+  ['password', 'Password', 'lock'],
+  ['totp', 'Two-step login', 'lock'],
+]
 /** The sections of the hub settings, in the second side bar. */
 export const HUB_SETTINGS: [string, string, IconName][] = [
   ['alerts', 'Alerts', 'bell'],

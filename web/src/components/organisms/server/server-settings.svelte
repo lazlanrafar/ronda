@@ -10,7 +10,8 @@
   import Form from '../../molecules/form.svelte'
   import Modal from '../../molecules/modal.svelte'
   import AlertMute from '../alert/alert-mute.svelte'
-  import SettingsSections from '../../molecules/settings-sections.svelte'
+  import SettingsTabs from '../../molecules/settings-tabs.svelte'
+  import { SERVER_SETTINGS } from '../../../nav'
 
   let { server }: { server: ServerSummary } = $props()
 
@@ -40,6 +41,12 @@
     dialog = null
     command = ''
     typed = ''
+  }
+  const NOTES: Record<string, string> = {
+    alerts: 'Alert when a value stays at or over its limit.',
+    mute: 'Holds the messages of this server back, for example during an update. The alert log goes on.',
+    token: 'The agent on this server reports with it. A new one comes with a new install command.',
+    danger: 'Removes the server and its history from Temuku. The VPS itself is not touched.',
   }
 </script>
 
@@ -78,15 +85,7 @@
 {#snippet token()}<div><Button onclick={() => (dialog = 'rotate')}>Rotate token</Button></div>{/snippet}
 {#snippet danger()}<div><Button variant="danger" onclick={() => (dialog = 'delete')}>Delete server</Button></div>{/snippet}
 
-<SettingsSections
-  sections={[
-    { id: 'general', title: 'General', icon: 'settings', find: 'name rename', body: general },
-    { id: 'alerts', title: 'Alert limits', icon: 'bell', note: 'Alert when a value stays at or over its limit.', find: 'cpu ram ssd disk offline threshold', body: alerts },
-    { id: 'mute', title: 'Mute', icon: 'mute', note: 'Holds the messages of this server back, for example during an update. The alert log goes on.', body: mute },
-    { id: 'token', title: 'Agent token', icon: 'lock', note: 'The agent on this server reports with it. A new one comes with a new install command.', find: 'rotate install', body: token },
-    { id: 'danger', title: 'Danger', icon: 'alert', note: 'Removes the server and its history from Temuku. The VPS itself is not touched.', find: 'delete remove', body: danger },
-  ]}
-/>
+<SettingsTabs sections={SERVER_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { general, alerts, mute, token, danger }[id]! }))} />
 
 {#if dialog === 'rotate'}
   <Modal title="Rotate the token of {server.name}" onclose={close}>

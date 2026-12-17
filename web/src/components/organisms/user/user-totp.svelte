@@ -2,7 +2,6 @@
   import { api } from '../../../api'
   import Input from '../../atoms/input.svelte'
   import { loadMe, store } from '../../../store.svelte'
-  import Card from '../../molecules/card.svelte'
   import Form from '../../molecules/form.svelte'
 
   let start = $state.raw<{ secret: string; otpauth_url: string } | null>(null)
@@ -24,7 +23,6 @@
   </label>
 {/snippet}
 
-<Card icon="lock" title="Two-step login" note="A code from your phone on top of the password.">
   <div class="grid gap-4">
   {#if store.me?.totp_enabled}
     <p>On. Login asks for a code from your authenticator app.</p>
@@ -46,4 +44,3 @@
     </Form>
   {/if}
   </div>
-</Card>
