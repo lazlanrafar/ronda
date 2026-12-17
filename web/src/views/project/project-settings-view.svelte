@@ -38,7 +38,7 @@
   </Form>
 {/snippet}
 {#snippet shared()}
-  <ServiceVariables of="shared" name="shared" keys={project.shared?.keys ?? []} refs={project.shared?.refs ?? []} offers={offers(project, 'shared')} save={async (set, remove) => replace(await api<Project>('PUT', `${path}/shared`, { set, remove }))} />
+  <ServiceVariables of="shared" name="shared" keys={project.shared?.keys ?? []} refs={project.shared?.refs ?? []} offers={offers(project, 'shared')} save={async (set, remove) => replace(await api<Project>('PUT', `${path}/shared`, { set, remove }))} load={() => api<{ env: Record<string, string> }>('GET', `${path}/shared/env`).then((r) => r.env)} />
 {/snippet}
 {#snippet place()}<p>{server?.name ?? 'Unknown server'}. <a class="link" href={serverHref(project.server_id, 'deploy')}>Deployer of this server</a></p>{/snippet}
 {#snippet danger()}

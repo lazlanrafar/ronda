@@ -66,3 +66,11 @@ export function parseEnv(text: string): Parsed {
   out.references = [...out.values].filter(([, v]) => /(^|[^$])\$\{[A-Za-z_]\w*[^\w.-]/.test(v)).map(([k]) => k)
   return out
 }
+
+/** Writes values so that parseEnv reads them back the same. Plain when that is safe, else in double quotes. */
+export function formatEnv(values: Record<string, string>): string {
+  const quoted = (v: string) => `"${v.replace(/[\\"\n\r\t]/g, (c) => ({ '\\': '\\\\', '"': '\\"', '\n': '\\n', '\r': '\\r', '\t': '\\t' })[c]!)}"`
+  return Object.entries(values)
+    .map(([k, v]) => `${k}=${/^[^\s"'`#\\]*$/.test(v) && !/\s#/.test(v) ? v : quoted(v)}`)
+    .join('\n')
+}

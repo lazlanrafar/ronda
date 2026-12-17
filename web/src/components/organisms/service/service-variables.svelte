@@ -2,7 +2,7 @@
   import { tick } from 'svelte'
   import { message } from '../../../api'
   import { tooBig } from '../../../deploy'
-  import { parseEnv } from '../../../dotenv'
+  import { formatEnv, parseEnv } from '../../../dotenv'
   import type { Offer } from '../../../projects'
   import type { Change, Ref } from '../../../types'
   import Button from '../../atoms/button.svelte'
@@ -28,8 +28,10 @@
     /** Suggests to use a database of the project. */
     connect?: boolean
     save: (set: Record<string, string>, remove: string[]) => Promise<unknown>
+    /** The saved values. Only admins in the browser can read them, and each read is noted. */
+    load?: () => Promise<Record<string, string>>
   }
-  let { of, name, keys, refs, changes = [], offers, given = [], connect = false, save }: Props = $props()
+  let { of, name, keys, refs, changes = [], offers, given = [], connect = false, save, load }: Props = $props()
 
   let adding = $state(false)
   let editing = $state<string | null>(null)
@@ -40,11 +42,18 @@
   let error = $state('')
   let note = $state('')
   let hidden = $state(false)
+  /** Read once when first needed, forgotten after each save. */
+  let values = $state.raw<Record<string, string> | null>(null)
+  let open = $state.raw<string[]>([])
+  /** The raw editor starts with the saved values, so a line taken out is removed. */
+  let whole = $state(false)
   let root: HTMLElement
   const parsed = $derived(parseEnv(raw ? text : ''))
   const names = $derived([...parsed.values.keys()])
   const fresh = $derived(names.filter((n) => !keys.includes(n)))
-  const replaced = $derived(names.filter((n) => keys.includes(n)))
+  const replaced = $derived(names.filter((n) => keys.includes(n) && (!whole || values?.[n] !== parsed.values.get(n))))
+  const dropped = $derived(whole ? keys.filter((k) => !parsed.values.has(k)) : [])
+  const edits = $derived(fresh.length + replaced.length + dropped.length)
   // What was removed is still in the running version, so it stays in sight until the deploy.
   const removed = $derived(changes.filter((c) => c.how === 'removed' && c.what.startsWith('env:')).map((c) => c.what.slice(4)))
   const changed = $derived(new Map(changes.map((c) => [c.what.replace(/^env:/, ''), c.how])))
@@ -66,6 +75,7 @@
   async function put(set: Record<string, string>, remove: string[] = []) {
     if (tooBig({ set, remove })) throw new Error('This is more than 64 KB. Save it in smaller parts.')
     await save(set, remove)
+    values = null
   }
   async function submit() {
     await put({ [key.trim()]: value })
@@ -79,6 +89,36 @@
       error = message(e)
     }
   }
+  async function saved() {
+    if (!values) values = await load!()
+    return values
+  }
+  async function peek(k: string) {
+    try {
+      await saved()
+      open = open.includes(k) ? open.filter((x) => x !== k) : [...open, k]
+    } catch (e) {
+      error = message(e)
+    }
+  }
+  async function copyValue(k: string) {
+    try {
+      const v = (await saved())[k] ?? ''
+      note = await navigator.clipboard?.writeText(v).then(() => `Copied the value of ${k}.`, () => '') || 'Copying needs https. Show the value and copy it by hand.'
+    } catch (e) {
+      error = message(e)
+    }
+  }
+  async function openRaw() {
+    raw = true
+    if (!load) return
+    try {
+      text = formatEnv(await saved())
+      whole = true
+    } catch (e) {
+      error = message(e)
+    }
+  }
   async function copyRef(k: string) {
     const text = `\${${name}.${k}}`
     note = (await navigator.clipboard?.writeText(text).then(() => `Copied ${text}.`, () => '')) || `Write ${text} in another service.`
@@ -88,6 +128,7 @@
   function closeRaw() {
     raw = false
     text = ''
+    whole = false
   }
 </script>
 
@@ -111,7 +152,7 @@
   <header class="flex flex-wrap items-center gap-2 border-b pb-4">
     <h2 class="min-w-0 flex-1 basis-40 text-base font-medium">{keys.length} {of.charAt(0).toUpperCase() + of.slice(1)} {keys.length === 1 ? 'Variable' : 'Variables'}</h2>
     {#if shared}<Button variant="ghost" onclick={async () => { await edit(null); value = '${shared.' }}><Icon name="project" />Shared variable</Button>{/if}
-    <Button variant="ghost" onclick={() => (raw = true)}><Icon name="braces" />Raw editor</Button>
+    <Button variant="ghost" onclick={openRaw}><Icon name="braces" />Raw editor</Button>
     <Button variant="accent" onclick={() => edit(null)}><Icon name="plus" />New variable</Button>
   </header>
   {#if error}<p role="alert" class="alert">{error}</p>{/if}
@@ -145,6 +186,9 @@
               <span class="text-muted-ink"><Icon name="braces" /></span>
               <div class="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-0.5 py-2 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
                 <code class="truncate text-[13px]" title={k}>{k}</code>
+                {#if open.includes(k) && values}
+                  <code class="bg-card min-w-0 rounded-md border px-3 py-2 text-[13px] break-all whitespace-pre-wrap">{values[k] ?? ''}</code>
+                {:else}
                 <span class="flex min-w-0 flex-wrap items-center gap-x-2 text-[13px]">
                   {#if !own[0]?.alone}<span class="text-muted-ink tracking-widest" aria-label="Hidden value">*******</span>{/if}
                   {#each own as r, i (i)}
@@ -152,7 +196,12 @@
                   {/each}
                   {#if how}<span class="text-s2 text-xs">{how === 'added' ? 'New' : 'Edited'}</span>{/if}
                 </span>
+                {/if}
               </div>
+              {#if load}
+                <button type="button" class="icon-btn text-muted-ink hover:text-ink" aria-label="{open.includes(k) ? 'Hide' : 'Show'} the value of {k}" aria-pressed={open.includes(k)} onclick={() => peek(k)}><Icon name={open.includes(k) ? 'unwatch' : 'watch'} /></button>
+                <button type="button" class="icon-btn text-muted-ink hover:text-ink max-sm:hidden" aria-label="Copy the value of {k}" onclick={() => copyValue(k)}><Icon name="copy" /></button>
+              {/if}
               <Menu label="More for {k}" variant="more" panelClass="right-0 w-48">
                 {#snippet button()}<Icon name="more" />{/snippet}
                 <button type="button" role="menuitem" tabindex="-1" class="menu-item" onclick={() => edit(k)}>Edit</button>
@@ -199,21 +248,22 @@
   <Modal title="Raw editor" onclose={closeRaw}>
     <Form
       run={async () => {
-        await put(Object.fromEntries(parsed.values))
+        await put(Object.fromEntries([...parsed.values].filter(([k]) => fresh.includes(k) || replaced.includes(k))), dropped)
         closeRaw()
       }}
-      action={names.length === 1 ? 'Save 1 value' : `Save ${names.length} values`}
-      disabled={!names.length || parsed.problems.length > 0}
+      action={edits === 1 ? 'Save 1 change' : `Save ${edits} changes`}
+      disabled={!edits || parsed.problems.length > 0}
     >
       <label class="grid gap-1">
         <span>NAME=value, one per line, or a whole .env file</span>
         <Textarea variant="code" rows={12} placeholder={'LOG_LEVEL=info\nDATABASE_URL=${postgres.DATABASE_URL}'} bind:value={text} autocomplete="off" autocapitalize="off" spellcheck="false"></Textarea>
       </label>
-      <p class="text-muted-ink text-xs">Saved values are never shown, so this starts empty. Names that are not in the text stay as they are.</p>
+      <p class="text-muted-ink text-xs">{whole ? 'These are the saved values. A line you take out is removed.' : 'Names that are not in the text stay as they are.'}</p>
       <div role="status" class="grid gap-1.5 text-xs">
         {#each parsed.problems as p (p.line)}<p class="text-bad">Line {p.line} {p.text}</p>{/each}
         {#if fresh.length}<p class="break-words"><strong>New:</strong> {fresh.join(', ')}</p>{/if}
         {#if replaced.length}<p class="break-words"><strong>Replaced:</strong> {replaced.join(', ')}</p>{/if}
+        {#if dropped.length}<p class="text-bad break-words"><strong>Removed:</strong> {dropped.join(', ')}</p>{/if}
         {#if parsed.repeated.length}<p class="text-warn break-words">Written more than once, the last one counts: {parsed.repeated.join(', ')}</p>{/if}
         {#if parsed.references.length}<p class="text-warn break-words">Temuku fills in {'${service.NAME}'}, but not {'${NAME}'}. That stays as written in: {parsed.references.join(', ')}</p>{/if}
       </div>

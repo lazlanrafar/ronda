@@ -12,7 +12,7 @@
 6. Only containers, volumes, images and route files that the deployer made are ever changed. For a container, label and name must both fit, because an image can carry any label.
 7. A deploy belongs to the deployer. Losing the hub in the middle does not change how it ends.
 8. The result is stored before anything else happens with it. A failing message or cleanup never turns a good deploy into a failed one.
-9. Env values, files, tokens and registry logins never reach a log, an error, a message or a read of the API.
+9. Env values, files, tokens and registry logins never reach a log, an error or a message. The one read of env values is `GET .../env` for an admin in the browser; it is noted in the activity, and tokens of MCP, OAuth and CI have no way to it.
 
 ## Server
 
@@ -92,7 +92,8 @@ Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to the
 | `POST /api/servers/{id}/deploy/apps` (admin) | `NewApp` | `DeployApp`; 409 `name_taken`, `domain_taken` |
 | `GET /api/deploy/apps/{id}` | | `DeployApp`; `config` is null for a viewer |
 | `PATCH /api/deploy/apps/{id}` (admin) | `Partial<AppConfig>` without env and files | `DeployApp`, used from the next deploy |
-| `PUT /api/deploy/apps/{id}/env` (admin) | `{set: {KEY: value}, remove: [KEY]}` | `DeployApp`. Values never come back |
+| `PUT /api/deploy/apps/{id}/env` (admin) | `{set: {KEY: value}, remove: [KEY]}` | `DeployApp`, names only |
+| `GET /api/deploy/apps/{id}/env` (admin, browser) | | `{env: {KEY: value}}`. Noted as "values of the variables shown" |
 | `PUT /api/deploy/apps/{id}/files` (admin) | `{set: [{path, content}], remove: [path]}` | `DeployApp` |
 | `DELETE /api/deploy/apps/{id}` (admin) | `{name}`, typed again | 204 once the deployer removed it. Volumes stay |
 | `GET /api/deploy/apps/{id}/deploys?before=` | | `Deploy[]`, newest first |

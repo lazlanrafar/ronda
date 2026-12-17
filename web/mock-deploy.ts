@@ -277,6 +277,7 @@ export function deployMock(hooks: Hooks) {
       const e = externals.find((x) => x.id === external)
       if (!admin) return only()
       if (!e) return fail(404, 'not_found', 'This service does not exist. It may have been deleted.')
+      if (req.method === 'GET' && what === 'env') return Response.json({ env: e.env })
       if (req.method === 'DELETE') {
         const used = inUse(e.project_id, e.name)
         if (used) return used
@@ -295,6 +296,7 @@ export function deployMock(hooks: Hooks) {
     const p = projects.find((x) => x.id === id && hooks.sees(x.server_id))
     if (!p) return fail(404, 'not_found', 'This project does not exist. It may have been deleted.')
     const own = () => apps.filter((a) => a.project_id === p.id)
+    if (req.method === 'GET' && sub === 'shared/env') return admin ? Response.json({ env: p.shared }) : only()
     if (req.method === 'GET') return Response.json(shownProject(p, admin))
     if (!admin) return only()
     if (!sub && req.method === 'DELETE') {
@@ -377,6 +379,7 @@ export function deployMock(hooks: Hooks) {
       return Response.json(a.deploys.slice(from, from + 10))
     }
     if (!admin) return only()
+    if (req.method === 'GET' && sub === 'env') return Response.json({ env: a.env })
     if (sub === 'logs') return logs(a)
     if (sub === 'deploys') {
       const old = a.deploys.find((d) => d.id === body.rollback_to)

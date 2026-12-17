@@ -131,6 +131,11 @@ async fn secrets_of_a_project_stay_inside() {
         let bytes = std::fs::read(file.unwrap().path()).unwrap();
         assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
     }
+    // An admin in the browser reads the values of shared and external variables.
+    for path in [format!("/api/projects/{p}/shared/env"), format!("/api/projects/externals/{db}/env")] {
+        let env = hub.json("GET", &path, Value::Null).await;
+        assert!(env["env"].as_object().unwrap().values().any(|v| v.as_str().unwrap().contains(SECRET)), "{path}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

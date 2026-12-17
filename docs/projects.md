@@ -41,11 +41,13 @@ Who sees the server sees its projects. Everything that changes something is for 
 | `PATCH /api/projects/{id}` | `{name}` | `Project`. Slugs stay |
 | `DELETE /api/projects/{id}` | `{name}`, typed again | 204; 409 `has_apps` while an app is left. External services go with it |
 | `PUT /api/projects/{id}/shared` | `{set: {KEY: value}, remove: [KEY]}` | `Project` |
+| `GET /api/projects/{id}/shared/env` | | `{env: {KEY: value}}`, noted like the env of an app |
 | `PATCH /api/projects/{id}/layout` | `{services: [{id, x, y}]}` | 204. Whole numbers from -20000 to 20000. Not a change that waits |
 | `POST /api/projects/{id}/apps` | `NewApp & {tag?, x?, y?}` | `DeployApp` |
 | `POST /api/projects/{id}/externals` | `{name, icon, container?, x?, y?}` | `External` |
 | `PATCH /api/projects/externals/{id}` | `{name?, icon?, container?}` | `External` |
 | `PUT /api/projects/externals/{id}/env` | `{set, remove}` | `External` |
+| `GET /api/projects/externals/{id}/env` | | `{env: {KEY: value}}`, noted like the env of an app |
 | `DELETE /api/projects/externals/{id}` | | 204; 409 `in_use` |
 | `POST /api/projects/{id}/apply` | `{apps?: string[]}` | 202 `Deploy[]` |
 | `POST /api/projects/{id}/discard` | `{apps?: string[]}` | `Project` |

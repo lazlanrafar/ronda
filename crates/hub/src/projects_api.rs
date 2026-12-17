@@ -104,6 +104,30 @@ pub async fn set_shared(State(app): State<Shared>, Extension(user): Extension<Us
     .await
 }
 
+/// The saved values, for an admin in the browser only: tokens of MCP, OAuth and CI have no way to them. Each read is noted.
+fn read_env(app: &App, user: User, find: impl Fn(&Connection) -> Result<(i64, Owner, String), ApiError>) -> Result<Json<Value>, ApiError> {
+    let conn = app.conn();
+    let (server, owner, title) = find(&conn)?;
+    let env = projects::secrets(app, &conn, owner)?.env;
+    deploy::note(&conn, server, Some(&title), &deploy::actor(&conn, user)?, "values of the variables shown", app.now())?;
+    Ok(Json(serde_json::json!({ "env": env })))
+}
+
+pub async fn shared_env(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    app.blocking(move |app| read_env(app, user, |conn| projects::find(conn, user, &id).map(|p| (p.server_id, Owner::Shared(p.id), p.name)))).await
+}
+
+pub async fn external_env(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    app.blocking(move |app| {
+        read_env(app, user, |conn| projects::find_external(conn, app.now(), user, &id).map(|r| (r.server_id, Owner::Service(r.id), r.title())))
+    })
+    .await
+}
+
+pub async fn app_env(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    app.blocking(move |app| read_env(app, user, |conn| deploy::find(conn, user, &id).map(|r| (r.server_id, Owner::Service(r.id), r.title())))).await
+}
+
 /// Changes variables that are not those of an app, and tells everybody whose deploy they have an effect on.
 fn change_env(
     app: &App,

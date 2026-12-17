@@ -116,7 +116,7 @@
     {/snippet}
     {@const known = external && EXTERNALS[external.icon].address ? external : undefined}
     {#if known && !known.env_keys.length}{@render fill(known)}{/if}
-    <ServiceVariables of="service" name={service.name} keys={config?.env_keys ?? external?.env_keys ?? []} refs={config?.refs ?? external?.refs ?? []} changes={app?.current ? config?.changes : []} {offers} given={app ? ['HOST', 'PORT', 'DOMAIN'].filter((k) => !config?.env_keys.includes(k)) : []} connect={!!app} save={saveEnv} />
+    <ServiceVariables of="service" name={service.name} keys={config?.env_keys ?? external?.env_keys ?? []} refs={config?.refs ?? external?.refs ?? []} changes={app?.current ? config?.changes : []} {offers} given={app ? ['HOST', 'PORT', 'DOMAIN'].filter((k) => !config?.env_keys.includes(k)) : []} connect={!!app} save={saveEnv} load={() => api<{ env: Record<string, string> }>('GET', envPath).then((r) => r.env)} />
     {#if known?.env_keys.length}{@render fill(known)}{/if}
     {#if app && config}<div class="border-t pt-6"><ServiceFiles {app} {config} {put} /></div>{/if}
   {/snippet}

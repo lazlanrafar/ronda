@@ -209,7 +209,7 @@ async fn foreign_ids_look_like_missing_ones() {
         };
         for id in ["999", "x"] {
             let res = hub.call(method, &path.replace("{app}", id).replace("{id}", id), body.clone()).await;
-            let expected = if path.ends_with("/env") || path.ends_with("/files") { 400 } else { 404 };
+            let expected = if *method != "GET" && (path.ends_with("/env") || path.ends_with("/files")) { 400 } else { 404 };
             assert_eq!(res.status(), expected, "{method} {path} {id}");
         }
     }
@@ -296,6 +296,12 @@ async fn secrets_stay_inside() {
     let overview = viewer.json("GET", &format!("/api/servers/{server}/deploy"), Value::Null).await;
     assert_eq!(overview["apps"][0]["config"], Value::Null);
     assert!(!overview.to_string().contains("DB_URL"));
+
+    // An admin in the browser reads the values, and that is noted; a viewer does not.
+    assert_eq!(viewer.call("GET", &format!("{path}/env"), Value::Null).await.status(), 403);
+    assert_eq!(hub.json("GET", &format!("{path}/env"), Value::Null).await, json!({ "env": { "DB_URL": SECRET } }));
+    let activity = hub.json("GET", &format!("/api/servers/{server}/deploy/activity"), Value::Null).await.to_string();
+    assert!(activity.contains("values of the variables shown") && !activity.contains(SECRET));
 }
 
 #[tokio::test]
