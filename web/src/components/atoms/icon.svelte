@@ -9,6 +9,7 @@
     alert: 'M12 4l9 16H3zM12 10v4M12 17h.01',
     chart: 'M4 4v16h16M8 14l3-4l3 2l5-6',
     list: 'M4 6h16M4 12h16M4 18h10',
+    search: 'M4 10.500a6.500 6.500 0 1 0 13 0a6.500 6.500 0 1 0-13 0M15.500 15.500L20 20',
     grid: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
     process: 'M4 5h16v14H4zM8 10l3 2l-3 2M13 15h3',
     bell: 'M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4',

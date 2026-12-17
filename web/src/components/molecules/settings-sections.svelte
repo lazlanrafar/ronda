@@ -8,7 +8,7 @@
 
 <script lang="ts">
   import Icon from '../atoms/icon.svelte'
-  import Input from '../atoms/input.svelte'
+  import SearchInput from './search-input.svelte'
 
   /** Sections on a line, with a filter on top and a list of them on the right. Used for a service, a project, a server and the hub. */
   let { sections, filterable = true }: { sections: Section[]; filterable?: boolean } = $props()
@@ -51,9 +51,8 @@
 <svelte:window {onkeydown} />
 
 <div class="@container">
-  <div class="relative mb-8" hidden={!filterable}>
-    <Input bind:ref={field} variant="search" type="search" bind:value={filter} placeholder="Filter settings" aria-label="Filter settings" aria-keyshortcuts="/" autocomplete="off" spellcheck="false" />
-    {#if !filter}<kbd class="text-muted-ink pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 rounded border px-1.5 text-xs" aria-hidden="true">/</kbd>{/if}
+  <div class="mb-8" hidden={!filterable}>
+    <SearchInput bind:ref={field} bind:value={filter} hint="/" placeholder="Filter settings" aria-label="Filter settings" aria-keyshortcuts="/" />
   </div>
   <div class="grid gap-10 @3xl:grid-cols-[minmax(0,1fr)_9rem]">
     <div {@attach watch}>

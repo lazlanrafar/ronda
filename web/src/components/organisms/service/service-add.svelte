@@ -15,6 +15,7 @@
   import Form from '../../molecules/form.svelte'
   import Icon, { type IconName } from '../../atoms/icon.svelte'
   import Modal from '../../molecules/modal.svelte'
+  import SearchInput from '../../molecules/search-input.svelte'
 
   type Props = { project: Project; services: Service[]; put: (app: DeployApp) => void; putExternal: (e: External) => void; onclose: () => void }
   let { project, services, put, putExternal, onclose }: Props = $props()
@@ -79,7 +80,7 @@
 
 <Modal title={kind === null ? 'Add a service' : kind === 'app' ? 'Container image' : `Connect ${EXTERNALS[kind].label}`} {onclose}>
   {#if kind === null}
-    <Input variant="accent" class="mb-3" type="search" bind:value={find} placeholder="What would you like to add?" aria-label="Find a kind of service" autocomplete="off" />
+    <SearchInput class="mb-3" bind:value={find} placeholder="What would you like to add?" aria-label="Find a kind of service" />
     <ul class="grid gap-0.5">
       {#each shown as c (c.key)}
         <li>

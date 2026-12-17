@@ -23,6 +23,7 @@ Modules: agent, alert, auth, hub, project, server, service, storage, user.
 - A component owns its look. A caller passes data, a `variant` or `size`, and classes that only place it (`mt-4`, `w-full`, `flex-1`).
 - A missing look becomes a variant of the atom, never a class at the caller.
 - Write `<Button>`, `<Input>`, `<Textarea>` and `<NativeSelect>`, not the elements with `.btn` or `.input`. One exception: the field of `service-reference-input`, which grows with its text and holds a button.
+- Every search or filter field is the `search-input` molecule, which brings the search icon.
 - What a page shows (range, tab, filter of a list) lives in the address. The filter inside an open menu does not.
 - The first load stays under 80 kB of JavaScript (gzip). Views, dialogs and charts load when they open.
 
@@ -31,7 +32,7 @@ Modules: agent, alert, auth, hub, project, server, service, storage, user.
 | Atom | `variant` | `size` |
 |---|---|---|
 | Button, a link when it has `href` | `outline` (default), `primary`, `danger`, `accent`, `joined` (ends a field), `icon` | `md`, `sm` |
-| Input | `text` (default), `code`, `search`, `accent`, `joined` (has a button behind it) | `md`, `sm` (as high as a button) |
+| Input | `text` (default), `code`, `search`, `joined` (has a button behind it) | `md`, `sm` (as high as a button) |
 | Textarea | `text` (default), `code`, `prose` | |
 | Ring | | `md`, `lg` |
 

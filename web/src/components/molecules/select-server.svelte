@@ -1,12 +1,12 @@
 <script lang="ts">
   import { mutedText } from '../../alerts'
   import { byTrouble, highest, statusText, switchHref } from '../../nav'
-  import Input from '../atoms/input.svelte'
   import { route } from '../../router.svelte'
   import { isAdmin, store } from '../../store.svelte'
   import type { ServerSummary } from '../../types'
   import Icon from '../atoms/icon.svelte'
   import Menu from './menu.svelte'
+  import SearchInput from './search-input.svelte'
   import StatusMark from '../atoms/status-mark.svelte'
 
   /** small: only the icon, for the folded side bar. */
@@ -53,7 +53,7 @@
   {#snippet top()}
     {#if servers.length >= FILTER_FROM}
       <div class="border-b p-2">
-        <Input type="search" bind:value={filter} placeholder="Find a server" aria-label="Find a server" autocomplete="off" spellcheck="false" />
+        <SearchInput bind:value={filter} placeholder="Find a server" aria-label="Find a server" />
       </div>
     {/if}
   {/snippet}
