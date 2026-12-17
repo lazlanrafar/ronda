@@ -58,10 +58,18 @@
 
   // Once the size is known. Later only the person moves the view, or the panel that opens.
   let shown = false
+  /** The view before the panel opened, or null when the page opened with the panel: closing it goes back there. */
+  let before: Camera | null | undefined
   $effect(() => {
-    if (!width || !height || (shown && !selected)) return
+    if (!width || !height) return
+    if (shown && !selected) {
+      if (before !== undefined) untrack(() => look(before ?? whole()))
+      before = undefined
+      return
+    }
     const [first, card] = [!shown, selected ? untrack(() => boxes.get(selected)) : undefined]
     shown = true
+    if (card && before === undefined) before = first ? null : untrack(() => camera)
     untrack(() => {
       if (first) showAll(false)
       // Opened with the panel: readable is worth more than complete.
