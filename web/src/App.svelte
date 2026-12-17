@@ -7,7 +7,7 @@
   import SearchLauncher from './components/organisms/search/search-launcher.svelte'
   import Lazy from './components/molecules/lazy.svelte'
   import ThemeMenu from './components/molecules/theme-menu.svelte'
-  import { agentsRoute, inTrouble, projectRoute, serverRoute, SERVER_PAGES } from './nav'
+  import { agentsRoute, inTrouble, projectRoute, PROJECT_TITLES, serverRoute, SERVER_PAGES } from './nav'
   import { route } from './router.svelte'
   import { follow, isAdmin, loadMe, store, watchServer } from './store.svelte'
   import AlertListView from './views/alert/alert-list-view.svelte'
@@ -19,7 +19,10 @@
   const at = $derived(serverRoute(path))
   const project = $derived(projectRoute(path))
   const agents = $derived(agentsRoute(path))
-  const projectName = $derived(store.projects?.find((p) => p.id === project?.id)?.name)
+  const known = $derived(store.projects?.find((p) => p.id === project?.id))
+  const projectName = $derived(known?.name)
+  // The canvas names its server before it, a page of the project its project.
+  const projectParent = $derived(project?.page === 'canvas' ? store.servers?.find((s) => s.id === known?.server_id)?.name : projectName)
   const current = $derived(store.servers?.find((s) => s.id === at?.id))
   // Loaded when first opened. The last ones are for admins only.
   const pages: Record<string, [title: string, load: () => Promise<{ default: Component }>, admin?: boolean]> = {
@@ -40,7 +43,7 @@
     : path === '/oauth/authorize' ? 'Connect an AI agent'
     : page ? page[0]
     : projects ? 'Projects'
-    : project ? (projectName ?? 'Project')
+    : project ? (project.page === 'canvas' ? (projectName ?? 'Project') : PROJECT_TITLES[project.page])
     : path === '/alerts' ? 'Alerts'
     : agents && store.agents !== false ? (agents.proposal ? 'Proposal' : 'AI agents')
     : at && store.servers && !current ? 'Server not found'
@@ -107,12 +110,12 @@
   <Lazy load={() => import('./views/auth/auth-login-view.svelte')} />
 {:else if path === '/oauth/authorize'}
   <Lazy load={() => import('./views/agent/agent-consent-view.svelte')} />
-{:else if project}
-  <Lazy load={() => import('./views/project/project-view.svelte')}>{#snippet children(Project)}{#key project.id}<Project at={project} {tools} {logout} />{/key}{/snippet}</Lazy>
 {:else}
-  <AppShell {current} {title} {tools} {logout}>
-    <!-- The projects have their number and a button beside the title. -->
-    {#if page === pages['/']}
+  <AppShell {current} {title} parent={project ? projectParent : undefined} full={project?.page === 'canvas' && !denied} {tools} {logout}>
+    <!-- The projects have their number and a button beside the title. A project names itself. -->
+    {#if project}
+      <!-- Nothing here: the canvas fills the shell. -->
+    {:else if page === pages['/']}
       <!-- The top bar and the menu name the first page already. -->
       <h1 class="sr-only">{title}</h1>
     {:else if !projects || !store.projects}
@@ -122,12 +125,14 @@
       </div>
     {/if}
     {#if !store.live || store.error}
-      <p role="status" class="text-warn border-warn mb-4 border px-3 py-2 text-xs">
+      <p role="status" class="text-warn border-warn border px-3 py-2 text-xs {project?.page === 'canvas' ? 'absolute top-4 left-1/2 z-30 -translate-x-1/2 bg-bg' : 'mb-4'}">
         {store.error || 'Live updates stopped. Trying to reconnect.'}
       </p>
     {/if}
     {#if denied}
       <NotFound title="Page not found" note="Nothing lives at this address." />
+    {:else if project}
+      <Lazy load={() => import('./views/project/project-view.svelte')}>{#snippet children(Project)}{#key project.id}<Project at={project} />{/key}{/snippet}</Lazy>
     {:else if path === '/alerts'}
       <AlertListView />
     {:else if page}

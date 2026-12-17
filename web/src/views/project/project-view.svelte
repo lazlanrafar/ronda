@@ -1,11 +1,10 @@
 <script lang="ts">
-  import { onMount, tick, type Snippet } from 'svelte'
+  import { onMount, tick } from 'svelte'
   import { absent, api, message } from '../../api'
   import Button from '../../components/atoms/button.svelte'
   import ProjectCanvas from '../../components/organisms/project/project-canvas.svelte'
   import ProjectChanges from '../../components/organisms/project/project-changes.svelte'
   import Icon from '../../components/atoms/icon.svelte'
-  import ProjectShell from '../../components/layouts/project-shell.svelte'
   import Lazy from '../../components/molecules/lazy.svelte'
   import AgentProposalMark from '../../components/organisms/agent/agent-proposal-mark.svelte'
   import ServiceList from '../../components/organisms/service/service-list.svelte'
@@ -17,7 +16,7 @@
   import type { DeployApp, External, Project } from '../../types'
   import NotFound from '../../components/molecules/not-found.svelte'
 
-  let { at, tools, logout }: { at: NonNullable<ReturnType<typeof projectRoute>>; tools: Snippet; logout: () => void } = $props()
+  let { at }: { at: NonNullable<ReturnType<typeof projectRoute>> } = $props()
 
   const id = $derived(at.id)
   const path = $derived(`/projects/${encodeURIComponent(id)}`)
@@ -30,7 +29,6 @@
 
   const all = $derived(project ? servicesOf(project) : [])
   const service = $derived(all.find((s) => s.id === at.service))
-  const server = $derived(store.servers?.find((s) => s.id === project?.server_id))
   // A small screen starts with the list. The choice of the person wins.
   const asList = $derived((route.current.query.get('view') ?? (small ? 'list' : 'canvas')) === 'list')
 
@@ -130,12 +128,11 @@
 
 <svelte:window {onkeydown} />
 
-<ProjectShell {id} page={at.page} name={project?.name} {server} {tools} {logout}>
   {#if gone}
     <h1 class="sr-only">Project not found</h1>
-    <div class="p-4 lg:p-10"><NotFound title="Project not found" note="No project has this address. It may have been deleted." /></div>
+    <div class={at.page === 'canvas' ? 'p-4 lg:p-8' : ''}><NotFound title="Project not found" note="No project has this address. It may have been deleted." /></div>
   {:else if !project}
-    <p class="p-4 lg:p-10 {error ? 'text-bad' : 'text-muted-ink'}" role={error ? 'alert' : 'status'}>{error || 'Loading project.'}</p>
+ <p class="{at.page === 'canvas' ? 'p-4 lg:p-8' : ''} {error ? 'text-bad' : 'text-muted-ink'}" role={error ? 'alert' : 'status'}>{error || 'Loading project.'}</p>
   {:else if at.page === 'canvas'}
     <h1 class="sr-only">{project.name}</h1>
     <div class="absolute inset-0" inert={!!service && !wide}>
@@ -177,9 +174,9 @@
     {/if}
   {:else}
     {#key at.page}
-      <div class="absolute inset-0 overflow-y-auto px-4 pt-5 pb-8 lg:px-10 lg:pt-10">
-        <div class="mx-auto max-w-6xl">
-          <h1 class="mb-5 text-xl lg:mb-8 lg:text-[28px]/9 lg:tracking-[-0.01em]">{PROJECT_TITLES[at.page]}</h1>
+      <div>
+        <div>
+          <h1 class="page-title mb-8">{PROJECT_TITLES[at.page]}</h1>
           {#if at.page === 'metrics'}
             <Lazy load={() => import('./project-metrics-view.svelte')}>{#snippet children(Metrics)}<Metrics services={all} server={project!.server_id} />{/snippet}</Lazy>
           {:else if !isAdmin()}
@@ -193,7 +190,6 @@
       </div>
     {/key}
   {/if}
-</ProjectShell>
 
 {#if adding && project}
   <Lazy load={() => import('../../components/organisms/service/service-add.svelte')}>

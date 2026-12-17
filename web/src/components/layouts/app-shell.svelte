@@ -24,12 +24,16 @@
   type Props = {
     current: ServerSummary | undefined
     title: string
+    /** Muted before the title. The server by default. */
+    parent?: string
+    /** The content fills what is below the top bar, without padding, for a canvas. */
+    full?: boolean
     /** The right end of the top bar. */
     tools: Snippet
     logout: () => void
     children: Snippet
   }
-  let { current, title, tools, logout, children }: Props = $props()
+  let { current, title, parent = current?.name, full = false, tools, logout, children }: Props = $props()
   let drawer = $state<HTMLDialogElement>()
   function fold() {
     folded = !folded
@@ -78,14 +82,19 @@
       <Button variant="icon" class="-ml-2 lg:hidden" aria-label="Open menu" onclick={() => drawer?.showModal()}><Icon name="sidebar" /></Button>
       <Button variant="icon" class="max-lg:hidden" aria-label={folded ? 'Open the side bar' : 'Fold the side bar'} onclick={fold}><Icon name="sidebar" /></Button>
       <p class="mr-auto flex min-w-0 gap-1.5 pr-2 font-medium">
-        {#if current}<span class="text-muted-ink truncate max-sm:hidden" title={current.name}>{current.name}</span><span class="text-muted-ink max-sm:hidden" aria-hidden="true">/</span>{/if}
+        {#if parent}<span class="text-muted-ink truncate max-sm:hidden" title={parent}>{parent}</span><span class="text-muted-ink max-sm:hidden" aria-hidden="true">/</span>{/if}
         <span class="truncate">{title}</span>
       </p>
       {@render tools()}
     </div>
   </header>
   <!-- below-bar: where content that sticks or is jumped to stays clear of the top bar, with the space of pt-7. -->
-  <main tabindex="-1" class="safe-x safe-bottom pt-7 [--below-bar:calc(4.75rem+env(safe-area-inset-top))] lg:px-8 lg:[--below-bar:calc(5.25rem+env(safe-area-inset-top))]">
+  <main
+    tabindex="-1"
+    class={full
+      ? 'relative h-[calc(100dvh-3rem-env(safe-area-inset-top))] overflow-clip lg:h-[calc(100dvh-3.5rem-env(safe-area-inset-top))]'
+      : 'safe-x safe-bottom pt-7 [--below-bar:calc(4.75rem+env(safe-area-inset-top))] lg:px-8 lg:[--below-bar:calc(5.25rem+env(safe-area-inset-top))]'}
+  >
     {@render children()}
   </main>
 </div>

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { agentsRoute, serverHref, SERVER_PAGES } from '../../nav'
+  import { agentsRoute, projectHref, projectRoute, PROJECT_ICONS, PROJECT_PAGES, PROJECT_TITLES, serverHref, SERVER_PAGES } from '../../nav'
   import { route } from '../../router.svelte'
   import { isAdmin, store } from '../../store.svelte'
   import type { ServerSummary } from '../../types'
@@ -10,6 +10,8 @@
   let { current, logout, folded = false }: { current: ServerSummary | undefined; logout: () => void; folded?: boolean } = $props()
 
   const path = $derived(route.current.path)
+  const project = $derived(projectRoute(path))
+  const projectName = $derived(store.projects?.find((p) => p.id === project?.id)?.name)
 </script>
 
 {#snippet link(href: string, label: string, icon: IconName, on = path === href, count = 0)}
@@ -27,7 +29,10 @@
   {@render link('/', 'Servers', 'server', path === '/' || path === '/servers')}
   {#if store.deploys}{@render link('/projects', 'Projects', 'canvas')}{/if}
   {#if store.agents}{@render link('/agents', 'AI agents', 'agent', !!agentsRoute(path), store.proposals.length)}{/if}
-  {#if current}
+  {#if project}
+    {@render group(projectName ?? 'Project')}
+    {#each PROJECT_PAGES.filter((page) => isAdmin() || page === 'canvas' || page === 'metrics') as page (page)}{@render link(projectHref(project.id, page), PROJECT_TITLES[page], PROJECT_ICONS[page], project.page === page)}{/each}
+  {:else if current}
     {@render group(current.name)}
     {#each SERVER_PAGES.filter(([page]) => page !== 'settings' || isAdmin()) as [page, label, icon] (page)}{@render link(serverHref(current.id, page), label, icon)}{/each}
   {:else}
