@@ -118,7 +118,7 @@
 
 {#snippet changes()}
   <ul class="grid grid-cols-[minmax(0,1fr)] gap-3">
-    {#each list as { c, warn } (c.what)}
+    {#each list as { c, warn }}
       <li class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3 border p-4">
         <h3 class="flex flex-wrap items-center gap-2">
           <Badge tone={c.how === 'removed' ? 'bad' : c.how === 'added' ? 'ok' : ''}>{HOW[c.how]}</Badge>
@@ -142,7 +142,7 @@
           </div>
         {:else if c.open}<p class="text-muted-ink text-xs">The agent left the value to the admin.</p>{/if}
         {#if hiddenBefore(c)}<p class="text-muted-ink text-xs">{c.how === 'removed' ? 'The value it has now is gone with it.' : 'It replaces a value that Temuku does not show.'}</p>{/if}
-        {#each warn as w (w)}<p class="text-warn flex gap-2 text-xs [overflow-wrap:anywhere]"><span class="mt-px"><Icon name="alert" /></span><span><span class="font-medium">Temuku:</span> {w}</span></p>{/each}
+        {#each warn as w}<p class="text-warn flex gap-2 text-xs [overflow-wrap:anywhere]"><span class="mt-px"><Icon name="alert" /></span><span><span class="font-medium">Temuku:</span> {w}</span></p>{/each}
       </li>
     {:else}
       <li class="text-muted-ink">No changes.</li>
