@@ -185,7 +185,7 @@
   {@const on = proposal.decided_at ? ` on ${dateTime(proposal.decided_at)}` : ''}
   <div class="max-w-4xl">
     <!-- It sticks once the proposal is no longer open, so that somebody who fills in a field further down sees it at once. -->
-    <div bind:this={banner} tabindex="-1" role="status" class="bg-card mb-8 flex flex-wrap items-center gap-x-3 gap-y-2 border px-4 py-3 outline-none {open ? '' : 'sticky top-16 z-10 shadow-lg'} {proposal.status === 'outdated' ? 'border-warn' : ''}">
+    <div bind:this={banner} tabindex="-1" role="status" class="card bg-card mb-8 flex flex-wrap items-center gap-x-3 gap-y-2 border px-4 py-3 outline-none {open ? '' : 'sticky top-16 z-10 shadow-lg'} {proposal.status === 'outdated' ? 'border-warn' : ''}">
       <Badge {tone}>{text}</Badge>
       <p class="min-w-0 flex-1 basis-60 break-words">
         {#if open}Nothing changes until an admin approves it. It ends on {dateTime(proposal.expires_at)}.

@@ -14,7 +14,7 @@
   let { icon, label, value, aside = '', note, tone = '' }: Props = $props()
 </script>
 
-<div class="bg-card grid min-w-0 content-start gap-1 border px-5 py-4">
+<div class="card bg-card grid min-w-0 content-start gap-1 border px-5 py-4">
   <p class="text-muted-ink flex items-center gap-2 text-sm"><Icon name={icon} />{label}</p>
   <p class="flex flex-wrap items-baseline gap-x-2">
     <span class="text-2xl font-semibold tracking-[-0.04em] {TONE_TEXT[tone]}">{value}</span>

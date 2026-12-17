@@ -48,7 +48,7 @@
   {#each meters(server) as m (m.key)}
     <button
       type="button"
-      class="bg-card hover:border-field grid min-w-0 content-start justify-items-center gap-2 border text-center text-xs {metric === m.key ? 'border-ink!' : ''}"
+      class="card bg-card hover:border-field grid min-w-0 content-start justify-items-center gap-2 border text-center text-xs {metric === m.key ? 'border-ink!' : ''}"
       aria-pressed={metric === m.key}
       onclick={() => pick(m.key)}
     >
@@ -66,7 +66,7 @@
   {/each}
   <button
     type="button"
-    class="bg-card hover:border-field grid min-w-0 content-start justify-items-center gap-2 border text-center text-xs {metric === 'net' ? 'border-ink!' : ''}"
+    class="card bg-card hover:border-field grid min-w-0 content-start justify-items-center gap-2 border text-center text-xs {metric === 'net' ? 'border-ink!' : ''}"
     aria-pressed={metric === 'net'}
     onclick={() => pick('net')}
   >

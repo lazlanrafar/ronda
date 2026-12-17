@@ -26,7 +26,7 @@
   {/if}
 {/snippet}
 
-<section class="bg-card relative min-w-0 border p-4 sm:p-6" aria-label="History">
+<section class="card bg-card relative min-w-0 border p-4 sm:p-6" aria-label="History">
   <div class="mb-4 flex sm:absolute sm:top-6 sm:right-6 sm:mb-0"><RangePicker /></div>
   {#if h.error}<p role="alert" class="alert">{h.error}</p>{/if}
   {#if h.points?.length}

@@ -15,9 +15,9 @@
 
 <ul class="grid grid-cols-[repeat(auto-fill,minmax(min(100%,19rem),1fr))] gap-4">
   {#each projects as p (p.id)}
-    <li class="bg-card hover:border-primary/60 relative flex min-h-52 min-w-0 flex-col border p-5">
+    <li class="card bg-card hover:border-primary/60 relative flex min-h-52 min-w-0 flex-col border p-5">
       <!-- The link covers the whole card. -->
-      <h3 class="truncate text-base font-medium"><a class="after:absolute after:inset-0" href={projectHref(p.id)} title={p.name}>{p.name}</a></h3>
+      <h3 class="truncate text-[13px] font-medium"><a class="after:absolute after:inset-0" href={projectHref(p.id)} title={p.name}>{p.name}</a></h3>
       {#if showServer}<p class="text-muted-ink truncate text-xs">{store.servers?.find((s) => s.id === p.server_id)?.name ?? ''}</p>{/if}
       <ul class="dots my-4 flex flex-1 flex-wrap content-center items-center justify-center gap-2 rounded-md" aria-label="Services">
         {#each p.services.slice(0, FEW) as s (s.id)}

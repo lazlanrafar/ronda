@@ -6,7 +6,7 @@
   let { icon, title, note = '', actions, children }: Props = $props()
 </script>
 
-<section class="bg-card min-w-0 border">
+<section class="card bg-card min-w-0 border">
   <header class="flex flex-wrap items-center gap-x-3 gap-y-2 px-5 pt-4">
     <span class="text-muted-ink"><Icon name={icon} /></span>
     <div class="min-w-0 flex-1 basis-44">

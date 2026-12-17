@@ -12,7 +12,7 @@
   let { server: s, cpu }: { server: ServerSummary; cpu: (number | null)[] | undefined } = $props()
 </script>
 
-<li class="bg-card hover:border-primary/60 relative flex min-w-0 flex-col gap-5 border p-5">
+<li class="card bg-card hover:border-primary/60 relative flex min-w-0 flex-col gap-5 border p-5">
   <div class="flex items-start gap-3">
     <span class="text-muted-ink mt-0.5 shrink-0"><Icon name="server" /></span>
     <div class="grid min-w-0 gap-1.5">

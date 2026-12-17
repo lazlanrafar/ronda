@@ -67,7 +67,7 @@
 
 {#each data.parts as part, i (part.kind)}
   {@const shown = all[part.kind] ? part.items : part.items.slice(0, FEW)}
-  <details class="group bg-card min-w-0 border" bind:open={() => opened[part.kind] ?? i === 0, (v) => (opened[part.kind] = v)}>
+  <details class="card group bg-card min-w-0 border" bind:open={() => opened[part.kind] ?? i === 0, (v) => (opened[part.kind] = v)}>
     <summary class="hover:bg-muted flex min-h-14 list-none items-center gap-3 px-4 py-2.5 sm:px-6 [&::-webkit-details-marker]:hidden">
       <span class="bg-tile text-muted-ink grid size-[34px] shrink-0 place-items-center border"><Icon name={part.kind === 'folder' ? 'project' : part.kind} /></span>
       <span class="min-w-0 flex-1">

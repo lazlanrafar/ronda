@@ -143,7 +143,8 @@
   </dialog>
   <div class="transition-[padding] duration-200 {folded ? 'lg:pl-12' : 'lg:pl-64'}">
     <header class="bg-bg safe-x safe-top sticky top-0 z-10 border-b lg:pr-3 lg:pl-2">
-      <div class="flex h-14 items-center gap-1">
+      <!-- One pixel less, for the line below. -->
+      <div class="flex h-[47px] items-center gap-1 lg:h-[55px]">
         <button class="icon-btn -ml-2 lg:hidden" aria-label="Open menu" onclick={() => drawer?.showModal()}><Icon name="sidebar" /></button>
         <button class="icon-btn max-lg:hidden" aria-label={folded ? 'Open the side bar' : 'Fold the side bar'} onclick={fold}><Icon name="sidebar" /></button>
         <p class="mr-auto flex min-w-0 gap-1.5 pr-2 font-medium">
@@ -153,11 +154,10 @@
         {@render tools()}
       </div>
     </header>
-    <main tabindex="-1" class="safe-x safe-bottom pt-5 lg:px-8 lg:pt-7">
-      <div class="mx-auto max-w-[90rem]">
+    <main tabindex="-1" class="safe-x safe-bottom pt-7 lg:px-8">
       <!-- The projects have their number and a button beside the title. -->
       {#if page || path !== '/' || !store.projects}
-        <div class="mb-5 lg:mb-7">
+        <div class="mb-8">
           <h1 class="page-title">{title}</h1>
           {#if current}<p class="text-muted-ink text-sm break-words sm:hidden">{current.name}</p>{/if}
         </div>
@@ -185,7 +185,6 @@
       {:else}
         <NotFound title="Page not found" note="Nothing lives at this address." />
       {/if}
-      </div>
     </main>
   </div>
   {#if store.adding && isAdmin()}

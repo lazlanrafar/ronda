@@ -15,7 +15,7 @@
     {@const config = s.app?.config}
     {@const changes = config?.pending ? countChanges([config]) : 0}
     {@const users = services.filter((x) => x.id !== s.id && x.uses.includes(s.id)).map((x) => x.name)}
-    <li class="hover:border-field relative grid min-w-0 gap-2 border p-4 {changes ? (s.app?.status === 'new' ? 'tint-ok' : 'tint-s2') : 'bg-card'}">
+    <li class="card hover:border-field relative grid min-w-0 gap-2 border p-4 {changes ? (s.app?.status === 'new' ? 'tint-ok' : 'tint-s2') : 'bg-card'}">
       <div class="flex items-center gap-3">
         <span class="text-muted-ink"><Icon name={s.icon} /></span>
         <h2 class="min-w-0 flex-1 truncate text-base"><a data-card={s.id} class="after:absolute after:inset-0" href={serviceHref(project, s.id)}>{s.name}</a></h2>
