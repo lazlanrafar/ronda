@@ -8,7 +8,7 @@ use crate::{
     deploy::{self, actor, Config},
     deploy_api, live, monitor,
     projects::{self, Change},
-    projects_api, vault, App, Shared,
+    projects_api, references, vault, App, Shared,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -436,6 +436,14 @@ pub async fn approve(State(app): State<Shared>, Extension(user): Extension<User>
         let (project, server) = (proposal.project_id.parse().unwrap_or_default(), proposal.server_id.parse().unwrap_or_default());
         let target = proposal.app_id.as_ref().and_then(|id| id.parse().ok());
         let changed = carry_out(app, &tx, user, project, target, &wanted)?;
+        // A service can have got another name since it was proposed.
+        let env = references::resolve(&projects::load(app, &tx, project)?.scope, &deploy::find(&tx, user, &changed.to_string())?.name);
+        for (key, value) in env.iter().filter(|(key, _)| wanted.env.set.contains_key(*key)) {
+            if let Err(b) = value {
+                let message = format!("{key} needs {}, which {}. Nothing was saved. Correct that first, or reject the proposal.", b.reference, b.why);
+                return Err(ApiError::conflict("broken_reference", &message));
+            }
+        }
         let different = projects::refresh(app, &tx, project)?;
         tx.execute("UPDATE proposals SET app_id = ? WHERE id = ?", [changed, proposal.key])?;
         decide(app, &tx, user, &proposal, "approved", None)?;

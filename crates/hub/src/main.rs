@@ -71,6 +71,7 @@ pub struct App {
     pub codes: Mutex<oauth::Codes>,
     pub token_requests: Mutex<oauth::Requests>,
     pub hashing: Semaphore,
+    pub downloads: Arc<Semaphore>,
     pub started: i64,
     pub telegram_api: String,
     /// The time the tests set; 0 is the real one.
@@ -97,6 +98,7 @@ impl App {
             codes: Mutex::default(),
             token_requests: Mutex::default(),
             hashing: Semaphore::new(1),
+            downloads: Arc::new(Semaphore::new(api::DOWNLOADS)),
             started,
             telegram_api: "https://api.telegram.org".into(),
             #[cfg(test)]
@@ -144,7 +146,8 @@ impl App {
     }
 }
 
-/// A panic while the lock was held rolled its transaction back, so the value is still good.
+/// Only in tests can a panic leave the lock behind: a release ends as a whole and is started again, because a hub
+/// whose thread for alerts died would look healthy.
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }

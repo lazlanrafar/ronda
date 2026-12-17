@@ -400,6 +400,12 @@ ALTER TABLE deploys ADD COLUMN connection_id INTEGER;
 ALTER TABLE outbox ADD COLUMN who TEXT;
 -- When this user's connections sent a message within the last hour.
 ALTER TABLE users ADD COLUMN told TEXT NOT NULL DEFAULT '[]';
+","
+-- Asked for before the hub wrote down by which connection, so the end of that connection would not drop them.
+UPDATE deploys SET status = 'superseded', message = 'It waited while the hub was updated. Ask for it again.', finished_at = unixepoch(), spec = NULL
+  WHERE agent AND connection_id IS NULL AND status = 'queued';
+-- The history keeps so many lines of each person and app.
+CREATE INDEX deploy_activity_by ON deploy_activity (server_id, by, app, id);
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,
@@ -445,9 +451,19 @@ fn ids(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<i64>> {
     conn.prepare_cached(sql)?.query_map([], |r| r.get(0))?.collect()
 }
 
+/// Drops what is older or newer. Two statements, because one with OR would read every row.
+fn keep(conn: &Connection, table: &str, owner: &str, id: i64, from: i64, to: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!("DELETE FROM {table} WHERE {owner} = ? AND t < ?"))?.execute([id, from])?;
+    conn.prepare_cached(&format!("DELETE FROM {table} WHERE {owner} = ? AND t > ?"))?.execute([id, to]).map(drop)
+}
+
 /// Recomputes hourly averages from the last stored hour on, drops what is past retention and renews the disk forecasts.
 /// `lock` is taken once per server, so reports are not held up for long.
 pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Result<()> {
+    // In whole hours: the last stored hour is computed again at every run, from what is still there.
+    let (day, month) = ((now - DAY) / 3600 * 3600, now - 30 * DAY);
+    // Left by a clock that was wrong. They would count as the last stored hour until that time comes.
+    let ahead = now + 3600;
     let servers = ids(&crate::lock(lock), "SELECT id FROM servers")?;
     for id in servers {
         let mut conn = crate::lock(lock);
@@ -459,8 +475,8 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
              GROUP BY t / 3600",
         )?
         .execute([id])?;
-        tx.execute("DELETE FROM samples WHERE server_id = ? AND t < ?", params![id, now - DAY])?;
-        tx.execute("DELETE FROM samples_hourly WHERE server_id = ? AND t < ?", params![id, now - 30 * DAY])?;
+        keep(&tx, "samples", "server_id", id, day, ahead)?;
+        keep(&tx, "samples_hourly", "server_id", id, month, ahead)?;
         let groups: Vec<i64> = tx
             .prepare_cached("SELECT id FROM groups WHERE server_id = ?")?
             .query_map([id], |r| r.get(0))?
@@ -473,10 +489,8 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
                  GROUP BY t / 3600",
             )?
             .execute([group])?;
-            tx.prepare_cached("DELETE FROM group_samples WHERE group_id = ? AND t < ?")?
-                .execute(params![group, now - DAY])?;
-            tx.prepare_cached("DELETE FROM group_samples_hourly WHERE group_id = ? AND t < ?")?
-                .execute(params![group, now - 30 * DAY])?;
+            keep(&tx, "group_samples", "group_id", group, day, ahead)?;
+            keep(&tx, "group_samples_hourly", "group_id", group, month, ahead)?;
         }
         // Containers get a new name on each deploy: forget the ones with no history left.
         tx.execute(

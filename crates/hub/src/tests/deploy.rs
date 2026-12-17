@@ -749,6 +749,7 @@ async fn hostile_input_is_refused() {
         json!({ "health_secs": 0 }),
         json!({ "stop_secs": 0 }),
         json!({ "port": 80, "blocked_paths": ["/"] }),
+        json!({ "port": 80, "domains": ["a.test"], "blocked_paths": ["/.well-known"] }),
         json!({ "stop_secs": 100_000 }),
         json!({ "memory_mb": 1 }),
         json!({ "privileged": true }),
@@ -1036,4 +1037,26 @@ fn data_of_v0_5_0_stays() {
     assert_eq!(kept, ("https://hooks.test/x".into(), "ann".into(), "shop".into(), 1));
     assert!(deploy::list(&conn, None, None).unwrap().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failed_deploys_do_not_push_out_what_worked() {
+    let hub = Hub::ready().await;
+    let (server, _) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let mut good = Vec::new();
+    for tag in ["v1", "v2"] {
+        good.push(ask(&hub, &app, json!({ "tag": tag })).await);
+        let conn = hub.app.conn();
+        conn.execute("UPDATE deploys SET status = 'succeeded', started_at = 1, finished_at = 2, digest = ? WHERE id = ?", [DIGEST, &good[good.len() - 1]]).unwrap();
+        conn.execute("UPDATE deploy_apps SET current_id = ? WHERE id = ?", [good.last().unwrap(), &app]).unwrap();
+    }
+    hub.app.conn().execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250)
+         INSERT INTO deploys (app_id, kind, tag, by, status, created_at, started_at, finished_at) SELECT ?, 'deploy', 'bad', 'GitHub Actions', 'failed', 1, 1, 2 FROM n",
+        [&app],
+    ).unwrap();
+    ask(&hub, &app, json!({ "tag": "v3" })).await;
+    assert_eq!(count(&hub, "SELECT count(*) FROM deploys"), 202, "the last 200, and what can be brought back");
+    ask(&hub, &app, json!({ "rollback_to": good[0] })).await;
 }

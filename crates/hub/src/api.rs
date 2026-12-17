@@ -7,7 +7,7 @@ use crate::{
     mcp, monitor, notify, oauth, projects, projects_api, proposals, users, App, Shared, VERSION,
 };
 use axum::{
-    body::to_bytes,
+    body::{to_bytes, Body as Content},
     extract::{FromRequest, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     middleware::{self, Next},
@@ -21,8 +21,11 @@ use axum::{
 use futures_util::stream::{self, Stream};
 use rusqlite::params;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::{collections::VecDeque, convert::Infallible, fmt::Display, sync::Arc, time::Duration};
-use tokio::sync::broadcast::error::RecvError;
+use std::{collections::VecDeque, convert::Infallible, fmt::Display, fs::File, io::Read, sync::Arc, time::Duration};
+use tokio::{
+    sync::{broadcast::error::RecvError, mpsc},
+    time::timeout,
+};
 
 // ---- errors
 
@@ -112,14 +115,13 @@ pub fn same_origin(app: &App, headers: &HeaderMap) -> bool {
     }
     let text = |name: HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
     let origin = text(header::ORIGIN).unwrap_or_default();
+    // Without the usual port, as browsers send it.
     let public = app.config.public_url.as_str();
     if public.is_empty() {
         let host = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"));
         return host.is_some() && host == text(header::HOST);
     }
-    // Browsers leave the default port out.
-    let port = if public.starts_with("https://") { ":443" } else { ":80" };
-    origin == public.strip_suffix(port).unwrap_or(public)
+    origin == public
 }
 
 /// A foreign page cannot send JSON or a custom header without a preflight, which the hub never answers.
@@ -308,15 +310,44 @@ async fn download(State(app): State<Shared>, Path(file): Path<String>) -> Respon
     if !FILES.contains(&file.as_str()) {
         return ApiError::not_found("This download does not exist. Agent and deployer run on Linux, amd64 and arm64.").into_response();
     }
-    if let Some(dir) = app.config.agent_dir.clone() {
-        let path = dir.join(&file);
-        let bytes = app.blocking(move |_| Ok(std::fs::read(path).ok())).await;
-        if let Ok(Some(bytes)) = bytes {
-            return ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response();
-        }
+    if let Some(answer) = own_file(&app, &file).await {
+        return answer;
     }
     let url = format!("{}/releases/download/v{VERSION}/{file}", env!("CARGO_PKG_REPOSITORY"));
     (StatusCode::FOUND, [(header::LOCATION, url)]).into_response()
+}
+
+/// Anybody can ask for a file and then not read it, so only so many at once, and not for long.
+pub const DOWNLOADS: usize = 16;
+const DOWNLOAD: Duration = Duration::from_secs(300);
+
+/// Sends a file in pieces. None when the hub does not have it or sends too many already: GitHub has the same ones.
+async fn own_file(app: &Shared, name: &str) -> Option<Response> {
+    let path = app.config.agent_dir.as_ref()?.join(name);
+    let place = app.downloads.clone().try_acquire_owned().ok()?;
+    let open = move || File::open(path).and_then(|file| Ok((file.metadata()?.len(), file))).ok();
+    let (size, mut file) = app.blocking(move |_| Ok(open())).await.ok()??;
+    let (pieces, rest) = mpsc::channel(1);
+    let app = app.clone();
+    // A task of its own: the server does not ask for the next piece while the client does not read.
+    tokio::spawn(timeout(DOWNLOAD, async move {
+        let _place = place;
+        loop {
+            let read = move |_: &App| {
+                let mut piece = vec![0; 64 * 1024];
+                let n = file.read(&mut piece).map_err(|e| ApiError::internal("download", e))?;
+                piece.truncate(n);
+                Ok((file, piece))
+            };
+            let Ok((again, piece)) = app.blocking(read).await else { return };
+            file = again;
+            if piece.is_empty() || pieces.send(Ok::<_, Infallible>(piece)).await.is_err() {
+                return;
+            }
+        }
+    }));
+    let body = Content::from_stream(stream::unfold(rest, |mut rest| async { rest.recv().await.map(|piece| (piece, rest)) }));
+    Some(([(header::CONTENT_TYPE, "application/octet-stream".to_owned()), (header::CONTENT_LENGTH, size.to_string())], body).into_response())
 }
 
 /// The hash of the token in the Authorization header.
@@ -395,6 +426,7 @@ async fn create_server(State(app): State<Shared>, Body(body): Body<NewServer>) -
         let conn = app.conn();
         conn.execute("INSERT INTO servers (name, token_hash, created_at) VALUES (?, ?, ?)", params![name, auth::sha256(&token), app.now()])?;
         let server = monitor::load_summary(&conn, monitor::server(&conn, conn.last_insert_rowid())?, app.now())?;
+        app.publish(&server);
         Ok(Json(Enrolled { server, install_command }))
     })
     .await
@@ -467,6 +499,8 @@ async fn delete_server(State(app): State<Shared>, Path(id): Path<String>) -> Res
         conn.execute("DELETE FROM servers WHERE id = ?", [id])?;
         live::disconnect(app, id);
         deployer::disconnect(app, id);
+        // An error only means that no browser is listening.
+        let _ = app.events.send(live::Event::Deleted { id });
         app.access_changed();
         Ok(StatusCode::NO_CONTENT)
     })
@@ -830,6 +864,7 @@ async fn events(
         tokio::select! {
             event = rx.recv() => match event {
                 Ok(live::Event::Server { id, json }) if allowed(id) => queue.push_back(("server", json)),
+                Ok(live::Event::Deleted { id }) if allowed(id) => queue.push_back(("server_deleted", serde_json::json!({ "id": id.to_string() }).to_string().into())),
                 Ok(live::Event::Live { id, brief, full }) if allowed(id) => queue.push_back(("live", if chosen == Some(id) { full } else { brief })),
                 Ok(live::Event::Deploy { id, json }) if allowed(id) => queue.push_back(("deploy", json)),
                 Ok(live::Event::Project { id, json }) if allowed(id) => queue.push_back(("project", json)),

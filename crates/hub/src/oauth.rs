@@ -121,9 +121,6 @@ fn place(uri: &str) -> Option<Place> {
 
 impl Client {
     fn check(&self) -> Result<(), (&'static str, &'static str)> {
-        if self.name.is_empty() || self.name.chars().count() > 100 || self.name.contains(char::is_control) || connections::odd_name(&self.name) {
-            return Err(("invalid_client_metadata", "Use a client_name of 1 to 100 visible characters, without a link."));
-        }
         if !(1..=5).contains(&self.redirect_uris.len()) {
             return Err(("invalid_redirect_uri", "Send 1 to 5 redirect_uris."));
         }
@@ -138,8 +135,15 @@ impl Client {
 
     fn read(id: &str) -> Option<Client> {
         let client: Client = serde_json::from_slice(&unbase64(id.strip_prefix("tmc_")?)?).ok()?;
-        client.check().is_ok().then_some(client)
+        client.check().is_ok().then(|| Client { name: shown_name(&client.name), ..client })
     }
+}
+
+/// What a program calls itself, under the rule for names of connections. A program is never refused for its name.
+fn shown_name(name: &str) -> String {
+    let name = connections::plain_name(name).split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = name.chars().take(100).collect();
+    if name.is_empty() { "A program without a name".into() } else { name }
 }
 
 const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -175,8 +179,7 @@ pub async fn register(State(app): State<Shared>, req: Request) -> Result<Respons
     let Ok(asked) = serde_json::from_slice::<Registration>(&body) else {
         return refused(("invalid_client_metadata", "Send JSON with client_name and redirect_uris."));
     };
-    let name = asked.client_name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
-    let client = Client { name: name.unwrap_or_else(|| "A program without a name".into()), redirect_uris: asked.redirect_uris };
+    let client = Client { name: shown_name(&asked.client_name.unwrap_or_default()), redirect_uris: asked.redirect_uris };
     if let Err(e) = client.check() {
         return refused(e);
     }
@@ -489,7 +492,7 @@ fn refresh(app: &App, token: &str, client_id: &str) -> Result<Value, Refused> {
     let done = if !newest {
         // One of two holders stole it, and nobody can tell which one asks.
         let why = "an old token of it came back, so somebody may have stolen it. Connect again only if you know why";
-        connections::end(&tx, id, "Temuku", why, now).map_err(ApiError::from).map(Err)
+        connections::end(&tx, id, "Temuku", why, true, now).map_err(ApiError::from).map(Err)
     } else if !same_client {
         return Err(grant("This refresh token belongs to another client_id."));
     } else {

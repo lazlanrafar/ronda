@@ -44,7 +44,7 @@ TEMUKU_PUBLIC_URL=https://temuku.example.com docker compose up -d
 curl -fsSL https://github.com/lazlanrafar/temuku/releases/latest/download/install-hub.sh | sudo sh -s -- --url https://temuku.example.com
 ```
 
-The last two listen on `127.0.0.1:8090` and need an https proxy in front. With Caddy, this is the whole configuration:
+The last two listen on `127.0.0.1:8090` and need an https proxy in front. Never open that port to the internet itself: the hub does not cut off clients that never finish a request, the proxy does. With Caddy, this is the whole configuration:
 
 ```
 temuku.example.com {

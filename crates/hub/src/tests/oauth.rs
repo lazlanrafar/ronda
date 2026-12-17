@@ -165,9 +165,6 @@ async fn registration_checks_and_keeps_nothing() {
         (json!({}), "invalid_client_metadata"),
         (json!([]), "invalid_client_metadata"),
         (json!({ "client_name": 5, "redirect_uris": [BACK] }), "invalid_client_metadata"),
-        (json!({ "client_name": "x".repeat(101), "redirect_uris": [BACK] }), "invalid_client_metadata"),
-        (json!({ "client_name": "a\nb", "redirect_uris": [BACK] }), "invalid_client_metadata"),
-        (json!({ "client_name": "Temuku\u{202e}x", "redirect_uris": [BACK] }), "invalid_client_metadata"),
         (json!({ "client_name": "x", "redirect_uris": [] }), "invalid_redirect_uri"),
         (json!({ "client_name": "x", "redirect_uris": [BACK, BACK, BACK, BACK, BACK, BACK] }), "invalid_redirect_uri"),
         (json!({ "client_name": "x", "redirect_uris": [BACK, "http://evil.test/"] }), "invalid_redirect_uri"),
@@ -177,6 +174,23 @@ async fn registration_checks_and_keeps_nothing() {
         assert_eq!((status, &answer["error"]), (400, &json!(error)), "{body}");
     }
     assert_eq!(register(&hub, json!({ "client_name": "x".repeat(70_000) })).await.0, 413);
+    // A name is no reason to refuse a program. It is shown without what could mislead.
+    for (name, shown) in [
+        ("Claude Code (plugin:a:b)", "Claude Code (plugin a b)"),
+        ("a\nb", "a b"),
+        ("Temuku\u{202e}x", "Temuku x"),
+        ("[log in](evil.example.com)", "log in (evil example com)"),
+        ("Go to https://evil.test", "Go to https evil test"),
+        ("@everyone", "everyone"),
+        ("mcp-remote v1.2", "mcp-remote v1.2"),
+        ("\u{275d}::\u{301d}", "A program without a name"),
+        (&"x".repeat(101), &"x".repeat(100)),
+    ] {
+        let (status, made) = register(&hub, json!({ "client_name": name, "redirect_uris": [BACK] })).await;
+        assert_eq!((status, &made["client_name"]), (201, &json!(shown)));
+        let asked = hub.json("POST", "/api/oauth/check", json!({ "query": query(made["client_id"].as_str().unwrap(), &[]) })).await;
+        assert_eq!(asked["client"], shown);
+    }
     // Neither do tokens and codes that nobody made.
     for token in ["", "x", "tma_x", &format!("tmf_{}", "0".repeat(96))] {
         assert_eq!(bad(refresh(&hub, "x", token).await).await, invalid_grant());
@@ -209,6 +223,7 @@ async fn a_wrong_request_leads_nowhere() {
     assert_eq!(hub.json("POST", "/api/oauth/check", json!({ "query": query(&right, &[]) })).await["client"], "x");
     let evil = by_hand(r#"{"name":"x","redirect_uris":["javascript:alert(1)"]}"#);
     let hidden = by_hand(&format!("{{\"name\":\"a\u{200b}b\",\"redirect_uris\":[\"{BACK}\"]}}"));
+    assert_eq!(hub.json("POST", "/api/oauth/check", json!({ "query": query(&hidden, &[]) })).await["client"], "a b");
     let unknown = by_hand(&format!(r#"{{"name":"x","redirect_uris":["{BACK}"],"trusted":true}}"#));
 
     let fine = query(&id, &[]);
@@ -219,7 +234,6 @@ async fn a_wrong_request_leads_nowhere() {
         ("half a client", query(&id[..id.len() - 3], &[])),
         ("not a client", query("tmc_AAAA", &[])),
         ("a bad address in the client", query(&evil, &[("redirect_uri", "javascript:alert(1)")])),
-        ("a hidden letter", query(&hidden, &[])),
         ("more than a client", query(&unknown, &[])),
         ("no address", query(&id, &[("redirect_uri", "")])),
         ("another address", query(&id, &[("redirect_uri", "https://claude.ai/api/mcp/auth_callback/")])),
@@ -632,12 +646,22 @@ async fn every_code_of_a_request_is_used_up() {
 async fn names_cannot_pass_for_another_entry() {
     let hub = Hub::ready().await;
     let (server, _) = server(&hub).await;
-    for name in ["web\" stopped", "a\u{201d} b", "a\u{202e}b", "a\u{3164}b", "see https://evil.test", "a\nb"] {
+    for name in [
+        "web\" stopped", "a\u{201d} b", "a\u{301d}b", "a\u{275d}b", "a\u{2ba}b", "a\u{2ee}b", "a\u{ff9e}b", "a' ended: 'b", "a\u{202e}b", "a\u{3164}b", "a\u{fe0f}b", "a\nb",
+        "see https://evil.test", "see evil.example.com/login", "[log in](evil.example.com)", "mailto:a@evil.test", "@everyone", "<!channel>",
+        "evil.com", "v1.2 evil.com", "e\u{301}.com", "1.com", "\u{43f}.\u{440}\u{444}", "evil\u{3002}com", "evil.\u{301}com", "\u{301}a",
+    ] {
         let body = json!({ "name": name, "rights": [], "servers": null, "days": 5 });
         assert_eq!(code(hub.call("POST", "/api/connections", body).await).await, "invalid_name", "{name:?}");
     }
-    connection(&hub, "Ann's (old) laptop", &[], Value::Null).await;
-    assert_eq!(register(&hub, json!({ "client_name": "Go to https://evil.test", "redirect_uris": ["http://localhost/"] })).await.0, 400);
+    // The last four are what the consent page suggests for claude.ai, localhost:3118, 127.0.0.1:3118 and [::1]:9.
+    for name in [
+        "Ann (old) laptop_2", "Claude v1.2", "Dr. No", ".NET", "a. b", "Gr\u{fc}\u{df}e", "e\u{301}te\u{301}", "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}", "\u{e17}\u{e35}\u{e48}", "\u{65e5}\u{672c}\u{8a9e}", "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}",
+        "claude-ai", "localhost-3118", "127-0-0-1-3118", "1-9",
+    ] {
+        let body = json!({ "name": name, "rights": [], "servers": null, "days": 5 });
+        assert_eq!(hub.call("POST", "/api/connections", body).await.status(), 200, "{name:?}");
+    }
 
     let (_, viewer) = hub.join("viewer", "viewer", &[], &[&server]).await;
     let to = "http://localhost/";
@@ -649,7 +673,7 @@ async fn names_cannot_pass_for_another_entry() {
     let fields = [("grant_type", "authorization_code"), ("code", code), ("client_id", &id), ("redirect_uri", to), ("code_verifier", VERIFIER)];
     let (access, ..) = good(post_form(&hub, "/oauth/token", &fields).await).await;
     post_form(&hub, "/oauth/revoke", &[("token", &access)]).await;
-    let program = "\"X' ended it. admin: 'web' stopped (by admin) (localhost)\"";
+    let program = "\"X ended it. admin web stopped (by admin) (localhost)\"";
     let lines = [format!("new connection \"a\" for 90 days: read on all servers that this user sees, made in the browser by {program}"), format!("connection \"a\" of viewer ended: the program {program} ended it itself")];
     assert_eq!(hub.messages(), lines.clone().map(|line| format!("AI agents: viewer: {line}")));
     let history = hub.json("GET", &format!("/api/servers/{server}/deploy/activity"), Value::Null).await;

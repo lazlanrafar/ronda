@@ -1063,6 +1063,34 @@ fn projects_stay_when_connections_come() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Before version 7 the hub did not write down which connection asked, so the end of one cannot find these.
+#[test]
+fn old_orders_of_agents_end_with_the_update() {
+    let dir = std::env::temp_dir().join(format!("temuku-test-{}", auth::random_hex(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conn = rusqlite::Connection::open(dir.join("temuku.db")).unwrap();
+    for sql in &db::MIGRATIONS[..6] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.execute_batch(
+        "PRAGMA user_version = 6;
+         INSERT INTO servers (id, name, token_hash, created_at) VALUES (1, 'web', x'02', 5);
+         INSERT INTO projects (id, server_id, name) VALUES (1, 1, 'p');
+         INSERT INTO services (id, project_id, name) VALUES (1, 1, 'a'), (2, 1, 'b');
+         INSERT INTO deploy_apps (id, server_id, slug, image, config) VALUES (1, 1, 'p-a', 'ghcr.io/acme/shop', '{}'), (2, 1, 'p-b', 'ghcr.io/acme/shop', '{}');
+         INSERT INTO deploys (id, app_id, kind, tag, status, by, agent, spec, created_at) VALUES
+           (1, 1, 'deploy', 'v1', 'running', 'ann through x', 1, x'01', 5), (2, 1, 'deploy', 'v2', 'queued', 'ann through x', 1, x'01', 5),
+           (3, 2, 'deploy', 'v1', 'queued', 'ann', 0, x'01', 5);",
+    )
+    .unwrap();
+    drop(conn);
+    let conn = db::open(&dir).unwrap();
+    let all: Vec<String> = conn.prepare("SELECT id || ' ' || status FROM deploys ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(all, ["1 running", "2 superseded", "3 queued"]);
+    assert!(conn.query_row("SELECT spec IS NULL AND finished_at > 5 AND message <> '' FROM deploys WHERE id = 2", [], |r| r.get::<_, bool>(0)).unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Without the key the hub must say so, and not make a second one, also when only a proposal holds values.
 #[tokio::test]
 async fn the_values_of_a_proposal_need_the_key() {
@@ -1367,6 +1395,54 @@ async fn alerts_never_wait_behind_other_messages() {
     assert_eq!(waiting(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_that_matter_always_go_out() {
+    let hub = Hub::ready().await;
+    hub.telegram();
+    let end = async |id: &str| assert_eq!(hub.call("DELETE", &format!("/api/connections/{id}"), Value::Null).await.status(), 204);
+    let told = |text: &str| hub.messages().iter().filter(|m| m.contains(text)).count();
+    for _ in 0..5 {
+        end(&connection(&hub, "loop", &[], Value::Null).await.0).await;
+    }
+    connection(&hub, "reader", &[], Value::Null).await;
+    assert_eq!((hub.messages().len(), told("\"reader\"")), (10, 0), "this hour is used up");
+    for right in ["logs", "deploy", "propose"] {
+        connection(&hub, right, &[right], Value::Null).await;
+        assert_eq!(told(&format!("new connection \"{right}\"")), 1);
+    }
+    let client = oauth::client(&hub).await;
+    let (_, first, _) = oauth::good(oauth::exchange(&hub, &client, &oauth::code_of(&hub, &client, "stolen", &[]).await).await).await;
+    oauth::good(oauth::refresh(&hub, &client, &first).await).await;
+    oauth::refresh(&hub, &client, &first).await;
+    assert_eq!((told("new connection \"stolen\""), told("\"stolen\" of admin ended: an old token of it came back")), (0, 1));
+
+    // They use up nothing of the hour.
+    hub.clock(now() + 3700);
+    for n in 0..3 {
+        connection(&hub, &format!("strong {n}"), ALL, Value::Null).await;
+    }
+    for _ in 0..6 {
+        end(&connection(&hub, "later", &[], Value::Null).await.0).await;
+    }
+    assert_eq!(told("\"later\""), 10);
+
+    // Neither do other messages that wait take their place, and they have a limit of their own.
+    for who in ["admin", "Temuku"] {
+        for _ in 0..60 {
+            crate::notify::queue(&hub.app.conn(), &json!({ "message": "other" }), Some(who), 5).unwrap();
+        }
+    }
+    connection(&hub, "last", ALL, Value::Null).await;
+    assert_eq!(told("new connection \"last\""), 1);
+    for _ in 0..60 {
+        end(&connection(&hub, "flood", ALL, Value::Null).await.0).await;
+    }
+    let before = hub.messages().len();
+    end(&connection(&hub, "flood", ALL, Value::Null).await.0).await;
+    assert_eq!(hub.messages().len(), before);
+    assert!(told("new connection \"flood\"") < 50);
+}
+
 /// CI with a token can ask ten times a minute, for as long as it likes.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_source_can_fill_the_queue_of_messages() {
@@ -1560,6 +1636,31 @@ async fn a_proposal_has_the_name_of_now() {
     assert_eq!(title().await, "p/shop", "the name it had then");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn ci_does_not_replace_a_rollback_of_a_person() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, deployer) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let mut ws = connect(addr, &deployer);
+    let (good, running) = busy(&hub, &mut ws, &app).await;
+    let token = token_of(&hub, &app).await;
+    let asks = async || ci(&hub, "POST", "/api/ci/deploy", &token, json!({ "tag": "v3" })).await;
+    let back = ask(&hub, &app, json!({ "rollback_to": good })).await;
+    let res = asks().await;
+    assert_eq!(res.status(), 409);
+    let error = read(res).await["error"].clone();
+    assert!(error["code"] == "rollback_waiting" && error["message"].as_str().unwrap().contains("rollback"), "{error}");
+    assert_eq!(latest(&hub, &app).await, ("rollback v0".into(), "queued".into(), "admin".into()));
+    assert_eq!(deploy::app(&hub, &app).await["config"]["tag"], "v2", "a refusal changes nothing");
+    // Once it is done, CI may go on.
+    say(&mut ws, done(&running, true));
+    assert_eq!(hear(&mut ws)["job"].to_string(), back);
+    say(&mut ws, done(&back, true));
+    until(&hub, &app, "/latest/status", "succeeded").await;
+    assert_eq!(asks().await.status(), 202);
+}
+
 /// The workflow tries 429 and 5xx again and fails on a 409, with the message in its log.
 #[tokio::test(flavor = "multi_thread")]
 async fn ci_does_not_start_what_a_person_stops() {
@@ -1591,6 +1692,13 @@ async fn ci_does_not_start_what_a_person_stops() {
     assert_eq!(asks("v6").await.status(), 202);
     assert_eq!(latest(&hub, &app).await.0, "deploy v6");
 
+    // A stop of a person takes the place of what CI waits for. A start and a restart do not.
+    for other in ["start", "restart"] {
+        assert_eq!(code(hub.call("POST", &format!("/api/deploy/apps/{app}/action"), json!({ "action": other })).await).await, "deploy_waiting");
+    }
+    action("stop").await;
+    assert_eq!((latest(&hub, &app).await, count(&hub, "SELECT count(*) FROM deploys WHERE status = 'queued'")), (("stop v1".into(), "queued".into(), "admin".into()), 1));
+
     // Once the app has stopped, CI may start it.
     hub.app.conn().execute("UPDATE deploys SET status = 'superseded' WHERE status = 'queued'", []).unwrap();
     action("stop").await;
@@ -1599,4 +1707,29 @@ async fn ci_does_not_start_what_a_person_stops() {
     say(&mut ws, done(&stop, true));
     until(&hub, &app, "/latest/status", "succeeded").await;
     assert_eq!(asks("v3").await.status(), 202);
+}
+
+/// A service that got another name after the proposal was made.
+#[tokio::test]
+async fn a_proposal_with_a_lost_reference_is_not_saved() {
+    let hub = Hub::ready().await;
+    let (server, _) = server(&hub).await;
+    let project = project_on(&hub, &server).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let db = hub.json("POST", &format!("/api/projects/{project}/externals"), json!({ "name": "db", "icon": "postgres" })).await["id"].as_str().unwrap().to_owned();
+    hub.json("PUT", &format!("/api/projects/externals/{db}/env"), json!({ "set": { "URL": "postgres://x" } })).await;
+    // One that the proposal has nothing to do with does not stand in its way.
+    set_env(&hub, &app, json!({ "OLD": "${gone.URL}" })).await;
+    let (_, token) = connection(&hub, "agent", ALL, Value::Null).await;
+    let id = propose(&hub, &token, &app, json!({ "env": { "set": { "DB": "${db.URL}" } } })).await["proposal"].as_str().unwrap().to_owned();
+    let rename = async |name: &str| hub.json("PATCH", &format!("/api/projects/externals/{db}"), json!({ "name": name })).await;
+    rename("pg").await;
+    let res = hub.call("POST", &format!("/api/proposals/{id}/approve"), json!({})).await;
+    assert_eq!(res.status(), 409);
+    let error = read(res).await["error"].clone();
+    assert!(error["code"] == "broken_reference" && error["message"].as_str().unwrap().contains("DB needs ${db.URL}"), "{error}");
+    assert_eq!(hub.json("GET", &format!("/api/proposals/{id}"), Value::Null).await["status"], "open");
+    assert!(!deploy::app(&hub, &app).await["config"]["refs"].to_string().contains("\"DB\""), "nothing was saved");
+    rename("db").await;
+    hub.json("POST", &format!("/api/proposals/{id}/approve"), json!({})).await;
 }

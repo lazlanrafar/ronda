@@ -167,7 +167,7 @@ export function deployMock(hooks: Hooks) {
     }
     const old = a.current
     const making = { ...configOf(a), tag: d.tag, filled: filled(a) }
-    for (const step of ['pulling', 'starting', 'checking', 'switching', 'draining'] as const) {
+    for (const step of ['pulling', 'starting', 'checking', 'switching'] as const) {
       d.step = step
       changed(a)
       await wait(d.tag.includes('slow') ? 60_000 : step === 'switching' ? 1200 : 2700)

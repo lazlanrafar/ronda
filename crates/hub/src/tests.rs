@@ -1561,3 +1561,108 @@ async fn one_user_cannot_fill_the_password_queue() {
     assert_eq!(all.iter().filter(|r| r.status() == 429).count(), 3);
     assert_eq!(browser.call("POST", "/api/login", login).await.status(), 204, "free again");
 }
+
+// ---- what the audit found
+
+#[tokio::test(start_paused = true)]
+async fn slow_downloads_hold_little() {
+    let dir = std::env::temp_dir().join(format!("temuku-test-{}", auth::random_hex(8)));
+    let files = dir.join("agents");
+    std::fs::create_dir_all(&files).unwrap();
+    let binary: Vec<u8> = (0..1_000_000_u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(files.join("temuku-agent-linux-amd64"), &binary).unwrap();
+    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir, public_url: String::new(), agent_dir: Some(files), key_file: None };
+    let hub = Hub { app: App::new(config, now()).unwrap(), cookie: String::new() };
+    let get = async || hub.send(Request::get("/download/temuku-agent-linux-amd64").body(Body::empty()).unwrap()).await;
+
+    let res = get().await;
+    assert_eq!((res.status().as_u16(), res.headers()["content-length"].to_str().unwrap()), (200, "1000000"));
+    assert_eq!(axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap(), binary);
+    // Those that nobody reads take up every place. GitHub has the same file.
+    let mut held = Vec::new();
+    for _ in 0..16 {
+        held.push(get().await);
+        assert_eq!(held.last().unwrap().status(), 200);
+    }
+    let res = get().await;
+    assert_eq!(res.status(), 302);
+    assert!(res.headers()["location"].to_str().unwrap().starts_with("https://github.com/"));
+    // One that leaves makes room, and so does one that takes too long: the hub closes its file.
+    held.pop();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    held.push(get().await);
+    assert_eq!((held[15].status().as_u16(), get().await.status().as_u16()), (200, 302));
+    tokio::time::sleep(Duration::from_secs(301)).await;
+    assert_eq!(get().await.status(), 200);
+    assert!(axum::body::to_bytes(held.pop().unwrap().into_body(), usize::MAX).await.unwrap().len() < binary.len());
+}
+
+#[tokio::test]
+async fn the_last_hour_of_something_that_stopped_stays_right() {
+    let hub = Hub::ready().await;
+    hub.enroll().await;
+    let hour = now() / 3600 * 3600;
+    {
+        let conn = hub.app.conn();
+        conn.execute("INSERT INTO groups (server_id, name) VALUES (1, 'web')", []).unwrap();
+        for n in 0..60 {
+            let cpu = if n < 55 { 10 } else { 100 };
+            conn.execute("INSERT INTO samples VALUES (1, ?, ?, 30, 40, 1, 2)", [hour + n * 60, cpu]).unwrap();
+            conn.execute("INSERT INTO group_samples VALUES (1, ?, ?, 5)", [hour + n * 60, cpu]).unwrap();
+        }
+    }
+    let cpu = || hub.app.conn().query_row("SELECT (SELECT cpu FROM samples_hourly), (SELECT cpu FROM group_samples_hourly)", [], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))).unwrap();
+    for run in 6..160 {
+        db::maintain(&hub.app.db, hour + run * 600 + 7).unwrap();
+        assert_eq!(cpu(), (17.5, 17.5), "{run}");
+    }
+    assert_eq!(deploy::count(&hub, "SELECT (SELECT count(*) FROM samples) + (SELECT count(*) FROM group_samples)"), 0);
+}
+
+#[tokio::test]
+async fn a_clock_that_was_ahead_does_not_stop_the_history() {
+    let hub = Hub::ready().await;
+    hub.enroll().await;
+    let hour = now() / 3600 * 3600;
+    let sample = |t: i64| {
+        let conn = hub.app.conn();
+        conn.execute("INSERT OR IGNORE INTO groups (id, server_id, name) VALUES (1, 1, 'web')", []).unwrap();
+        conn.execute("INSERT INTO samples VALUES (1, ?, 5, 30, 40, 1, 2)", [t]).unwrap();
+        conn.execute("INSERT INTO group_samples VALUES (1, ?, 5, 5)", [t]).unwrap();
+    };
+    let ahead = hour + 365 * db::DAY;
+    sample(ahead);
+    db::maintain(&hub.app.db, ahead).unwrap();
+    // The clock is right again.
+    sample(hour);
+    for run in 1..3 {
+        db::maintain(&hub.app.db, hour + run * 600).unwrap();
+    }
+    for table in ["samples", "group_samples", "samples_hourly", "group_samples_hourly"] {
+        assert_eq!((deploy::count(&hub, &format!("SELECT count(*) FROM {table}")), deploy::count(&hub, &format!("SELECT max(t) FROM {table}"))), (1, hour), "{table}");
+    }
+}
+
+#[tokio::test]
+async fn other_tabs_hear_of_new_and_deleted_servers() {
+    let hub = Hub::ready().await;
+    let (mine, _) = hub.enroll().await;
+    let (_, viewer) = hub.join("viewer", "viewer", &[], &[&mine]).await;
+    let mut tab = hub.call("GET", "/api/events", Value::Null).await.into_body().into_data_stream();
+    let mut other = viewer.call("GET", "/api/events", Value::Null).await.into_body().into_data_stream();
+    let text = async |stream: &mut axum::body::BodyDataStream| {
+        let next = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("nothing came");
+        next.map(|part| String::from_utf8(part.unwrap().to_vec()).unwrap())
+    };
+    let (new, _) = hub.enroll().await;
+    let said = text(&mut tab).await.unwrap();
+    assert!(said.starts_with("event: server\n") && said.contains(&format!("\"id\":\"{new}\"")), "{said}");
+    for id in [&new, &mine] {
+        assert_eq!(hub.call("DELETE", &format!("/api/servers/{id}"), Value::Null).await.status(), 204);
+        assert_eq!(text(&mut tab).await.unwrap(), format!("event: server_deleted\ndata: {{\"id\":\"{id}\"}}\n\n"));
+    }
+    // The stream of somebody who saw it ends, and the browser asks for everything again. The other server was none of their business.
+    while let Some(said) = text(&mut other).await {
+        assert!(!said.contains(&format!("\"{new}\"")), "{said}");
+    }
+}

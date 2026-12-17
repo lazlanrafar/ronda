@@ -22,7 +22,6 @@ const STEPS: [Deploy['step'], string][] = [
   ['starting', 'Start the new version'],
   ['checking', 'Check its health'],
   ['switching', 'Move visitors over'],
-  ['draining', 'Stop the old version'],
 ]
 
 export const isVersion = (d: Deploy) => d.kind === 'deploy' || d.kind === 'rollback'

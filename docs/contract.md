@@ -22,7 +22,7 @@ The response carries no instructions.
 |---|---|
 | `GET /healthz` | `ok` |
 | `GET /install.sh` | the agent installer (`install/agent.sh`, embedded in the hub) |
-| `GET /download/temuku-agent-linux-{amd64,arm64}` and the same plus `.sha256` | from `TEMUKU_AGENT_DIR`, else redirect to the GitHub release of the hub's version |
+| `GET /download/temuku-agent-linux-{amd64,arm64}` and the same plus `.sha256` | from `TEMUKU_AGENT_DIR`, else redirect to the GitHub release of the hub's version. The hub sends at most 16 files at once, each for at most 5 minutes; while all places are taken it redirects too |
 
 ## Browser (cookie `temuku_session`, HttpOnly, SameSite=Strict, Secure when the public URL is https)
 
@@ -65,7 +65,7 @@ The response carries no instructions.
 | `POST /api/groups` (admin) | `{name, server_ids}` | `ServerGroup`; 409 `name_taken` |
 | `PATCH /api/groups/{id}` (admin) | `{name?, server_ids?}` | `ServerGroup` |
 | `DELETE /api/groups/{id}` (admin) | | 204; its servers stay, its users lose them |
-| `GET /api/events?server=` | | SSE. Event `server`, data `ServerSummary`, on every report and status change. Event `live`, data `Live`, every second per server with a live channel; it holds the report for the server in the query |
+| `GET /api/events?server=` | | SSE. Event `server`, data `ServerSummary`, on every report and status change. Event `live`, data `Live`, every second per server with a live channel; it holds the report for the server in the query. A new server comes as `server`. Event `server_deleted`, data `{id}`, when one is gone |
 
 Any other path serves the web app (`index.html` for unknown paths outside `/api`).
 

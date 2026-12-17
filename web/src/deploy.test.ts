@@ -31,10 +31,10 @@ const deploy = (id: string, created_at: number, over: Partial<Deploy> = {}): Dep
 const app = (current: Deploy | null, latest: Deploy | null): DeployApp => ({ id: 'a', server_id: 's', name: 'shop', image: 'i', domains: [], status: 'running', current, latest, config: null, project_id: 'p', slug: 'p-shop', x: 0, y: 0, volumes: [], uses: [] })
 
 test('steps only while a version is going out', () => {
-  expect(steps(deploy('1', 1, { status: 'running', step: 'checking' })).map((s) => s.state)).toEqual(['done', 'done', 'now', 'next', 'next'])
+  expect(steps(deploy('1', 1, { status: 'running', step: 'checking' })).map((s) => s.state)).toEqual(['done', 'done', 'now', 'next'])
   expect(steps(deploy('1', 1, { status: 'running', step: null })).every((s) => s.state === 'next')).toBe(true)
   expect(steps(deploy('1', 1, { status: 'running', kind: 'restart' }))).toEqual([])
-  expect(steps(deploy('1', 1, { step: 'draining' }))).toEqual([])
+  expect(steps(deploy('1', 1, { step: 'switching' }))).toEqual([])
 })
 
 test('an event updates the list and adds what is new', () => {

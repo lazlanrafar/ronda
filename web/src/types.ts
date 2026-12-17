@@ -114,7 +114,7 @@ export type AppSettings = Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' 
 export type NewApp = { name: string; image: string; tag?: string; x?: number; y?: number } & Partial<AppSettings>
 export type Deploy = {
   id: string; kind: 'deploy' | 'rollback' | 'restart' | 'stop' | 'start' | 'remove'; tag: string; digest: string | null
-  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'superseded'; step: 'pulling' | 'starting' | 'checking' | 'switching' | 'draining' | null
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'superseded'; step: 'pulling' | 'starting' | 'checking' | 'switching' | null
   message: string; warnings: string[]; by: string; created_at: number; started_at: number | null; finished_at: number | null
   can_roll_back: boolean
 }

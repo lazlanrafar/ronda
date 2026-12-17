@@ -4,7 +4,7 @@ use crate::{
     alerts::clip,
     api::ApiError,
     auth::User,
-    deployer, live, notify,
+    deployer, live, monitor, notify,
     projects::{self, Change, Loaded, Names, Owner, Project, Ref, Secrets},
     redact::Hidden,
     references::{self, Used},
@@ -103,6 +103,9 @@ impl Config {
         }
         if self.blocked_paths.len() > 20 || !self.blocked_paths.iter().chain(&self.health_path).all(|p| check::path(p)) || self.blocked_paths.iter().any(|p| p == "/") {
             return bad("Use paths like /internal, at most 20 blocked ones.");
+        }
+        if !self.domains.is_empty() && self.blocked_paths.iter().any(|p| check::hides_proof(p)) {
+            return bad("The path /.well-known/temuku has to stay open: a deploy asks there whether the new version serves. Take /.well-known out of the blocked paths.");
         }
         if !(5..=600).contains(&self.health_secs) || self.drain_secs > 300 || !(1..=300).contains(&self.stop_secs) {
             return bad("Use 5 to 600 seconds for the health check, at most 300 to drain and 1 to 300 to stop.");
@@ -393,7 +396,7 @@ pub fn create(conn: &Connection, project: &Project, id: i64, name: &str, image: 
         return Err(ApiError::conflict("too_many_apps", "A server can have at most 100 apps."));
     }
     conn.prepare_cached("INSERT INTO deploy_apps (id, server_id, slug, image, tag, config) VALUES (?, ?, ?, ?, ?, ?)")?
-        .execute(params![id, server, slug, image, tag, to_json(config)?])
+        .execute(params![id, server, slug, image, tag, monitor::to_json(config)?])
         .map_err(|e| match taken(&e) {
             true => ApiError::conflict("name_taken", &format!("Another app on this server already runs as {slug}. Choose another name.")),
             false => e.into(),
@@ -409,7 +412,7 @@ pub fn configure(conn: &Connection, app: &Row, image: &str, tag: Option<&str>, c
     tag.map_or(Ok(()), check_tag)?;
     conn.execute(
         "UPDATE deploy_apps SET image = ?, tag = ?, config = ?, revision = revision + 1, agent_failures = 0 WHERE id = ?",
-        params![image, tag, to_json(config)?, app.id],
+        params![image, tag, monitor::to_json(config)?, app.id],
     )?;
     set_domains(conn, app.server_id, app.id, &config.domains)
 }
@@ -441,10 +444,6 @@ pub fn taken(e: &rusqlite::Error) -> bool {
     e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
 }
 
-fn to_json(value: &impl Serialize) -> Result<String, ApiError> {
-    serde_json::to_string(value).map_err(|e| ApiError::internal("json", e))
-}
-
 /// Env and files of an app. `config` is the one they are used with.
 pub fn set_secrets(app: &App, conn: &Connection, id: i64, config: &Config, secrets: &Secrets) -> Result<(), ApiError> {
     if secrets.files.len() > 20 || !secrets.files.keys().all(|p| check::mount(p)) {
@@ -452,7 +451,7 @@ pub fn set_secrets(app: &App, conn: &Connection, id: i64, config: &Config, secre
     }
     let paths: Vec<String> = secrets.files.keys().cloned().collect();
     check_mounts(config, &paths)?;
-    conn.execute("UPDATE deploy_apps SET file_paths = ?, revision = revision + 1, agent_failures = 0 WHERE id = ?", params![to_json(&paths)?, id])?;
+    conn.execute("UPDATE deploy_apps SET file_paths = ?, revision = revision + 1, agent_failures = 0 WHERE id = ?", params![monitor::to_json(&paths)?, id])?;
     projects::set_secrets(app, conn, Owner::Service(id), secrets)
 }
 
@@ -587,7 +586,7 @@ fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, asker
     if conn.prepare_cached(removing)?.exists([row.id])? {
         return Err(ApiError::conflict("being_removed", "This app is being removed."));
     }
-    // A person who waits for a stop must not get a new version in its place.
+    // A person who waits for a stop or a rollback must not get a new version in its place.
     if let Some((_, waits, Rank::Person)) = waiting(conn, row.id)? {
         match asker.rank() {
             Rank::Agent => {
@@ -597,6 +596,9 @@ fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, asker
             // A 409, because the workflow tries a 429 again.
             Rank::Ci if waits == "stop" => {
                 return Err(ApiError::conflict("stop_waiting", "Somebody asked to stop this app, and the stop still waits. Nothing was deployed. Run this again once the app may start."));
+            }
+            Rank::Ci if waits == "rollback" => {
+                return Err(ApiError::conflict("rollback_waiting", "Somebody asked for a rollback of this app, and it still waits. Nothing was deployed. Run this again if this version should replace the one that comes back."));
             }
             _ => {}
         }
@@ -636,7 +638,7 @@ pub struct Source {
 }
 
 pub fn store(app: &App, conn: &Connection, id: i64, stored: &Stored) -> Result<(), ApiError> {
-    let sealed = vault::seal(app, conn, &format!("deploys/{id}/spec"), to_json(stored)?.as_bytes())?;
+    let sealed = vault::seal(app, conn, &format!("deploys/{id}/spec"), monitor::to_json(stored)?.as_bytes())?;
     conn.execute("UPDATE deploys SET spec = ? WHERE id = ?", params![sealed, id])?;
     Ok(())
 }
@@ -683,7 +685,7 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
         milli_cpus: config.milli_cpus,
     };
     // References can make it larger than what was saved.
-    if to_json(&spec)?.len() > MAX_SPEC {
+    if monitor::to_json(&spec)?.len() > MAX_SPEC {
         return Err(ApiError::too_large("Env and files with everything they reference are too large for one deploy."));
     }
     Ok(Stored { spec, source, borrowed: references::borrowed(&loaded.scope, &row.name) })
@@ -768,8 +770,9 @@ pub fn ask_action(app: &App, conn: &Connection, row: &Row, kind: &str, asker: &A
         if tag.is_none() {
             return Err(ApiError::conflict("not_deployed", "This app was never deployed."));
         }
-        // That of an agent gives way to a person, or an agent could keep people from stopping an app.
-        let stays = |of: Rank| of != Rank::Agent || asker.rank() == Rank::Agent;
+        // That of an agent gives way to a person, and for a stop that of CI too: neither may keep people from stopping an app.
+        let lowest = if kind == "stop" { Rank::Person } else { Rank::Ci };
+        let stays = |of: Rank| of >= lowest || asker.rank() == Rank::Agent;
         if waiting(conn, row.id)?.is_some_and(|(_, waits, of)| ["deploy", "rollback"].contains(&waits.as_str()) && stays(of)) {
             return Err(ApiError::conflict("deploy_waiting", "A deploy is waiting and will start this app anew. Try again after it."));
         }
@@ -815,7 +818,7 @@ pub fn next_jobs(app: &App, server: i64, again: bool) -> Result<Vec<String>, Api
                 .map(|s| Action::Deploy(Box::new(s.spec))),
         };
         match action {
-            Ok(action) => messages.push(to_json(&ToDeployer::Run { job: id, app: name, action })?),
+            Ok(action) => messages.push(monitor::to_json(&ToDeployer::Run { job: id, app: name, action })?),
             // One that was told before may still end well.
             Err(_) if !started.contains(&id) => {}
             Err(e) => broken.push((id, e.message)),
@@ -862,7 +865,7 @@ pub fn done(app: &App, server: i64, mut result: JobResult) -> Result<(), ApiErro
             "UPDATE deploys SET warnings = ?1 WHERE id = ?2 AND status = 'succeeded' AND warnings <> ?1
                AND app_id IN (SELECT id FROM deploy_apps WHERE server_id = ?3) RETURNING app_id",
         )?
-        .query_row(params![to_json(&result.warnings)?, result.job, server], |r| r.get(0))
+        .query_row(params![monitor::to_json(&result.warnings)?, result.job, server], |r| r.get(0))
         .optional()?;
     changed.map_or(Ok(()), |id| publish(app, &conn, id))
 }
@@ -870,9 +873,13 @@ pub fn done(app: &App, server: i64, mut result: JobResult) -> Result<(), ApiErro
 /// Docker quotes what it refuses. The message goes to browsers, agents and Telegram, so values leave it here.
 fn without_values(app: &App, server: i64, result: &mut JobResult) -> Result<(), ApiError> {
     let conn = app.conn();
-    let of_server = "SELECT d.app_id FROM deploys d JOIN deploy_apps a ON a.id = d.app_id WHERE d.id = ? AND a.server_id = ?";
-    let Some(id) = conn.prepare_cached(of_server)?.query_row([result.job, server], |r| r.get(0)).optional()? else { return Ok(()) };
+    // A deployer that connects repeats its last results. Nothing of one that is known is stored, except new warnings.
+    let of_server = "SELECT d.app_id FROM deploys d JOIN deploy_apps a ON a.id = d.app_id
+                     WHERE d.id = ? AND a.server_id = ? AND (d.finished_at IS NULL OR d.status = 'succeeded' AND ?)";
+    let Some(id) = conn.prepare_cached(of_server)?.query_row(params![result.job, server, !result.warnings.is_empty()], |r| r.get(0)).optional()? else { return Ok(()) };
     let hidden = hidden(app, &conn, id)?;
+    // A long message takes a while.
+    drop(conn);
     for text in std::iter::once(&mut result.message).chain(&mut result.warnings) {
         *text = hidden.text(text);
     }
@@ -890,7 +897,7 @@ fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bo
             "UPDATE deploys SET status = ?1, message = ?2, digest = ?3, warnings = ?4, finished_at = ?5, step = NULL, spec = iif(?1 = 'succeeded' OR ?9, spec, NULL)
              WHERE id = ?6 AND status = ?7 AND app_id IN (SELECT id FROM deploy_apps WHERE server_id = ?8) RETURNING app_id, kind, tag, by, agent",
         )?
-        .query_row(params![status, result.message, result.digest, to_json(&result.warnings)?, app.now(), id, from, server, late], |r| {
+        .query_row(params![status, result.message, result.digest, monitor::to_json(&result.warnings)?, app.now(), id, from, server, late], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?;
@@ -947,7 +954,7 @@ fn forget(conn: &Connection, app: i64) -> Result<(), ApiError> {
     // A late one can only turn out to serve until a newer one does.
     conn.prepare_cached(&format!("UPDATE deploys SET spec = NULL WHERE app_id = ?1 AND spec IS NOT NULL AND status = 'failed' AND id < {CURRENT}"))?.execute([app])?;
     conn.prepare_cached(&format!(
-        "DELETE FROM deploys WHERE app_id = ?1 AND finished_at IS NOT NULL AND id IS NOT {CURRENT}
+        "DELETE FROM deploys WHERE app_id = ?1 AND finished_at IS NOT NULL AND id IS NOT {CURRENT} AND NOT (status = 'succeeded' AND spec IS NOT NULL)
            AND id <= (SELECT id FROM deploys WHERE app_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)"
     ))?
     .execute([app, KEPT_DEPLOYS])?;
@@ -1006,8 +1013,8 @@ pub fn tick(app: &App, now: i64) -> Result<(), ApiError> {
         let found = conn
             .prepare_cached(
                 "SELECT d.id, a.server_id, d.status, max(d.created_at, coalesce(p.last_seen, 0), ?2), max(coalesce(d.started_at, 0), ?2)
-                 FROM deploys d JOIN deploy_apps a ON a.id = d.app_id LEFT JOIN deployers p ON p.server_id = a.server_id
-                 WHERE d.status = 'queued' OR d.status = 'running' AND ?1 - d.started_at > ?3",
+                 FROM (SELECT * FROM deploys WHERE status = 'queued' UNION ALL SELECT * FROM deploys WHERE status = 'running' AND ?1 - started_at > ?3) d
+                 JOIN deploy_apps a ON a.id = d.app_id LEFT JOIN deployers p ON p.server_id = a.server_id",
             )?
             .query_map([now, app.started, MAX_RUN], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))?
             .collect::<Result<Vec<_>, _>>()?;

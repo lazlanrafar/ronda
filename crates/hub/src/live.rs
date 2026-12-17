@@ -37,6 +37,8 @@ const MAX_MESSAGES: u32 = 100;
 #[derive(Clone)]
 pub enum Event {
     Server { id: i64, json: Arc<str> },
+    /// For admins: the streams of everybody else end when a server of theirs goes.
+    Deleted { id: i64 },
     /// `full` also holds the report, for the page of that one server.
     Live { id: i64, brief: Arc<str>, full: Arc<str> },
     /// An app of the server `id` that Temuku deploys, as a viewer may see it.
