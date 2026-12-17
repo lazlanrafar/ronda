@@ -1,9 +1,9 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
-  import { projectHref, PROJECT_PAGES, PROJECT_TITLES, serverHref, type ProjectPage } from '../../nav'
+  import { projectHref, PROJECT_ICONS, PROJECT_PAGES, PROJECT_TITLES, serverHref, type ProjectPage } from '../../nav'
   import { isAdmin, store } from '../../store.svelte'
   import type { ServerSummary } from '../../types'
-  import Icon, { type IconName } from '../atoms/icon.svelte'
+  import Icon from '../atoms/icon.svelte'
   import Menu from '../molecules/menu.svelte'
   import UserMenu from '../molecules/user-menu.svelte'
 
@@ -19,7 +19,6 @@
   }
   let { id, page: now, name, server, tools, logout, children }: Props = $props()
   const others = $derived((store.projects ?? []).toSorted((a, b) => a.name.localeCompare(b.name)))
-  const ICONS: Record<ProjectPage, IconName> = { canvas: 'canvas', metrics: 'chart', logs: 'process', settings: 'settings' }
 </script>
 
 <div class="grid h-dvh grid-rows-[auto_minmax(0,1fr)_auto] lg:grid-cols-[3.5rem_minmax(0,1fr)] lg:grid-rows-[auto_minmax(0,1fr)]">
@@ -46,7 +45,7 @@
 
   <nav class="order-last flex items-center justify-center gap-1 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] max-lg:border-t lg:order-none lg:flex-col lg:justify-start lg:pt-0" aria-label="Project">
     {#each PROJECT_PAGES.filter((page) => isAdmin() || page === 'canvas' || page === 'metrics') as page (page)}
-      <a href={projectHref(id, page)} class="text-muted-ink hover:bg-muted hover:text-ink aria-[current=page]:bg-muted aria-[current=page]:text-ink grid size-10 place-items-center rounded-md [&>svg]:size-5" aria-label={PROJECT_TITLES[page]} title={PROJECT_TITLES[page]} aria-current={now === page ? 'page' : undefined}><Icon name={ICONS[page]} /></a>
+      <a href={projectHref(id, page)} class="text-muted-ink hover:bg-muted hover:text-ink aria-[current=page]:bg-muted aria-[current=page]:text-ink grid size-10 place-items-center rounded-md [&>svg]:size-5" aria-label={PROJECT_TITLES[page]} title={PROJECT_TITLES[page]} aria-current={now === page ? 'page' : undefined}><Icon name={PROJECT_ICONS[page]} /></a>
     {/each}
     <span class="max-lg:w-2 lg:flex-1"></span>
     <UserMenu {logout} small />

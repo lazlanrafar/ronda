@@ -83,9 +83,10 @@
 
 {#if saved}
   <SettingsSections
+    filterable={false}
     sections={[
-      { id: 'alerts', title: 'Alerts', icon: 'bell', note: 'One message when an alert opens, one when it ends.', find: 'telegram webhook discord slack ping', body: messages },
-      { id: 'tests', title: 'Tests', icon: 'check', find: 'telegram webhook try', body: tests },
+      { id: 'alerts', title: 'Alerts', icon: 'bell', note: 'One message when an alert opens, one when it ends.', body: messages },
+      { id: 'tests', title: 'Tests', icon: 'check', body: tests },
       { id: 'mute', title: 'Mute every server', icon: 'mute', note: 'Holds all messages back, for example during maintenance. The alert log goes on.', body: quiet },
     ]}
   />

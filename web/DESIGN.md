@@ -25,6 +25,7 @@ Modules: agent, alert, auth, hub, project, server, service, storage, user.
 - Write `<Button>`, `<Input>`, `<Textarea>` and `<NativeSelect>`, not the elements with `.btn` or `.input`. One exception: the field of `service-reference-input`, which grows with its text and holds a button.
 - Every search or filter field is the `search-input` molecule, which brings the search icon.
 - What a page shows (range, tab, filter of a list) lives in the address. The filter inside an open menu does not.
+- The search in the top bar (Cmd+K or Ctrl+K) leads to every place. A new page joins the list in `src/search.ts`.
 - The first load stays under 80 kB of JavaScript (gzip). Views, dialogs and charts load when they open.
 
 ## Atoms with variants

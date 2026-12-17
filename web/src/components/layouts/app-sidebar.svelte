@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { agentsRoute, serverHref, type Page } from '../../nav'
+  import { agentsRoute, serverHref, SERVER_PAGES } from '../../nav'
   import { route } from '../../router.svelte'
   import { isAdmin, store } from '../../store.svelte'
   import type { ServerSummary } from '../../types'
@@ -9,14 +9,6 @@
   /** folded: icons only. */
   let { current, logout, folded = false }: { current: ServerSummary | undefined; logout: () => void; folded?: boolean } = $props()
 
-  const pages: [Page, string, IconName][] = [
-    ['overview', 'Overview', 'chart'],
-    ['apps', 'Apps and processes', 'coolify'],
-    ['storage', 'Storage', 'disk'],
-    ['deploy', 'Deploy', 'deploy'],
-    ['alerts', 'Alerts', 'bell'],
-    ['settings', 'Server settings', 'settings'],
-  ]
   const path = $derived(route.current.path)
 </script>
 
@@ -37,7 +29,7 @@
   {#if store.agents}{@render link('/agents', 'AI agents', 'agent', !!agentsRoute(path), store.proposals.length)}{/if}
   {#if current}
     {@render group(current.name)}
-    {#each pages.filter(([page]) => page !== 'settings' || isAdmin()) as [page, label, icon] (page)}{@render link(serverHref(current.id, page), label, icon)}{/each}
+    {#each SERVER_PAGES.filter(([page]) => page !== 'settings' || isAdmin()) as [page, label, icon] (page)}{@render link(serverHref(current.id, page), label, icon)}{/each}
   {:else}
     {@render link('/alerts', 'Alerts', 'bell')}
     {#if isAdmin()}

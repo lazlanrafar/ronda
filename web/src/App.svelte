@@ -4,9 +4,10 @@
   import Button from './components/atoms/button.svelte'
   import AlertBell from './components/organisms/alert/alert-bell.svelte'
   import AppShell from './components/layouts/app-shell.svelte'
+  import SearchLauncher from './components/organisms/search/search-launcher.svelte'
   import Lazy from './components/molecules/lazy.svelte'
   import ThemeMenu from './components/molecules/theme-menu.svelte'
-  import { agentsRoute, inTrouble, projectRoute, serverRoute } from './nav'
+  import { agentsRoute, inTrouble, projectRoute, serverRoute, SERVER_PAGES } from './nav'
   import { route } from './router.svelte'
   import { follow, isAdmin, loadMe, store, watchServer } from './store.svelte'
   import AlertListView from './views/alert/alert-list-view.svelte'
@@ -43,7 +44,7 @@
     : path === '/alerts' ? 'Alerts'
     : agents && store.agents !== false ? (agents.proposal ? 'Proposal' : 'AI agents')
     : at && store.servers && !current ? 'Server not found'
-    : at ? { overview: 'Overview', apps: 'Apps and processes', storage: 'Storage', deploy: 'Deploy', alerts: 'Alerts', settings: 'Server settings' }[at.page]
+    : at ? SERVER_PAGES.find(([p]) => p === at.page)![1]
     : 'Page not found',
   )
   const trouble = $derived(store.servers?.filter(inTrouble).length)
@@ -80,6 +81,7 @@
 <svelte:head><title>{authenticated ? `${trouble ? `(${trouble}) ` : ''}${title}${current ? `, ${current.name}` : ''}, Temuku` : 'Temuku'}</title></svelte:head>
 
 {#snippet tools()}
+  <SearchLauncher />
   <span class="mx-1 flex shrink-0 items-center gap-1.5 rounded-lg text-xs sm:border sm:px-2 sm:py-0.5" title={store.live ? 'Live' : 'Reconnecting'}>
     <span class="size-2 rounded-full {store.live ? 'bg-ok' : 'border-warn border'}" aria-hidden="true"></span>
     <span class="max-sm:sr-only">{store.live ? 'Live' : 'Reconnecting'}</span>

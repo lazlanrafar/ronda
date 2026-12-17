@@ -47,11 +47,12 @@
 {/snippet}
 
 <SettingsSections
+  filterable={false}
   sections={[
-    { id: 'general', title: 'General', icon: 'settings', find: 'name rename', body: general },
-    { id: 'shared', title: 'Shared variables', icon: 'braces', note: 'Every service of this project can use them, as ${shared.KEY}.', find: 'env reference', body: shared },
-    { id: 'server', title: 'Server', icon: 'server', note: 'A project stays on its server. Other containers there can reach its services.', find: 'deployer', body: place },
-    { id: 'danger', title: 'Danger', icon: 'alert', note: 'Its shared variables and its external services are gone from Temuku. Those services run on.', find: 'delete remove', body: danger },
+    { id: 'general', title: 'General', icon: 'settings', body: general },
+    { id: 'shared', title: 'Shared variables', icon: 'braces', note: 'Every service of this project can use them, as ${shared.KEY}.', body: shared },
+    { id: 'server', title: 'Server', icon: 'server', note: 'A project stays on its server. Other containers there can reach its services.', body: place },
+    { id: 'danger', title: 'Danger', icon: 'alert', note: 'Its shared variables and its external services are gone from Temuku. Those services run on.', body: danger },
   ]}
 />
 

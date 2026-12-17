@@ -1,9 +1,17 @@
 import { forecast } from './alerts'
+import type { IconName } from './components/atoms/icon.svelte'
 import { meters } from './meters'
 import type { ServerSummary } from './types'
 
-const PAGES = ['overview', 'apps', 'storage', 'deploy', 'alerts', 'settings'] as const
-export type Page = (typeof PAGES)[number]
+export type Page = 'overview' | 'apps' | 'storage' | 'deploy' | 'alerts' | 'settings'
+export const SERVER_PAGES: [Page, string, IconName][] = [
+  ['overview', 'Overview', 'chart'],
+  ['apps', 'Apps and processes', 'coolify'],
+  ['storage', 'Storage', 'disk'],
+  ['deploy', 'Deploy', 'deploy'],
+  ['alerts', 'Alerts', 'bell'],
+  ['settings', 'Server settings', 'settings'],
+]
 
 const decoded = (text: string) => {
   try {
@@ -16,13 +24,14 @@ const decoded = (text: string) => {
 export function serverRoute(path: string): { id: string; page: Page } | null {
   const [, raw = '', sub = 'overview'] = path.match(/^\/servers\/([^/]+)(?:\/([a-z]+))?\/?$/) ?? []
   const id = decoded(raw)
-  const page = PAGES.find((p) => p === sub)
+  const page = SERVER_PAGES.find(([p]) => p === sub)?.[0]
   return id && page ? { id, page } : null
 }
 
 export const PROJECT_PAGES = ['canvas', 'metrics', 'logs', 'settings'] as const
 export type ProjectPage = (typeof PROJECT_PAGES)[number]
 export const PROJECT_TITLES: Record<ProjectPage, string> = { canvas: 'Canvas', metrics: 'Metrics', logs: 'Logs', settings: 'Project settings' }
+export const PROJECT_ICONS: Record<ProjectPage, IconName> = { canvas: 'canvas', metrics: 'chart', logs: 'process', settings: 'settings' }
 
 /** `service` is set while the panel of one service is open over the canvas. */
 export function projectRoute(path: string): { id: string; page: ProjectPage; service?: string } | null {
