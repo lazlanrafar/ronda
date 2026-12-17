@@ -686,8 +686,15 @@ async fn a_rollback_brings_everything_back() {
     let second = ask(&hub, &id, json!({ "tag": "v2" })).await;
     assert_eq!(hear(&mut ws)["action"]["env"], json!({ "MODE": "new" }));
     say(&mut ws, done(&second, true));
-    let seen = until(&hub, &id, "/current/id", second).await;
+    let seen = until(&hub, &id, "/current/id", second.clone()).await;
     assert_eq!(seen["config"]["pending"], false);
+
+    // A rollback that fails leaves the saved config of v2 alone.
+    let failed = ask(&hub, &id, json!({ "rollback_to": first })).await;
+    hear(&mut ws);
+    say(&mut ws, done(&failed, false));
+    let seen = until(&hub, &id, "/latest/status", "failed").await;
+    assert_eq!((&seen["current"]["id"], &seen["config"]["tag"], &seen["config"]["port"], &seen["config"]["pending"]), (&json!(second), &json!("v2"), &json!(4000), &json!(false)));
 
     let third = ask(&hub, &id, json!({ "rollback_to": first })).await;
     let run = hear(&mut ws);
@@ -696,9 +703,13 @@ async fn a_rollback_brings_everything_back() {
     assert_eq!(run["action"], expected, "env, domain, port and memory of v1, by digest");
     say(&mut ws, done(&third, true));
     let seen = until(&hub, &id, "/current/id", third).await;
-    assert_eq!((&seen["current"]["kind"], &seen["current"]["tag"], &seen["config"]["pending"]), (&json!("rollback"), &json!("v1"), &json!(true)));
+    // The saved config is that of v1 again, so nothing waits that would bring v2 back.
+    assert_eq!((&seen["current"]["kind"], &seen["current"]["tag"], &seen["config"]["pending"]), (&json!("rollback"), &json!("v1"), &json!(false)));
+    assert_eq!((&seen["config"]["tag"], &seen["config"]["port"], &seen["config"]["domains"]), (&json!("v1"), &json!(3000), &json!(["shop.example.com"])));
+    assert_eq!(hub.json("GET", &format!("{path}/env"), json!(null)).await["env"], json!({ "MODE": "old" }));
 
     // Its old domain belongs to somebody else by now.
+    hub.json("PATCH", &path, json!({ "domains": ["elsewhere.example.com"] })).await;
     let other = app_on(&hub, &server, "shop2").await;
     hub.json("PATCH", &format!("/api/deploy/apps/{other}"), json!({ "domains": ["shop.example.com"] })).await;
     let res = hub.call("POST", &format!("{path}/deploys"), json!({ "rollback_to": first })).await;

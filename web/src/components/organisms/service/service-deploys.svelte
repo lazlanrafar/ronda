@@ -161,7 +161,7 @@
 {#if back}
   <Modal title="Roll back to {back.tag}" onclose={() => (back = null)}>
     <Form run={() => start({ rollback_to: back!.id })} action="Roll back">
-      <p>The version of {dateTime(back.created_at)} comes back with everything it had then: <strong>env, files, domains and settings too</strong>. Changes since then are not used.</p>
+      <p>The version of {dateTime(back.created_at)} comes back with everything it had then: <strong>env, files, domains and settings too</strong>. When it serves, those become the saved settings again, so the next deploy keeps it. Changes since then are gone.</p>
       <p>Volumes and databases stay as they are now. It goes through the same checks as any deploy.</p>
     </Form>
   </Modal>

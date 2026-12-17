@@ -245,7 +245,7 @@ async fn apply_takes_all_or_nothing() {
     }
     assert_eq!(read(apply(json!({})).await).await, json!([]), "nothing waits");
 
-    // A deploy of a tag makes it the wanted one, also by CI. A rollback does not.
+    // A deploy of a tag makes it the wanted one, also by CI, and so does a rollback.
     let res = ci(&hub, "POST", "/api/ci/deploy", &ci_token, json!({ "tag": "v2" })).await;
     assert_eq!(res.status(), 202);
     let run = hear(&mut ws);
@@ -257,7 +257,7 @@ async fn apply_takes_all_or_nothing() {
     hear(&mut ws);
     say(&mut ws, done(&back, true));
     let seen = until(&hub, &web, "/current/id", back).await;
-    assert_eq!((&seen["config"]["tag"], waits(&seen)), (&json!("v2"), vec!["tag changed".into()]));
+    assert_eq!((&seen["config"]["tag"], waits(&seen)), (&json!("v1"), Vec::<String>::new()));
 
     // Only apps of this project, and discard only what was deployed.
     let (other, _) = super::deploy::server(&hub).await;
@@ -295,7 +295,8 @@ async fn a_rollback_keeps_the_values_of_its_time() {
     assert_eq!(hear(&mut ws)["action"]["env"]["DB"], "old");
     say(&mut ws, done(&back, true));
     let seen = until(&hub, &web, "/current/id", back).await;
-    assert_eq!(waits(&seen), ["tag changed", "env:DB changed"]);
+    // The saved config is that of v1 again, and only the newer password differs from what serves.
+    assert_eq!(waits(&seen), ["env:DB changed"]);
     let seen = hub.json("POST", &format!("/api/projects/{p}/discard"), json!({})).await;
     assert_eq!((&seen["apps"][0]["config"]["refs"][0]["service"], &seen["apps"][0]["config"]["refs"][0]["broken"]), (&json!("pg"), &json!(false)));
     // The new password itself is no change of this app, so it cannot be taken back here.

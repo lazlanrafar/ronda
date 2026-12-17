@@ -97,7 +97,7 @@ Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to the
 | `PUT /api/deploy/apps/{id}/files` (admin) | `{set: [{path, content}], remove: [path]}` | `DeployApp` |
 | `DELETE /api/deploy/apps/{id}` (admin) | `{name}`, typed again | 204 once the deployer removed it. Volumes stay |
 | `GET /api/deploy/apps/{id}/deploys?before=` | | `Deploy[]`, newest first |
-| `POST /api/deploy/apps/{id}/deploys` (admin) | `{tag}` or `{rollback_to: id}` | 202 `Deploy` |
+| `POST /api/deploy/apps/{id}/deploys` (admin) | `{tag}` or `{rollback_to: id}` | 202 `Deploy`. A rollback that works makes the saved config that of its version: image, tag, settings, env and files. One that fails leaves it as it was |
 | `POST /api/deploy/apps/{id}/action` (admin) | `{action: "restart" \| "stop" \| "start"}` | 202 `Deploy` with that kind |
 | `POST /api/deploy/apps/{id}/token` (admin) | `{days}`, 1 to 365 | `{token, expires_at}`, shown once, the old one stops |
 | `DELETE /api/deploy/apps/{id}/token` (admin) | | 204 |

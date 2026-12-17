@@ -748,7 +748,7 @@ pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag:
     Ok((id, true))
 }
 
-/// The app's own config stays as it is, so the page shows that the next deploy changes more than the tag.
+/// When it works, the app's own config becomes that of the version, so that nothing waits that would bring the newer one back.
 pub fn ask_rollback(app: &App, conn: &Connection, row: &Row, to: &str, asker: &Asker) -> Result<i64, ApiError> {
     let id: i64 = to.parse().unwrap_or_default();
     let cannot = || ApiError::conflict("cannot_roll_back", "This deploy cannot be brought back. Choose one that worked and is still kept.");
@@ -890,7 +890,7 @@ fn without_values(app: &App, server: i64, result: &mut JobResult) -> Result<(), 
 /// With `late` nobody said how it ended: it may serve after all, so it keeps its config.
 fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bool) -> Result<bool, ApiError> {
     let mut conn = app.conn();
-    let tx = conn.transaction()?;
+    let mut tx = conn.transaction()?;
     let status = if result.ok { "succeeded" } else { "failed" };
     let ended: Option<(i64, String, String, String, bool)> = tx
         .prepare_cached(
@@ -915,6 +915,24 @@ fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bo
         };
         tx.execute("UPDATE deploy_apps SET status = ?, current_id = coalesce(?, current_id) WHERE id = ?", params![now, current, app_id])?;
     }
+    let mut restored = false;
+    if result.ok && kind == "rollback" {
+        // The saved config becomes that of the version that serves again. When that cannot be, for example because another app
+        // took a domain meanwhile, it stays as it was: the result is kept either way, and the page shows what differs.
+        let back = tx.savepoint()?;
+        let done = (|| {
+            let stored = stored(app, &back, id)?.ok_or_else(no_app)?;
+            let row = by_id(&back, app_id)?.ok_or_else(no_app)?;
+            restore(app, &back, &row, &stored.source)?;
+            // Only people let agents try again, so a rollback by an agent keeps its count.
+            back.execute("UPDATE deploy_apps SET agent_failures = ? WHERE id = ?", params![row.agent_failures, app_id])?;
+            Ok::<_, ApiError>(())
+        })();
+        if done.is_ok() {
+            back.commit()?;
+            restored = true;
+        }
+    }
     let row = by_id(&tx, app_id)?.ok_or_else(no_app)?;
     let (title, project) = (row.title(), row.project_id);
     // Seen before the rows go, so that browsers hear of a removal as the last deploy of the app.
@@ -926,7 +944,8 @@ fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bo
     // The result is stored. Nothing below may change how the deploy ended.
     let _ = projects::refresh(app, &conn, project);
     send(app, server, &last)?;
-    if result.ok && kind == "remove" {
+    // Browsers load the project again: a removed app is gone, a rollback brought back other variables.
+    if result.ok && (kind == "remove" || restored) {
         projects::changed(app, server, project);
     }
     app.deployed.send_replace(());

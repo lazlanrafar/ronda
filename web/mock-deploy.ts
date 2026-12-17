@@ -383,7 +383,8 @@ export function deployMock(hooks: Hooks) {
     if (sub === 'logs') return logs(a)
     if (sub === 'deploys') {
       const old = a.deploys.find((d) => d.id === body.rollback_to)
-      if (old) return Response.json(add(a, 'rollback', old.tag, hooks.user()), { status: 202 })
+      // As on the hub, the saved tag becomes that of the version that comes back.
+      if (old) return (a.tag = old.tag), Response.json(add(a, 'rollback', old.tag, hooks.user()), { status: 202 })
       a.tag = body.tag
       return refused(a) ?? Response.json(add(a, 'deploy', body.tag, hooks.user()), { status: 202 })
     }
