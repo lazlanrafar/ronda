@@ -7,11 +7,12 @@
 #
 #   scripts/playground.sh up                                      start it
 #   scripts/playground.sh connect HUB AGENT_TOKEN DEPLOYER_TOKEN  run the agent and the deployer in it
+#   scripts/playground.sh trust [NAME...]                         certificates from mkcert, which this Mac can trust
 set -eu
 NAME=temuku-playground
 IMAGE=${TEMUKU_IMAGE:-temuku:local}
 usage() {
-	sed -n '2,9s/^# \{0,1\}//p' "$0"
+	sed -n '2,10s/^# \{0,1\}//p' "$0"
 	exit 1
 }
 in_it() { docker exec -i "$NAME" sh -eu; }
@@ -96,9 +97,25 @@ connect() {
 	docker exec $NAME tail -n 3 /var/log/agent.log /var/log/deployer.log
 }
 
+# Traefik asks Pebble only for names that no certificate of its own holds yet.
+trust() {
+	tmp=$(mktemp -d)
+	set -- shop "$@"
+	mkcert -cert-file "$tmp/local.pem" -key-file "$tmp/local.key" $(printf '%s.localhost ' "$@") >/dev/null 2>&1
+	docker cp -q "$tmp/." "$NAME:/pebble/"
+	rm -rf "$tmp"
+	in_it <<-'IN'
+		printf 'tls:\n  certificates:\n    - certFile: /pebble/local.pem\n      keyFile: /pebble/local.key\n' >/routes/playground-tls.yml
+		docker exec traefik rm -f /tmp/acme.json
+		docker restart traefik >/dev/null
+	IN
+	echo "Trusted where mkcert is: $(printf '%s.localhost ' "$@")"
+}
+
 case ${1:-} in
 up) up ;;
 connect) shift; connect "$@" ;;
+trust) shift; trust "$@" ;;
 down) docker rm -fv $NAME; docker volume rm $NAME ;;
 *) usage ;;
 esac
