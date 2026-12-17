@@ -1,0 +1,108 @@
+# MCP contract
+
+AI agents watch servers and deploy apps through `POST /mcp` of the hub, under the rules of the person behind them. This page adds to [deployer.md](deployer.md) and [projects.md](projects.md).
+
+## Rules that must hold
+
+1. An agent never has more rights than its user, checked at every call: a viewer gives `read` on the servers they see, nothing else. A removed user or an ended connection stops at once.
+2. An agent starts only what exists: a tag of a stored app. Everything else is a proposal, and only an admin in the web app can approve one. No tool approves, deletes or stops, and none manages users, groups, tokens, servers, deployers or hub settings.
+3. No env value, file content or token ever leaves through MCP. Names of env keys do.
+4. Text that an app wrote (logs, deploy messages, container names) can try to steer an AI. It comes back in a field of its own, marked as such, never inside text of Temuku.
+5. A server outside the connection looks as if it did not exist.
+6. Every deploy, rollback, restart and proposal is in the history with the user and the connection.
+
+## Connections
+
+`tmm_` and 64 hex characters as a Bearer header, stored as a hash, shown once, never read from a URL. A connection has a name, rights, servers (a list, or all that the user sees) and an end, at most 365 days away. At most 20 per user. A request with an `Origin` header is refused unless it is the hub's own.
+
+| Right | Tools |
+|---|---|
+| `read`, always on | `list_servers`, `get_server`, `get_storage`, `list_alerts`, `list_projects`, `get_project`, `get_app`, `list_deploys`, `get_deploy` |
+| `logs` | `get_logs` |
+| `deploy` | `deploy_app`, `rollback_app`, `restart_app` |
+| `propose` | `propose_change`, `get_proposal` |
+
+`logs`, `deploy` and `propose` need an admin. A tool without the right is not listed, and answers `not_allowed` when it is called.
+
+| Method and path | Body | Result |
+|---|---|---|
+| `GET /api/connections` | | `Connection[]`: one's own, for an admin everybody's |
+| `POST /api/connections` | `{name, rights, servers: string[] \| null, days}` | `{connection, token}`. Always for oneself |
+| `DELETE /api/connections/{id}` | | 204. One's own, or an admin |
+
+## Protocol
+
+JSON-RPC 2.0 over one `POST`, answered with `application/json`. No session, no stream, no batch, at most 64 KB. `GET` and `DELETE` answer 405. Revision 2026-07-28 without a handshake, and `initialize` of 2025-06-18 and 2025-11-25, without a session id. `ping`, `tools/list`, `tools/call`; notifications get 202. Without a valid token: 401 with `WWW-Authenticate: Bearer`.
+
+- Each tool has an input schema that refuses unknown fields. Read tools have `readOnlyHint`, none has `destructiveHint` except `deploy_app`, `rollback_app` and `restart_app`.
+- Results are short JSON, as `structuredContent` and as the same text. Names and numbers first, lists of at most 50. A failed call is a result with `isError` and a text that says what to do next, not a protocol error.
+- At most 120 calls a minute and 4 at once for each connection.
+
+## Tools
+
+Ids are those of the web API. `app` is the id of an app.
+
+| Tool | Input | Notes |
+|---|---|---|
+| `list_servers` | | State, CPU, memory, disk, open alerts, whether a deployer is connected |
+| `get_server` | `server` | Also the 10 apps or containers that use the most |
+| `get_storage` | `server` | The biggest folders and Docker's share |
+| `list_alerts` | `server?`, `open?` | |
+| `list_projects` | `server?` | |
+| `get_project` | `project` | Services, who uses whom, what waits for a deploy |
+| `get_app` | `app` | Settings, domains, env names, references, waiting changes, what serves |
+| `list_deploys` | `app` | The newest 20 |
+| `get_deploy` | `deploy`, `wait?` | Waits up to 50 s for the end |
+| `get_logs` | `app`, `lines?` | At most 500 lines and 64 KB. Values of its env and files that are 6 characters or longer are replaced by `[hidden: KEY]` |
+| `deploy_app` | `app`, `tag` | Answers at once with the id. Says when saved changes go along |
+| `rollback_app` | `app`, `deploy` | |
+| `restart_app` | `app` | |
+| `propose_change` | `app` or `project`, `reason`, `change` | See below |
+| `get_proposal` | `proposal` | Its state, and what the admin wrote when rejecting |
+
+Limits: 10 deploys, rollbacks and restarts an hour for each connection. After 3 failed ones of an app in a row through MCP, `needs_a_person` until a person deployed it or changed its settings.
+
+## Proposals
+
+`change` is one of
+
+- `{type: "app", settings?, env?, files?}` for an existing app. `settings` as in `PATCH /api/deploy/apps/{id}` without `name`. `env: {set: {KEY: value | null}, remove: [KEY]}`: null leaves the value to the admin. `files` the same by path.
+- `{type: "new_app", app: NewApp, env?, files?}` for a project.
+
+It is checked like the change itself when it is made and again when it is approved. It changes nothing. Values from an agent are stored encrypted and shown to the admin, because they have to judge them; the value they replace is not shown. References work, and the page names the services that a new reference would read.
+
+A proposal is `open`, `approved`, `rejected`, `expired` (after 7 days) or `outdated` (the app changed in the meantime; nothing can be approved then). At most 10 open ones for each connection. An approved one waits like every other saved change until somebody deploys. Telegram and the webhook tell about a new one, with its address and without values.
+
+| Method and path (admin) | Body | Result |
+|---|---|---|
+| `GET /api/proposals?status=open` | | `Proposal[]`, newest first, at most 50. Without `status`: all |
+| `GET /api/proposals/{id}` | | `Proposal` |
+| `POST /api/proposals/{id}/approve` | `{values: {KEY: value}, files: {path: content}}` for what was left open | `Proposal`; 409 `outdated`, `already_decided`; 400 `value_missing` |
+| `POST /api/proposals/{id}/reject` | `{note?}`, at most 500 characters, the agent can read it | `Proposal` |
+
+The event stream sends `proposal` with `{id, open}` to admins, `open` being the number of open ones.
+
+```ts
+type Right = 'read' | 'logs' | 'deploy' | 'propose'
+type Connection = { id: string; user: string; name: string; rights: Right[]; servers: string[] | null
+  created_at: number; expires_at: number; last_used: number | null; mine: boolean }
+type Proposal = { id: string; status: 'open' | 'approved' | 'rejected' | 'expired' | 'outdated'
+  by: string                       // "admin through Claude Code"
+  server_id: string; project_id: string; app_id: string | null; title: string   // PROJECT/NAME
+  reason: string                   // written by an AI: show it as a quote
+  new_app: boolean
+  changes: { what: string; how: 'added' | 'changed' | 'removed'; before: string | null; after: string | null
+    open: boolean }[]              // open: the admin fills it in. before is null for env and files
+  note: string | null; created_at: number; expires_at: number; decided_at: number | null; decided_by: string | null }
+```
+
+## Web
+
+- **AI agents** at `/agents`, in the side bar for everybody: the connections with rights, servers, last use and end, "New connection", and for admins the open proposals on top, with their number in the side bar.
+- A new connection starts with `read` and all servers. Each further right says in one sentence what it allows. The token is shown once, with the command for Claude Code (`claude mcp add --transport http --scope user temuku HUB/mcp --header "Authorization: Bearer ..."`) and the plain address and header for other tools.
+- A proposal has a page `/agents/proposals/{id}`: who, why (as a quote), each change with before and after, fields for what was left open, Approve and Reject with a note. Afterwards a link to the project, where the change waits.
+- The canvas shows on a card that a proposal is open.
+
+## Later
+
+OAuth for claude.ai on web and phone uses the same connections.
