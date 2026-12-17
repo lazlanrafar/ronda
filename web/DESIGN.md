@@ -26,7 +26,7 @@ Modules: agent, alert, auth, hub, project, server, service, storage, user.
 - Every search or filter field is the `search-input` molecule, which brings the search icon.
 - What a page shows (range, tab, filter of a list) lives in the address. The filter inside an open menu does not.
 - The search in the top bar (Cmd+K or Ctrl+K) leads to every place. A new page joins the list in `src/search.ts`.
-- Settings with a few short sections scroll as one page (`settings-sections`). The settings of a project show one section at a time (`settings-tabs`), with the section in the address. On wide screens a second side bar beside the first picks it (`settings-nav`, passed to the shell as `second`); on small screens it is a line that scrolls above the section.
+- Settings with a few short sections scroll as one page (`settings-sections`). The settings of a project show one section at a time (`settings-tabs`), with the section in the address. On wide screens a second side bar beside the first, below the top bar, picks it (`settings-nav`, passed to the shell as `second`); on small screens it is a line that scrolls above the section.
 - What cannot be undone is said in a `.caution` box before its button.
 - The first load stays under 80 kB of JavaScript (gzip). Views, dialogs and charts load when they open.
 

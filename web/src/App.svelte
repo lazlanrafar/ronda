@@ -8,7 +8,6 @@
   import Lazy from './components/molecules/lazy.svelte'
   import ThemeMenu from './components/molecules/theme-menu.svelte'
   import SettingsNav from './components/molecules/settings-nav.svelte'
-  import Icon from './components/atoms/icon.svelte'
   import { agentsRoute, inTrouble, projectRoute, PROJECT_SETTINGS, PROJECT_TITLES, serverRoute, SERVER_PAGES } from './nav'
   import { route } from './router.svelte'
   import { follow, isAdmin, loadMe, store, watchServer } from './store.svelte'
@@ -88,8 +87,7 @@
 {#snippet search()}<SearchLauncher />{/snippet}
 
 {#snippet settingsBar()}
-  <div class="flex h-14 shrink-0 items-center gap-2 px-4 font-medium"><Icon name="canvas" /><span class="truncate">{projectName ?? 'Project'}</span></div>
-  <div class="px-2">
+  <div class="p-2">
     <p class="text-muted-ink flex h-8 items-center px-2 text-xs font-medium">Settings</p>
     <SettingsNav items={PROJECT_SETTINGS} />
   </div>

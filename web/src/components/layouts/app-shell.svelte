@@ -80,9 +80,10 @@
   </div>
 </dialog>
 {#if second}
-  <aside class="bg-sidebar safe-top fixed inset-y-0 z-20 hidden w-60 flex-col border-r transition-[left] duration-200 lg:flex {folded ? 'left-12' : 'left-64'}">{@render second()}</aside>
+  <!-- Below the top bar, which runs on over it. -->
+  <aside class="bg-sidebar fixed top-[calc(3.5rem+env(safe-area-inset-top))] bottom-0 z-10 hidden w-60 flex-col overflow-y-auto border-r transition-[left] duration-200 lg:flex {folded ? 'left-12' : 'left-64'}">{@render second()}</aside>
 {/if}
-<div class="transition-[padding] duration-200 {second ? (folded ? 'lg:pl-72' : 'lg:pl-[31rem]') : folded ? 'lg:pl-12' : 'lg:pl-64'}">
+<div class="transition-[padding] duration-200 {folded ? 'lg:pl-12' : 'lg:pl-64'}">
   <header class="bg-bg safe-x safe-top sticky top-0 z-10 border-b lg:pr-3 lg:pl-2">
     <!-- One pixel less, for the line below. -->
     <div class="flex h-[47px] items-center gap-1 lg:grid lg:h-[55px] lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:gap-3">
@@ -104,7 +105,7 @@
     tabindex="-1"
     class={full
       ? 'relative h-[calc(100dvh-3rem-env(safe-area-inset-top))] overflow-clip lg:h-[calc(100dvh-3.5rem-env(safe-area-inset-top))]'
-      : 'safe-x safe-bottom pt-7 [--below-bar:calc(4.75rem+env(safe-area-inset-top))] lg:px-8 lg:[--below-bar:calc(5.25rem+env(safe-area-inset-top))]'}
+      : `safe-x safe-bottom pt-7 ${second ? 'lg:ml-60' : ''} [--below-bar:calc(4.75rem+env(safe-area-inset-top))] lg:px-8 lg:[--below-bar:calc(5.25rem+env(safe-area-inset-top))]`}
   >
     {@render children()}
   </main>
