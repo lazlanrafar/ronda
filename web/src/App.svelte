@@ -8,7 +8,7 @@
   import Nav from './components/Nav.svelte'
   import Switcher from './components/Switcher.svelte'
   import Theme from './components/Theme.svelte'
-  import { inTrouble, projectRoute, serverRoute } from './nav'
+  import { agentsRoute, inTrouble, projectRoute, serverRoute } from './nav'
   import { route } from './router.svelte'
   import { follow, isAdmin, loadMe, store, watchServer } from './store.svelte'
   import Alerts from './views/Alerts.svelte'
@@ -19,6 +19,7 @@
   const path = $derived(route.current.path)
   const at = $derived(serverRoute(path))
   const project = $derived(projectRoute(path))
+  const agents = $derived(agentsRoute(path))
   const projectName = $derived(store.projects?.find((p) => p.id === project?.id)?.name)
   const current = $derived(store.servers?.find((s) => s.id === at?.id))
   // Loaded when first opened. The last ones are for admins only.
@@ -31,7 +32,7 @@
   }
   // Without a deployer there is nothing to show about projects.
   const page = $derived(path === '/' && store.deploys === false ? pages['/servers'] : pages[path])
-  const denied = $derived(!isAdmin() && (page?.[2] || at?.page === 'settings'))
+  const denied = $derived(!isAdmin() && (page?.[2] || at?.page === 'settings' || agents?.proposal))
   const title = $derived(
     denied ? 'Page not found'
     : path === '/welcome' ? 'Welcome'
@@ -39,6 +40,7 @@
     : path === '/' ? 'Projects'
     : project ? (projectName ?? 'Project')
     : path === '/alerts' ? 'Alerts'
+    : agents && store.agents !== false ? (agents.proposal ? 'Proposal' : 'AI agents')
     : at && store.servers && !current ? 'Server not found'
     : at ? { overview: 'Overview', apps: 'Apps and processes', storage: 'Storage', deploy: 'Deploy', alerts: 'Alerts', settings: 'Server settings' }[at.page]
     : 'Page not found',
@@ -146,6 +148,11 @@
         {#key page[0]}<Lazy load={page[1]} />{/key}
       {:else if path === '/'}
         {#if store.projects}<Lazy load={() => import('./views/Projects.svelte')} />{:else if !store.error}<p class="text-muted-ink" role="status">Loading projects.</p>{/if}
+      {:else if agents && store.agents !== false}
+        {#if agents.proposal}
+          {#key agents.proposal}<Lazy load={() => import('./views/Proposal.svelte')}>{#snippet children(Proposal)}{#if agents?.proposal}<Proposal id={agents.proposal} />{/if}{/snippet}</Lazy>{/key}
+        {:else if store.agents}<Lazy load={() => import('./views/Agents.svelte')} />
+        {:else if !store.error}<p class="text-muted-ink" role="status">Loading connections.</p>{/if}
       {:else if at}
         {#key at.id}<Server id={at.id} page={at.page} />{/key}
       {:else}

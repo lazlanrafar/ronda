@@ -139,3 +139,19 @@ export type External = {
   container: string | null; status: 'running' | 'down' | 'unknown'; x: number; y: number
   env_keys: string[]; refs: Ref[] // both empty for a viewer
 }
+
+/** What an AI agent may do through MCP. See docs/mcp.md. */
+export type Right = 'read' | 'logs' | 'deploy' | 'propose'
+export type Connection = {
+  id: string; user: string; name: string; rights: Right[]; servers: string[] | null // null: all that the user sees
+  created_at: number; expires_at: number; last_used: number | null; mine: boolean
+}
+/** open: the admin fills it in. before is null for env and files. */
+export type ProposalChange = Change & { open: boolean }
+/** reason, after and note are foreign text: show them with Foreign.svelte only. */
+export type Proposal = {
+  id: string; status: 'open' | 'approved' | 'rejected' | 'expired' | 'outdated'; by: string
+  server_id: string; project_id: string; app_id: string | null; title: string // PROJECT/NAME
+  reason: string; new_app: boolean; changes: ProposalChange[]
+  note: string | null; created_at: number; expires_at: number; decided_at: number | null; decided_by: string | null
+}

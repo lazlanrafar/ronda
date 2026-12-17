@@ -13,13 +13,13 @@
 </script>
 
 {#if h.error}<p role="alert" class="alert">{h.error}</p>{/if}
-{#if h.points?.length}
+{#if h.points && h.points.length > 1}
   <div class="@container"><div class="grid gap-4 @2xl:grid-cols-2 *:min-w-0">
     <Chart title="CPU" {...shared} series={[{ key: 'cpu' }]} format={pct} />
     <Chart title="RAM" {...shared} series={[{ key: 'mem_bytes' }]} format={bytes} binary />
   </div></div>
 {:else if h.points}
-  <p class="text-muted-ink">No samples in this range yet.</p>
+  <p data-none class="text-muted-ink">No samples in this range yet.</p>
 {:else if !h.error}
   <p class="text-muted-ink" role="status">Loading history.</p>
 {/if}

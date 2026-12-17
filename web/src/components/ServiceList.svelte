@@ -3,6 +3,7 @@
   import { broken, countChanges, type Service } from '../projects'
   import Badge from './Badge.svelte'
   import Icon from './Icon.svelte'
+  import ProposalMark from './ProposalMark.svelte'
   import ServiceState from './ServiceState.svelte'
 
   let { project, services }: { project: string; services: Service[] } = $props()
@@ -27,6 +28,7 @@
         {#if users.length}<div><dt>Used by:</dt><dd>{users.join(', ')}</dd></div>{/if}
         {#if s.volumes.length}<div><dt>Volumes:</dt><dd>{s.volumes.join(', ')}</dd></div>{/if}
       </dl>
+      {#if s.app}<span class="relative justify-self-start empty:hidden"><ProposalMark {project} app={s.id} /></span>{/if}
       {#if broken(config?.refs ?? s.external?.refs ?? []).length}<p class="text-warn flex items-center gap-1.5 text-xs"><Icon name="alert" />Broken reference</p>{/if}
     </li>
   {/each}

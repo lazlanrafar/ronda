@@ -6,6 +6,7 @@
   import Icon, { type IconName } from '../components/Icon.svelte'
   import Lazy from '../components/Lazy.svelte'
   import Menu from '../components/Menu.svelte'
+  import ProposalMark from '../components/ProposalMark.svelte'
   import ServiceList from '../components/ServiceList.svelte'
   import UserMenu from '../components/UserMenu.svelte'
   import { withEvent } from '../deploy'
@@ -190,7 +191,7 @@
         {#if isAdmin() && !(service && wide)}<button class="btn absolute top-4 right-4 z-10" onclick={() => (adding = true)}><Icon name="plus" />Add</button>{/if}
       </div>
       {#if isAdmin()}
-        <div class="pointer-events-none absolute top-4 left-4 z-10 flex justify-center max-sm:right-4 {asList ? 'max-sm:top-auto max-sm:bottom-18' : 'max-sm:top-18'} {service ? 'max-lg:hidden lg:w-[calc(36%-2rem)]' : 'sm:right-28 lg:right-4'}"><Changes {project} {load} {replace} /></div>
+        <div class="pointer-events-none absolute top-4 left-4 z-10 flex flex-wrap items-center justify-center gap-2 max-sm:right-4 {asList ? 'max-sm:top-auto max-sm:bottom-18' : 'max-sm:top-18'} {service ? 'max-lg:hidden lg:w-[calc(36%-2rem)]' : 'sm:right-28 lg:right-4'}"><Changes {project} {load} {replace} /><ProposalMark project={id} app={null} /></div>
       {/if}
       {#if error}<p role="alert" class="alert bg-card absolute bottom-4 left-1/2 max-w-[80vw] -translate-x-1/2 border px-3 py-2">{error}</p>{/if}
       {#if at.service}

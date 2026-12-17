@@ -34,7 +34,8 @@
       <div class="bg-tile border px-4 py-3"><dt class="text-muted-ink text-xs">{label}</dt><dd class="text-lg font-medium">{value}</dd></div>
     {/each}
   </dl>
-  {#each names.split('\n') as name (name)}<ContainerHistory id={server} {name} />{/each}
+  <!-- Right after a deploy there are two containers, and one sentence is enough for both. -->
+  <div class="grid grid-cols-[minmax(0,1fr)] gap-6 [&:has(figure)>[data-none]]:hidden [&>[data-none]~[data-none]]:hidden">{#each names.split('\n') as name (name)}<ContainerHistory id={server} {name} />{/each}</div>
   {#if service.app}<p class="text-muted-ink text-xs">Every deploy starts a new container, so the history begins with the version that runs now.</p>{/if}
 {:else if detail}
   <div class="text-muted-ink grid justify-items-center gap-1 border border-dashed px-6 py-10 text-center">

@@ -5,6 +5,7 @@
   import { broken, countChanges, type Service } from '../projects'
   import { isAdmin } from '../store.svelte'
   import Icon from './Icon.svelte'
+  import ProposalMark from './ProposalMark.svelte'
   import ServiceState from './ServiceState.svelte'
 
   type Place = { id: string; x: number; y: number }
@@ -239,6 +240,7 @@
             {:else if changes && !fresh}<span class="text-muted-ink text-xs whitespace-nowrap">{changes} {changes === 1 ? 'change' : 'changes'}</span>{/if}
           </span>
         </a>
+        {#if s.app}<span class="absolute -top-3.5 right-4 z-20"><ProposalMark {project} app={s.id} /></span>{/if}
         {#each s.volumes as volume (volume)}
           <div class="bg-tile text-muted-ink -mt-3 flex items-end gap-2.5 rounded-xl! border px-5 pb-3 text-sm" style:height="{CARD.strip + 12}px"><Icon name="volume" /><span class="truncate" title={volume}>{volume}</span><span class="sr-only">Volume of {s.name}</span></div>
         {/each}

@@ -4,7 +4,7 @@
   import Icon from './Icon.svelte'
 
   /** A value that may hold references. Typing `${` or the button opens the list of what there is. */
-  let { value = $bindable(), label, offers, placeholder = 'Value or ${service.NAME}' }: { value: string; label: string; offers: Offer[]; placeholder?: string } = $props()
+  let { value = $bindable(), label, offers, placeholder = 'Value or ${service.NAME}', readonly = false }: { value: string; label: string; offers: Offer[]; placeholder?: string; readonly?: boolean } = $props()
 
   const id = $props.id()
   let field: HTMLTextAreaElement
@@ -17,6 +17,7 @@
   const unknown = $derived(refsIn(value).filter((r) => !offers.some((o) => o.service === r.service && o.key === r.target)))
 
   function look() {
+    if (readonly) return
     const found = typing(value, field.selectionStart)
     ;[open, filter, active] = [!!found, found?.filter ?? '', 0]
   }
@@ -70,6 +71,7 @@
     aria-activedescendant={open && shown.length ? `${id}-${active}` : undefined}
     aria-describedby={unknown.length ? `${id}-note` : undefined}
     {placeholder}
+    {readonly}
     autocomplete="off"
     autocapitalize="off"
     spellcheck="false"
@@ -79,6 +81,7 @@
   ></textarea>
   <button
     type="button"
+    hidden={readonly}
     class="text-muted-ink hover:text-ink hover:bg-muted absolute top-1 right-1 grid size-8 place-items-center rounded-md lg:size-7"
     aria-label="Add a reference to {label}"
     title="Add a reference"

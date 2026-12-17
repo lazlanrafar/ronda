@@ -38,6 +38,15 @@ export const projectHref = (id: string, page: ProjectPage = 'canvas') => `/proje
 
 export const serviceHref = (project: string, service: string) => `${projectHref(project)}/services/${encodeURIComponent(service)}`
 
+/** The page of AI agents, or of one proposal. */
+export function agentsRoute(path: string): { proposal: string | null } | null {
+  const m = path.match(/^\/agents(?:\/proposals\/([^/]+))?\/?$/)
+  const proposal = m?.[1] === undefined ? null : decoded(m[1])
+  return m && (proposal || !m[1]) ? { proposal } : null
+}
+
+export const proposalHref = (id: string) => `/agents/proposals/${encodeURIComponent(id)}`
+
 /** The same page of another server. The open container is dropped: it means nothing over there. */
 export function switchHref(id: string, path: string, query: URLSearchParams): string {
   const at = serverRoute(path)

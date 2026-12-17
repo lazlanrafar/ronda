@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { serverHref, type Page } from '../nav'
+  import { agentsRoute, serverHref, type Page } from '../nav'
   import { route } from '../router.svelte'
   import { isAdmin, store } from '../store.svelte'
   import type { ServerSummary } from '../types'
@@ -19,17 +19,18 @@
   const path = $derived(route.current.path)
 </script>
 
-{#snippet link(href: string, label: string, icon: IconName, on = path === href)}
+{#snippet link(href: string, label: string, icon: IconName, on = path === href, count = 0)}
   <a
     {href}
     class="text-muted-ink hover:bg-muted hover:text-ink aria-[current=page]:bg-muted aria-[current=page]:text-ink aria-[current=page]:[&>svg]:text-primary flex min-h-10 items-center gap-3 rounded-md px-3 text-sm lg:min-h-9"
-    aria-current={on ? 'page' : undefined}><Icon name={icon} />{label}</a
+    aria-current={on ? 'page' : undefined}><Icon name={icon} />{label}{#if count}<span class="bg-warn/10 text-warn ml-auto rounded-md px-1.5 text-xs font-medium">{count}<span class="sr-only"> open {count === 1 ? 'proposal' : 'proposals'}</span></span>{/if}</a
   >
 {/snippet}
 
 <nav class="grid min-h-0 flex-1 content-start gap-0.5 overflow-y-auto p-2 font-sans" aria-label="Main">
   {#if store.deploys}{@render link('/', 'Projects', 'canvas')}{/if}
   {@render link('/servers', 'Servers', 'server', path === '/servers' || (path === '/' && store.deploys === false))}
+  {#if store.agents}{@render link('/agents', 'AI agents', 'agent', !!agentsRoute(path), store.proposals.length)}{/if}
   <div class="-mx-2 my-2 border-t"></div>
   {#if current}
     <p class="text-muted-ink truncate px-3 py-1.5 text-xs font-medium" title={current.name}>{current.name}</p>

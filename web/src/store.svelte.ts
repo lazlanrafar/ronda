@@ -1,5 +1,5 @@
 import { absent, api, ApiFailure, message, setUnauthorizedHandler } from './api'
-import type { DeployApp, DeployOverview, Live, Me, ProjectSummary, ServerSummary } from './types'
+import type { Connection, DeployApp, DeployOverview, Live, Me, ProjectSummary, Proposal, ServerSummary } from './types'
 
 export const store = $state({
   me: null as Me | null,
@@ -8,6 +8,10 @@ export const store = $state({
   projects: null as ProjectSummary[] | null,
   /** False when no server has a deployer, or when the hub is older than projects. Null until that is known. */
   deploys: null as boolean | null,
+  /** False when the hub is older than connections of AI agents. Null until that is known. */
+  agents: null as boolean | null,
+  /** The open ones, newest first. Empty for a viewer. */
+  proposals: [] as Proposal[],
   error: '',
   live: true,
   /** The "Add server" dialog. Both the home page and the switcher open it. */
@@ -72,6 +76,21 @@ export async function loadProjects() {
   }
 }
 
+let asked = 0
+export async function loadProposals() {
+  if (!store.me?.user) return
+  const mine = ++asked
+  try {
+    // Only admins may ask for proposals. A viewer asks for the connections to learn whether the hub has them.
+    const open = isAdmin() ? await api<Proposal[]>('GET', '/proposals?status=open') : (await api<Connection[]>('GET', '/connections'), [])
+    if (mine === asked) [store.proposals, store.agents] = [open, true]
+  } catch (e) {
+    if (mine !== asked) return
+    if (absent(e) || (e instanceof ApiFailure && e.code === 'admin_only')) [store.proposals, store.agents] = [[], false]
+    else store.error = message(e)
+  }
+}
+
 let soon: ReturnType<typeof setTimeout> | undefined
 /** One deploy sends many events. */
 function projectsSoon() {
@@ -129,6 +148,12 @@ export function watchProjects(fn: (e: ProjectEvent) => void): () => void {
   return () => onProject.delete(fn)
 }
 
+const onProposal = new Set<(id: string) => void>()
+export function watchProposals(fn: (id: string) => void): () => void {
+  onProposal.add(fn)
+  return () => onProposal.delete(fn)
+}
+
 let watched = ''
 let reconnect = () => {}
 
@@ -147,7 +172,8 @@ export function follow(): () => void {
   let source: EventSource | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   const refresh = () => {
-    loadMe()
+    // What to ask for depends on the role, which may have changed.
+    loadMe().then(loadProposals)
     loadServers()
     loadProjects()
   }
@@ -176,6 +202,10 @@ export function follow(): () => void {
       onProject.forEach((fn) => fn(JSON.parse(e.data)))
       projectsSoon()
     })
+    es.addEventListener('proposal', (e) => {
+      onProposal.forEach((fn) => fn(JSON.parse(e.data).id))
+      loadProposals()
+    })
   }
   const stop = () => {
     clearTimeout(retry)
@@ -197,7 +227,9 @@ export function follow(): () => void {
     document.removeEventListener('visibilitychange', onVisibility)
     clearTimeout(soon)
     soon = undefined
-    store.servers = store.projects = store.deploys = null
+    asked++
+    store.servers = store.projects = store.deploys = store.agents = null
+    store.proposals = []
     store.live = true
   }
 }

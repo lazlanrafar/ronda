@@ -5,7 +5,7 @@
 // GitHub Actions: POST /api/ci/deploy with "Authorization: Bearer tmd_mock" deploys api.
 import { DEFAULTS } from './src/deploy'
 import { refsIn } from './src/projects'
-import type { AppConfig, AppSettings, Change, Deploy, DeployApp, DeployOverview, External, ExternalIcon, Project, ProjectSummary, Ref } from './src/types'
+import type { AppConfig, AppSettings, Change, Deploy, DeployApp, DeployOverview, External, ExternalIcon, Project, ProjectSummary, Proposal, Ref } from './src/types'
 
 const now = () => Math.floor(Date.now() / 1000)
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms))
@@ -418,5 +418,22 @@ export function deployMock(hooks: Hooks) {
     return Response.json(shown(a, true))
   }
 
-  return { ci, route }
+  const stamp = (id: string) => JSON.stringify(apps.filter((a) => a.id === id).map((a) => ({ ...configOf(a), tag: null })))
+  /** What an approved proposal changes. Of the settings only those that the mock proposes. */
+  function apply(p: Proposal) {
+    const of = (what: string) => p.changes.find((c) => c.what === what)?.after
+    const a = apps.find((x) => x.id === p.app_id) ?? app(p.project_id, p.title.split('/')[1]!, [420, 240], 'new', of('tag') ?? null, { port: Number(of('port')) || null }, {}, [])
+    for (const { what, after } of p.changes) {
+      const [, kind, key = ''] = what.match(/^(env|file):(.+)$/) ?? []
+      const all = kind === 'env' ? a.env : a.files
+      if (kind && after === null) delete all[key]
+      else if (kind) all[key] = after!
+      else if (what === 'image') a.image = after!
+      else if (what === 'domains' || what === 'blocked_paths') a.settings[what] = after?.split(', ') ?? []
+      else if (what === 'memory_mb' || what === 'drain_secs') Object.assign(a.settings, { [what]: after && Number(after) })
+    }
+    changed(a)
+    moved(a.project_id)
+  }
+  return { ci, route, stamp, apply }
 }

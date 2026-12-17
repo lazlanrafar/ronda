@@ -32,6 +32,7 @@
       {/if}
     {/snippet}
     {@render choice('/account', 'Your account', 'user')}
+    {#if store.agents}{@render choice('/agents', 'AI agents', 'agent')}{/if}
     {#if isAdmin()}
       {@render choice('/users', 'Users', 'users')}
       {@render choice('/groups', 'Groups', 'project')}

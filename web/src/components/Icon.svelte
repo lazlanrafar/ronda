@@ -42,6 +42,7 @@
     more: 'M12 5.2a.8.8 0 1 0 0 1.6a.8.8 0 1 0 0-1.6M12 11.2a.8.8 0 1 0 0 1.6a.8.8 0 1 0 0-1.6M12 17.2a.8.8 0 1 0 0 1.6a.8.8 0 1 0 0-1.6',
     minus: 'M5 12h14',
     fit: 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5',
+    agent: 'M5 9h14v10H5zM12 9V5M12 4.500h.01M9 13v2M15 13v2M2.500 13v2M21.500 13v2',
     deploy: 'M12 15V4M8 8l4-4l4 4M4 14v6h16v-6',
   }
   export type IconName = keyof typeof PATHS

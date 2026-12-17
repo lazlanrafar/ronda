@@ -10,7 +10,7 @@
   import Icon from './Icon.svelte'
 
   /** Sections on a line, with a filter on top and a list of them on the right. Used for a service, a project, a server and the hub. */
-  let { sections }: { sections: Section[] } = $props()
+  let { sections, filterable = true }: { sections: Section[]; filterable?: boolean } = $props()
 
   const id = $props.id()
   let filter = $state('')
@@ -21,7 +21,7 @@
   const shown = $derived(sections.filter(fits))
 
   function onkeydown(e: KeyboardEvent) {
-    if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || (e.target as Element).closest('input, textarea, select, dialog')) return
+    if (!filterable || e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || (e.target as Element).closest('input, textarea, select, dialog')) return
     e.preventDefault()
     field?.focus()
   }
@@ -50,7 +50,7 @@
 <svelte:window {onkeydown} />
 
 <div class="@container">
-  <div class="relative mb-8">
+  <div class="relative mb-8" hidden={!filterable}>
     <input bind:this={field} class="input pr-10" type="search" bind:value={filter} placeholder="Filter settings" aria-label="Filter settings" aria-keyshortcuts="/" autocomplete="off" spellcheck="false" />
     {#if !filter}<kbd class="text-muted-ink pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 rounded border px-1.5 text-xs" aria-hidden="true">/</kbd>{/if}
   </div>
