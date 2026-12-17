@@ -84,7 +84,8 @@
       {@render tools()}
     </div>
   </header>
-  <main tabindex="-1" class="safe-x safe-bottom pt-7 lg:px-8">
+  <!-- below-bar: where content that sticks or is jumped to stays clear of the top bar, with the space of pt-7. -->
+  <main tabindex="-1" class="safe-x safe-bottom pt-7 [--below-bar:calc(4.75rem+env(safe-area-inset-top))] lg:px-8 lg:[--below-bar:calc(5.25rem+env(safe-area-inset-top))]">
     {@render children()}
   </main>
 </div>

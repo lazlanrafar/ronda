@@ -26,25 +26,28 @@
     e.preventDefault()
     field?.focus()
   }
+  let jumped = 0
   function jump(to: string) {
     current = to
+    jumped = Date.now()
     const el = document.getElementById(`${id}-${to}`)
     el?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' })
     el?.focus({ preventScroll: true })
   }
-  /** The section that is being read is the last one that began above the upper third. */
+  /** The line where somebody reads moves down with the page, so that the last section gets its turn too. */
   function watch(el: HTMLElement) {
-    const seen = new Set<Element>()
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) e.isIntersecting ? seen.add(e.target) : seen.delete(e.target)
-        const first = [...el.querySelectorAll('[data-section]')].find((s) => seen.has(s))
-        if (first) current = (first as HTMLElement).dataset.section!
-      },
-      { rootMargin: '-10% 0px -60% 0px' },
-    )
-    for (const s of el.querySelectorAll('[data-section]')) observer.observe(s)
-    return () => observer.disconnect()
+    const onscroll = (e: Event) => {
+      const box = e.target === document ? document.documentElement : (e.target as Element)
+      // The choice in the list stays while the page moves there.
+      if (!box.contains(el) || Date.now() - jumped < 1000) return
+      const top = box === document.documentElement ? 0 : box.getBoundingClientRect().top
+      const line = top + (box.scrollTop / Math.max(1, box.scrollHeight - box.clientHeight)) * box.clientHeight
+      const read = [...el.querySelectorAll<HTMLElement>('[data-section]:not([hidden])')].findLast((s) => s.getBoundingClientRect().top <= line)
+      current = read?.dataset.section ?? ''
+    }
+    // The page scrolls here, or the panel around it.
+    document.addEventListener('scroll', onscroll, { capture: true, passive: true })
+    return () => document.removeEventListener('scroll', onscroll, { capture: true })
   }
 </script>
 
@@ -58,7 +61,7 @@
     <div {@attach watch}>
       {#each sections as s (s.id)}
         <!-- Hidden and not removed, so that a filter never loses what was typed. -->
-        <section id="{id}-{s.id}" data-section={s.id} tabindex="-1" aria-labelledby="{id}-{s.id}-title" hidden={!fits(s)} class="group/section relative scroll-mt-6 pb-12 outline-none last:pb-2 @md:pl-14">
+        <section id="{id}-{s.id}" data-section={s.id} tabindex="-1" aria-labelledby="{id}-{s.id}-title" hidden={!fits(s)} class="group/section relative scroll-mt-(--below-bar,1.5rem) pb-12 outline-none last:pb-2 @md:pl-14">
           <span class="bg-line absolute top-9 bottom-0 left-4 hidden w-px group-last/section:hidden @md:block @md:group-last/section:hidden" aria-hidden="true"></span>
           <span class="bg-card text-muted-ink absolute top-0 left-0 hidden size-8 place-items-center rounded-full! border @md:grid" aria-hidden="true"><Icon name={s.icon} /></span>
           <h2 id="{id}-{s.id}-title" class="text-lg/8 {s.id === 'danger' ? 'text-bad' : ''}">{s.title}</h2>
@@ -68,7 +71,7 @@
       {/each}
       {#if !shown.length}<p class="text-muted-ink" role="status">No setting has this name.</p>{/if}
     </div>
-    <nav class="sticky top-0 hidden content-start self-start border-l @3xl:grid" aria-label="Sections">
+    <nav class="sticky top-(--below-bar,0) hidden content-start self-start border-l @3xl:grid" aria-label="Sections">
       {#each shown as s (s.id)}
         <button type="button" class="-ml-px min-h-8 border-l px-4 text-left text-[13px] {(current || sections[0]?.id) === s.id ? 'border-primary! text-ink' : 'text-muted-ink hover:text-ink border-transparent!'}" style:border-radius="0" aria-current={(current || sections[0]?.id) === s.id ? 'true' : undefined} onclick={() => jump(s.id)}>{s.title}</button>
       {/each}
