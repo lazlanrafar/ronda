@@ -1,7 +1,9 @@
 #!/bin/sh
 # A small server in a container, to try deploys without touching this computer's own containers:
-# Docker, Traefik, a registry with the sample app "acme/shop" (v1, v2 and "broken"), and a Postgres.
-# The app answers on http://NAME.localhost:8081. Remove everything with: scripts/playground.sh down
+# Docker, Traefik, a registry with the sample app "acme/shop" (v1, v2 and "broken"), a Postgres, and Pebble, a stand-in
+# for Let's Encrypt. An app answers on https://NAME.localhost, with a certificate that browsers do not know. Ports 80 and
+# 443 of this computer must be free, or set TEMUKU_PLAYGROUND_HTTP and TEMUKU_PLAYGROUND_HTTPS (redirects then lose the port).
+# Remove everything with: scripts/playground.sh down
 #
 #   scripts/playground.sh up                                      start it
 #   scripts/playground.sh connect HUB AGENT_TOKEN DEPLOYER_TOKEN  run the agent and the deployer in it
@@ -9,14 +11,14 @@ set -eu
 NAME=temuku-playground
 IMAGE=${TEMUKU_IMAGE:-temuku:local}
 usage() {
-	sed -n '2,8s/^# \{0,1\}//p' "$0"
+	sed -n '2,9s/^# \{0,1\}//p' "$0"
 	exit 1
 }
 in_it() { docker exec -i "$NAME" sh -eu; }
 
 up() {
 	docker start $NAME >/dev/null 2>&1 || docker run -d --privileged --name $NAME --hostname playground -e DOCKER_TLS_CERTDIR= -v $NAME:/var/lib/docker \
-		-p 127.0.0.1:8081:80 docker:29-dind >/dev/null
+		-p "127.0.0.1:${TEMUKU_PLAYGROUND_HTTP:-80}:80" -p "127.0.0.1:${TEMUKU_PLAYGROUND_HTTPS:-443}:443" docker:29-dind >/dev/null
 	i=0
 	until docker exec $NAME docker info >/dev/null 2>&1; do
 		i=$((i + 1))
@@ -24,12 +26,18 @@ up() {
 		sleep 1
 	done
 	in_it <<-'IN'
-		mkdir -p /routes /app/www/cgi-bin
+		mkdir -p /routes /app/www/cgi-bin /pebble
 		docker network inspect coolify >/dev/null 2>&1 || docker network create coolify >/dev/null
 		run() { docker rm -f "$1" >/dev/null 2>&1 || true; n=$1; shift; docker run -d -q --restart always --name "$n" "$@" >/dev/null; }
 		run registry -p 127.0.0.1:5000:5000 registry:2
-		run traefik --network coolify -p 80:80 -v /routes:/routes traefik:v3.6 --ping=true \
-			--entrypoints.http.address=:80 --providers.file.directory=/routes --providers.file.watch=true
+		# Pebble signs every request without checking it, so a name needs no DNS record here.
+		run pebble --network coolify -e PEBBLE_VA_ALWAYS_VALID=1 -e PEBBLE_VA_NOSLEEP=1 ghcr.io/letsencrypt/pebble:2.9.0
+		docker cp -q pebble:/test/certs/pebble.minica.pem /pebble/
+		run traefik --network coolify -p 80:80 -p 443:443 -v /routes:/routes -v /pebble:/pebble:ro -e LEGO_CA_CERTIFICATES=/pebble/pebble.minica.pem \
+			traefik:v3.6 --ping=true --entrypoints.http.address=:80 --entrypoints.https.address=:443 \
+			--providers.file.directory=/routes --providers.file.watch=true \
+			--certificatesresolvers.le.acme.caserver=https://pebble:14000/dir --certificatesresolvers.le.acme.email=admin@example.com \
+			--certificatesresolvers.le.acme.storage=/tmp/acme.json --certificatesresolvers.le.acme.httpchallenge.entrypoint=http
 		run demo-postgres --network coolify -e POSTGRES_PASSWORD=playground postgres:18-alpine
 		cd /app
 		cat >www/cgi-bin/index.cgi <<'CGI'
@@ -81,7 +89,8 @@ connect() {
 	rm -rf "$tmp"
 	docker exec -d -e TEMUKU_HUB="$1" -e TEMUKU_ALLOW_HTTP=1 -e TEMUKU_TOKEN="$2" $NAME sh -c 'exec temuku-agent >/var/log/agent.log 2>&1'
 	docker exec -d -e TEMUKU_HUB="$1" -e TEMUKU_ALLOW_HTTP=1 -e TEMUKU_TOKEN="$3" -e TEMUKU_IMAGES='localhost:5000/acme/*' \
-		-e TEMUKU_ROUTES=/routes -e TEMUKU_NETWORK=coolify -e TEMUKU_ENTRYPOINTS=http -e TEMUKU_PROXY=http://127.0.0.1:80 \
+		-e TEMUKU_ROUTES=/routes -e TEMUKU_NETWORK=coolify -e TEMUKU_ENTRYPOINTS=http,https -e TEMUKU_CERT_RESOLVER=le \
+		-e TEMUKU_PROXY=http://127.0.0.1:80,https://127.0.0.1:443 \
 		$NAME sh -c 'exec temuku-deployer >/var/log/deployer.log 2>&1'
 	sleep 2
 	docker exec $NAME tail -n 3 /var/log/agent.log /var/log/deployer.log
