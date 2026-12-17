@@ -20,8 +20,9 @@ export function serverRoute(path: string): { id: string; page: Page } | null {
   return id && page ? { id, page } : null
 }
 
-const PROJECT_PAGES = ['canvas', 'metrics', 'logs', 'settings'] as const
+export const PROJECT_PAGES = ['canvas', 'metrics', 'logs', 'settings'] as const
 export type ProjectPage = (typeof PROJECT_PAGES)[number]
+export const PROJECT_TITLES: Record<ProjectPage, string> = { canvas: 'Canvas', metrics: 'Metrics', logs: 'Logs', settings: 'Project settings' }
 
 /** `service` is set while the panel of one service is open over the canvas. */
 export function projectRoute(path: string): { id: string; page: ProjectPage; service?: string } | null {

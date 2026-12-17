@@ -1,0 +1,122 @@
+<script lang="ts">
+  import { tick } from 'svelte'
+  import { api, message } from '../../../api'
+  import { arrange } from '../../../canvas'
+  import { allowed, changes, DEFAULTS, fromDraft, toDraft } from '../../../deploy'
+  import { serviceHref } from '../../../nav'
+  import { EXTERNALS, fromAddress, splitImage, type Service } from '../../../projects'
+  import Button from '../../atoms/button.svelte'
+  import Input from '../../atoms/input.svelte'
+  import { go } from '../../../router.svelte'
+  import type { DeployApp, DeployOverview, External, ExternalIcon, NewApp, Project } from '../../../types'
+  import ServiceAddressFields from './service-address-fields.svelte'
+  import ServiceAppFields from './service-app-fields.svelte'
+  import ServiceContainerField from './service-container-field.svelte'
+  import Form from '../../molecules/form.svelte'
+  import Icon, { type IconName } from '../../atoms/icon.svelte'
+  import Modal from '../../molecules/modal.svelte'
+
+  type Props = { project: Project; services: Service[]; put: (app: DeployApp) => void; putExternal: (e: External) => void; onclose: () => void }
+  let { project, services, put, putExternal, onclose }: Props = $props()
+
+  const id = $props.id()
+  const server = $derived(project.server_id)
+  const base = $derived(`/projects/${encodeURIComponent(project.id)}`)
+  const choices: { key: 'app' | ExternalIcon; label: string; note: string; icon: IconName }[] = [
+    { key: 'app', label: 'Container image', note: 'An app that Temuku deploys', icon: 'image' },
+    ...(Object.entries(EXTERNALS) as [ExternalIcon, (typeof EXTERNALS)[ExternalIcon]][]).map(([key, e]) => ({ key, label: e.label, note: 'Runs already, connect it', icon: e.icon })),
+  ]
+  let kind = $state<'app' | ExternalIcon | null>(null)
+  let find = $state('')
+  const shown = $derived(choices.filter((c) => `${c.label} ${c.note} database docker`.toLowerCase().includes(find.trim().toLowerCase())))
+
+  let images = $state.raw<string[] | null>(null)
+  let error = $state('')
+  $effect(() => {
+    api<DeployOverview>('GET', `/servers/${encodeURIComponent(server)}/deploy`).then(
+      (o) => (images = o.deployer?.images ?? []),
+      (e) => (error = message(e)),
+    )
+  })
+
+  let name = $state('')
+  let image = $state('')
+  let container = $state('')
+  let address = $state('')
+  let draft = $state(toDraft(DEFAULTS))
+  const source = $derived(splitImage(image))
+  const refused = $derived(!!images && source.image.includes('/') && !allowed(source.image, images))
+  const taken = $derived(name === 'shared' || services.some((s) => s.name === name))
+
+  async function choose(key: 'app' | ExternalIcon, e: Event) {
+    const root = (e.currentTarget as HTMLElement).closest('dialog')
+    kind = key
+    if (key !== 'app' && key !== 'other' && !services.some((s) => s.name === key)) name = key
+    await tick()
+    root?.querySelector<HTMLElement>('form:not([method]) input')?.focus()
+  }
+
+  /** Under the cards that are there. */
+  const place = () => arrange([...services.map((s) => ({ id: s.id, x: s.x, y: s.y, strips: s.volumes.length, uses: s.uses })), { id: '', x: 0, y: 0, strips: 0, uses: [] }]).get('')!
+
+  async function create() {
+    if (kind === 'app') {
+      const body: NewApp = { name, image: source.image, ...(source.tag && { tag: source.tag }), ...place(), ...changes(DEFAULTS, fromDraft(draft)) }
+      const app = await api<DeployApp>('POST', `${base}/apps`, body)
+      put(app)
+      go(`${serviceHref(project.id, app.id)}?tab=variables`)
+    } else {
+      const made = await api<External>('POST', `${base}/externals`, { name, icon: kind, container: container.trim() || null, ...place() })
+      putExternal(made)
+      const set = address.trim() ? fromAddress(kind!, address) : null
+      // The card exists by now. When only this fails, the panel has the same field again.
+      if (set) putExternal(await api<External>('PUT', `/projects/externals/${encodeURIComponent(made.id)}/env`, { set, remove: [] }))
+      go(`${serviceHref(project.id, made.id)}`)
+    }
+    onclose()
+  }
+</script>
+
+<Modal title={kind === null ? 'Add a service' : kind === 'app' ? 'Container image' : `Connect ${EXTERNALS[kind].label}`} {onclose}>
+  {#if kind === null}
+    <Input variant="accent" class="mb-3" type="search" bind:value={find} placeholder="What would you like to add?" aria-label="Find a kind of service" autocomplete="off" />
+    <ul class="grid gap-0.5">
+      {#each shown as c (c.key)}
+        <li>
+          <button class="hover:bg-muted flex min-h-12 w-full items-center gap-3 rounded-md px-3 text-left" onclick={(e) => choose(c.key, e)}>
+            <span class="text-muted-ink"><Icon name={c.icon} /></span>
+            <span class="min-w-0 flex-1">{c.label}<span class="text-muted-ink block text-xs">{c.note}</span></span>
+            <span class="text-muted-ink"><Icon name="right" /></span>
+          </button>
+        </li>
+      {:else}
+        <li class="text-muted-ink px-3 py-4">Nothing has this name.</li>
+      {/each}
+    </ul>
+  {:else}
+    <Form run={create} action={kind === 'app' ? 'Add app' : 'Connect'} disabled={!name || taken || (kind === 'app' ? !source.image : !!address.trim() && !fromAddress(kind, address))}>
+      {#if kind === 'app'}
+        <label class="grid gap-1">
+          <span>Image</span>
+          <Input bind:value={image} list={id} required maxlength={330} placeholder="ghcr.io/acme/shop:v1.0.0" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <datalist {id}>{#each (images ?? []).filter((i) => !i.endsWith('*')) as i (i)}<option value={i}></option>{/each}</datalist>
+          <span class="text-xs break-words {refused ? 'text-warn' : 'text-muted-ink'}">{refused ? 'This server does not take that image. ' : ''}{images ? `Allowed on this server: ${images.join(', ') || 'nothing yet'}.` : error}</span>
+        </label>
+      {/if}
+      <label class="grid gap-1">
+        <span>Name</span>
+        <Input bind:value={name} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="a-z, 0-9 and dashes inside" maxlength={40} placeholder={kind === 'app' ? 'shop' : kind} autocomplete="off" autocapitalize="off" spellcheck="false" />
+        {#if taken}<span class="text-bad text-xs">This project has a service with this name already.</span>
+        {:else}<span class="text-muted-ink text-xs">Others use its variables as <code>{'${'}{name || 'name'}.KEY}</code>.</span>{/if}
+      </label>
+      {#if kind === 'app'}
+        <ServiceAppFields bind:draft part="basic" />
+        <p class="text-muted-ink text-xs">Nothing runs yet. Add its variables next, then deploy.</p>
+      {:else}
+        {#if EXTERNALS[kind].address}<ServiceAddressFields icon={kind} bind:value={address} />{/if}
+        <ServiceContainerField server={project.server_id} bind:value={container} />
+      {/if}
+      {#snippet extra()}<Button type="button" onclick={() => (kind = null)}>Back</Button>{/snippet}
+    </Form>
+  {/if}
+</Modal>

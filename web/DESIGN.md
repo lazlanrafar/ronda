@@ -1,0 +1,56 @@
+# Design of the web app
+
+How the components are layered and which tokens they use. Change this file in the same commit as a token, a shared atom or a layer.
+
+## Layers
+
+| Folder | Holds | May import |
+|---|---|---|
+| `src/components/atoms` | One element without knowledge of Temuku: button, input, textarea, native-select, icon, badge, bar, ring, dot, status-mark | no component |
+| `src/components/molecules` | A small control for one task: menu, modal, form, card, chart, copy-line, range-picker, `select-{entity}` | atoms, molecules |
+| `src/components/organisms/{module}` | A section of one feature. The name starts with the module: `server/server-card` | atoms, molecules, organisms |
+| `src/components/layouts` | Frames of a page: `app-shell` with `app-sidebar`, `project-shell`, `auth-layout` | atoms, molecules, layouts |
+| `src/views/{module}` | A whole page of a route, loaded when first opened: `server/server-list-view` | everything above |
+
+`src/layers.test.ts` checks the imports and the names. `App.svelte` picks the view and hands the organisms of the top bar to the shell.
+
+Files are in kebab-case, components in PascalCase: `import ServerCard from '../server/server-card.svelte'`.
+
+Modules: agent, alert, auth, hub, project, server, service, storage, user.
+
+## Rules
+
+- A component owns its look. A caller passes data, a `variant` or `size`, and classes that only place it (`mt-4`, `w-full`, `flex-1`).
+- A missing look becomes a variant of the atom, never a class at the caller.
+- Write `<Button>`, `<Input>`, `<Textarea>` and `<NativeSelect>`, not the elements with `.btn` or `.input`. One exception: the field of `service-reference-input`, which grows with its text and holds a button.
+- What a page shows (range, tab, filter of a list) lives in the address. The filter inside an open menu does not.
+- The first load stays under 80 kB of JavaScript (gzip). Views, dialogs and charts load when they open.
+
+## Atoms with variants
+
+| Atom | `variant` | `size` |
+|---|---|---|
+| Button, a link when it has `href` | `outline` (default), `primary`, `danger`, `accent`, `joined` (ends a field), `icon` | `md`, `sm` |
+| Input | `text` (default), `code`, `search`, `accent`, `joined` (has a button behind it) | |
+| Textarea | `text` (default), `code`, `prose` | |
+| Ring | | `md`, `lg` |
+
+The menu molecule has `icon` (default), `more` and `row`. In a `row` the content of the button brings its own padding.
+
+## Tokens
+
+Defined in `src/app.css`, for light and dark. Use the Tailwind names, never a colour value.
+
+| Name | Use |
+|---|---|
+| `bg`, `card`, `tile`, `sidebar` | Page, card, quiet area in a card, side bar |
+| `muted`, `muted-ink` | Hover and chosen rows, second text |
+| `ink`, `line`, `field` | Text, borders, borders of fields |
+| `primary`, `on-primary` | The main button and its text |
+| `ok`, `warn`, `bad` | State. Never without a word or another shape |
+| `s2`, `s3`, `s4` | Further lines in a chart |
+
+- Text has a contrast of at least 4.5 to 1.
+- Type: Geist, and Geist Mono for code, images and log lines. Body 14 px, small text and buttons on large screens 12 px. Numbers are tabular everywhere.
+- Radius: 14 px for a card, 8 px for buttons and menus, 6 px for fields and rows.
+- Touch targets are 40 px high on small screens. The focus of a field changes only the colour of its border.

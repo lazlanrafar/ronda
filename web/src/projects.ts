@@ -1,4 +1,4 @@
-import type { IconName } from './components/Icon.svelte'
+import type { IconName } from './components/atoms/icon.svelte'
 import { APP_STATUS, isBusy } from './deploy'
 import type { AppConfig, Change, DeployApp, External, ExternalIcon, Project, Ref } from './types'
 

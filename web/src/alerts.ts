@@ -1,5 +1,5 @@
 import { dayLabel, when } from './format'
-import type { IconName } from './components/Icon.svelte'
+import type { IconName } from './components/atoms/icon.svelte'
 import type { AlertEvent, AlertKind, ServerSummary } from './types'
 
 export const ALERTS: Record<AlertKind, [label: string, icon: IconName]> = {
