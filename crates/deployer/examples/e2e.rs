@@ -568,6 +568,7 @@ fn main() {
         let r = t.hub.result(from, job, 90);
         assert!(r.ok);
         // The same job again: the stored answer, and nothing changes.
+        until("the old version is gone", 30, || sh("docker ps -q --filter label=temuku.app=gone").lines().count() == 1);
         let (before, from) = (sh("docker ps -q --filter label=temuku.app=gone"), t.hub.mark());
         let mut action = t.spec("slow", "gone.test", 202);
         action["do"] = json!("deploy");
