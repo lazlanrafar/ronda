@@ -128,10 +128,7 @@
   <Lazy load={() => import('./views/Project.svelte')}>{#snippet children(Project)}{#key project.id}<Project at={project} {tools} {logout} />{/key}{/snippet}</Lazy>
 {:else}
   <aside class="bg-sidebar safe-top fixed inset-y-0 left-0 z-20 hidden flex-col border-r transition-[width] duration-200 lg:flex {folded ? 'w-12' : 'w-64'}">
-    <div class="flex shrink-0 gap-1 {folded ? 'flex-col items-center pt-3' : 'h-14 items-center px-1.5'}">
-      <div class={folded ? '' : 'min-w-0 flex-1'}><Switcher {current} small={folded} /></div>
-      <button class="icon-btn" aria-label={folded ? 'Open the side bar' : 'Fold the side bar'} aria-pressed={folded} onclick={fold}><Icon name="sidebar" /></button>
-    </div>
+    <div class="grid h-14 shrink-0 items-center px-1.5 {folded ? 'justify-center' : ''}"><Switcher {current} small={folded} /></div>
     <Nav {current} {logout} {folded} />
   </aside>
   <!-- Small screens get the same navigation in a drawer. A modal dialog traps the focus and closes on Escape. -->
@@ -139,15 +136,16 @@
     <div class="flex h-full flex-col">
       <div class="flex h-14 shrink-0 items-center gap-1 px-1.5">
         <div class="min-w-0 flex-1"><Switcher {current} /></div>
-        <button class="icon-btn" aria-label="Close menu" onclick={() => drawer?.close()}><Icon name="sidebar" /></button>
+        <button class="icon-btn" aria-label="Close menu" onclick={() => drawer?.close()}><Icon name="close" /></button>
       </div>
       <Nav {current} {logout} />
     </div>
   </dialog>
   <div class="transition-[padding] duration-200 {folded ? 'lg:pl-12' : 'lg:pl-64'}">
-    <header class="bg-bg safe-x safe-top sticky top-0 z-10 border-b lg:px-3">
+    <header class="bg-bg safe-x safe-top sticky top-0 z-10 border-b lg:pr-3 lg:pl-2">
       <div class="flex h-14 items-center gap-1">
         <button class="icon-btn -ml-2 lg:hidden" aria-label="Open menu" onclick={() => drawer?.showModal()}><Icon name="sidebar" /></button>
+        <button class="icon-btn max-lg:hidden" aria-label={folded ? 'Open the side bar' : 'Fold the side bar'} onclick={fold}><Icon name="sidebar" /></button>
         <p class="mr-auto flex min-w-0 gap-1.5 pr-2 font-medium">
           {#if current}<span class="text-muted-ink truncate max-sm:hidden" title={current.name}>{current.name}</span><span class="text-muted-ink max-sm:hidden" aria-hidden="true">/</span>{/if}
           <span class="truncate">{title}</span>
