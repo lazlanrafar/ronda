@@ -61,8 +61,8 @@ impl Streams {
         }
         let stop = Arc::new(Stop::default());
         self.0.insert(stream, stop.clone());
-        let hub = hub.clone();
-        thread::spawn(move || {
+        let (hub, out) = (hub.clone(), hub);
+        let spawned = thread::Builder::new().name("logs".into()).spawn(move || {
             let reason = match show(&hub, stream, &app, tail, &stop) {
                 Ok(()) => "The container stopped.".to_string(),
                 Err(e) => e,
@@ -71,6 +71,10 @@ impl Streams {
                 hub.send(&FromDeployer::LogEnd { stream, reason });
             }
         });
+        if let Err(e) = spawned {
+            self.stop(stream);
+            out.send(&FromDeployer::LogEnd { stream, reason: format!("The server cannot read the log: {e}.") });
+        }
     }
 }
 

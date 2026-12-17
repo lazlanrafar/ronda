@@ -9,23 +9,61 @@ use std::{
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The error when nothing listens there.
 pub const CLOSED: &str = "connection refused";
 
-/// `address` is host and port. Redirects are not followed.
+/// Ends the whole request in time, also when the other side sends one byte now and then.
+struct Timed {
+    tcp: TcpStream,
+    end: Instant,
+}
+
+impl Timed {
+    fn left(&self) -> std::io::Result<&TcpStream> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.tcp.set_read_timeout(Some(left))?;
+        self.tcp.set_write_timeout(Some(left))?;
+        Ok(&self.tcp)
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.left()?.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.left()?.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `address` is host and port. Redirects are not followed. `timeout` is for all of it but the lookup of the name.
 pub fn get(address: &str, tls: bool, host: &str, path: &str, timeout: Duration) -> Result<u16, String> {
     let text = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "no answer in time".to_string(),
         std::io::ErrorKind::ConnectionRefused => CLOSED.to_string(),
         _ => e.to_string(),
     };
-    let to = address.to_socket_addrs().map_err(text)?.next().ok_or("no address")?;
-    let tcp = TcpStream::connect_timeout(&to, timeout).map_err(text)?;
-    tcp.set_read_timeout(Some(timeout)).map_err(text)?;
-    tcp.set_write_timeout(Some(timeout)).map_err(text)?;
+    let mut addresses = address.to_socket_addrs().map_err(text)?;
+    let end = Instant::now() + timeout;
+    let mut tcp = Err("no address".to_string());
+    while let (Err(_), Some(to)) = (&tcp, addresses.next()) {
+        // An address that does not answer leaves time for those after it.
+        let share = end.saturating_duration_since(Instant::now()) / (addresses.len() as u32 + 1);
+        tcp = TcpStream::connect_timeout(&to, share.max(Duration::from_millis(1))).map_err(text);
+    }
+    let tcp = Timed { tcp: tcp?, end };
     if tls {
         let name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
         let client = ClientConnection::new(unverified(), name).map_err(|e| e.to_string())?;
@@ -36,7 +74,7 @@ pub fn get(address: &str, tls: bool, host: &str, path: &str, timeout: Duration) 
 }
 
 fn ask(mut s: impl Read + Write, host: &str, path: &str) -> std::io::Result<u16> {
-    write!(s, "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: temuku-deployer\r\nAccept: */*\r\nConnection: close\r\n\r\n")?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: temuku-deployer\r\nAccept: */*\r\nConnection: close\r\n\r\n").as_bytes())?;
     s.flush()?;
     // "HTTP/1.1 200"
     let mut head = [0; 12];
@@ -99,5 +137,24 @@ mod tests {
             assert!(server.join().unwrap() > 0);
         }
         assert!(get("127.0.0.1:1", false, "a.test", "/", Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn one_deadline_and_every_address() {
+        // This name often has an IPv6 address too, where nothing listens.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("localhost:{}", listener.local_addr().unwrap().port());
+        thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                for b in b"HTTP/1.1 200" {
+                    thread::sleep(Duration::from_millis(200));
+                    let _ = s.write_all(&[*b]);
+                }
+            }
+        });
+        let start = Instant::now();
+        assert_eq!(get(&address, false, "a.test", "/", Duration::from_secs(1)), Err("no answer in time".into()));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(get(&address, false, "a.test", "/", Duration::from_secs(20)), Ok(200));
     }
 }

@@ -14,14 +14,17 @@ use temuku_proto::deploy::check;
 pub const APP: &str = "temuku.app";
 pub const JOB: &str = "temuku.job";
 pub const MANAGED: &str = "temuku.managed";
+#[cfg(not(test))]
 const SOCKET: &str = "/var/run/docker.sock";
 const QUICK: Duration = Duration::from_secs(30);
 const MAX_BODY: u64 = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
-    /// Docker answered, so this is certain.
+    /// Docker answered. Certain for now, but a 500 can be over in a moment.
     Refused { status: u16, message: String },
+    /// We gave up, not Docker.
+    Stopped(String),
     /// Nobody knows what happened. Never a reason to remove something.
     Unreachable(String),
 }
@@ -36,6 +39,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Error::Refused { message, .. } => write!(f, "Docker says: {message}"),
+            Error::Stopped(why) => write!(f, "{why}"),
             Error::Unreachable(e) => write!(f, "Docker does not answer ({e})"),
         }
     }
@@ -60,7 +64,10 @@ struct Answer {
 }
 
 fn open(method: &str, path: &str, headers: &str, body: Option<Vec<u8>>, timeout: Duration) -> Result<Answer> {
+    #[cfg(not(test))]
     let mut s = UnixStream::connect(SOCKET)?;
+    #[cfg(test)]
+    let mut s = UnixStream::connect(crate::fake::socket())?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(QUICK))?;
     let body = body.unwrap_or_default();
@@ -140,14 +147,16 @@ fn auth(login: &str) -> String {
 }
 
 /// By digest only, so no tag is left behind and the image can be removed by what we recorded.
-pub fn pull(image: &str, digest: &str, login: &str, deadline: Instant) -> Result<()> {
+/// Docker stops when we hang up. `room` is asked once a second: Docker reports that often, also while it unpacks.
+/// Its containerd store keeps the part it has for 8 hours. A prune would remove that, but also break the pulls of others.
+pub fn pull(image: &str, digest: &str, login: &str, deadline: Instant, room: impl Fn() -> std::result::Result<(), String>) -> Result<()> {
     #[derive(Deserialize)]
     struct Progress {
         error: Option<String>,
     }
     let silent = Duration::from_secs(120);
     let mut body = open("POST", &format!("/images/create?fromImage={image}&tag={digest}"), &auth(login), None, silent)?.body;
-    let mut line = String::new();
+    let (mut line, mut looked) = (String::new(), Instant::now());
     loop {
         line.clear();
         if body.by_ref().take(1 << 20).read_line(&mut line)? == 0 {
@@ -157,7 +166,11 @@ pub fn pull(image: &str, digest: &str, login: &str, deadline: Instant) -> Result
             return Err(Error::Refused { status: 500, message: clean(&e) });
         }
         if Instant::now() > deadline {
-            return Err(Error::Refused { status: 504, message: "the download took too long".into() });
+            return Err(Error::Stopped("It took too long".into()));
+        }
+        if looked.elapsed() >= Duration::from_secs(1) {
+            looked = Instant::now();
+            room().map_err(Error::Stopped)?;
         }
     }
 }

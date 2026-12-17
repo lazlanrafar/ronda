@@ -1,0 +1,120 @@
+//! A Docker for the tests: enough of its API for one deploy, and a place to make it fail.
+use crate::{config::tests::config, docker, job::Deployer, live::Outbox};
+use serde_json::{json, Value};
+use std::{
+    cell::RefCell,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::net::UnixListener,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU32, Ordering::SeqCst},
+        Arc, Mutex,
+    },
+    thread,
+};
+
+thread_local!(static SOCKET: RefCell<PathBuf> = RefCell::default());
+
+/// Each test has a Docker of its own.
+pub fn socket() -> PathBuf {
+    SOCKET.with_borrow(Clone::clone)
+}
+
+pub struct Fake {
+    pub deployer: Deployer,
+    pub root: PathBuf,
+    /// As Docker lists them.
+    pub containers: Arc<Mutex<Vec<Value>>>,
+}
+
+pub fn container(job: i64, name: &str, state: &str, status: &str) -> Value {
+    json!({ "Id": format!("id-{job}"), "Names": [format!("/{name}")], "State": state, "Status": status,
+        "Labels": { docker::APP: "shop", docker::JOB: job.to_string(), docker::MANAGED: "true" } })
+}
+
+impl Fake {
+    /// `fails` gets every request, like `POST /containers/id-1/start`, and answers with a message of Docker to refuse it.
+    pub fn start(containers: Vec<Value>, mut fails: impl FnMut(&str) -> Option<&'static str> + Send + 'static) -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!("temuku-fake-{}-{}", std::process::id(), COUNT.fetch_add(1, SeqCst)));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("proxy/dynamic")).unwrap();
+        let listener = UnixListener::bind(root.join("sock")).unwrap();
+        SOCKET.set(root.join("sock"));
+        let containers = Arc::new(Mutex::new(containers));
+        let all = containers.clone();
+        thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let mut from = BufReader::new(s.try_clone().unwrap());
+                let (mut first, mut length) = (String::new(), 0);
+                from.read_line(&mut first).unwrap();
+                for line in from.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty()) {
+                    if let Some(n) = line.strip_prefix("Content-Length: ") {
+                        length = n.parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                from.read_exact(&mut body).unwrap();
+                let asked = first.trim_end().trim_end_matches(" HTTP/1.0").replacen("/v1.44", "", 1);
+                let (code, answer) = match fails(&asked) {
+                    Some(why) => (500, json!({ "message": why })),
+                    None => answer(&mut all.lock().unwrap(), &asked, &body),
+                };
+                let _ = write!(s, "HTTP/1.0 {code} X\r\n\r\n{answer}");
+            }
+        });
+        let path = |p: &str| root.join(p).display().to_string();
+        // Nothing listens on port 1, so every route counts as gone.
+        let cfg = config(&[("TEMUKU_STATE", &path("state")), ("TEMUKU_ROUTES", &path("proxy/dynamic")), ("TEMUKU_PROXY", "http://127.0.0.1:1")]).unwrap();
+        Self { deployer: Deployer::new(cfg, Outbox::new().unwrap()), root, containers }
+    }
+
+    /// Name and state of the container of a job.
+    pub fn find(&self, job: i64) -> Option<(String, String)> {
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        let all = self.containers.lock().unwrap();
+        all.iter().find(|c| c["Id"] == format!("id-{job}")).map(|c| (text(&c["Names"][0]), text(&c["State"])))
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn answer(all: &mut Vec<Value>, asked: &str, body: &[u8]) -> (u16, Value) {
+    let (method, path) = asked.split_once(' ').unwrap();
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let name = query.strip_prefix("name=").map(|n| format!("/{n}"));
+    let parts: Vec<&str> = path.split('/').skip(1).collect();
+    match (method, &parts[..]) {
+        ("GET", ["info"]) => return (200, json!({ "DockerRootDir": "/tmp" })),
+        ("GET", ["volumes", v]) => return (200, json!({ "Name": v, "Driver": "local", "Labels": { docker::APP: "shop", docker::MANAGED: "true" }, "Options": null })),
+        ("GET", ["containers", "json"]) => return (200, json!(all)),
+        ("POST", ["containers", "create"]) => {
+            let labels = &serde_json::from_slice::<Value>(body).unwrap()["Labels"];
+            all.push(json!({ "Id": format!("id-{}", labels[docker::JOB].as_str().unwrap()), "Names": [name], "State": "created", "Status": "Created", "Labels": labels }));
+            return (201, Value::Null);
+        }
+        ("GET" | "DELETE", ["images", ..]) => return (200, json!({})),
+        _ => {}
+    }
+    let Some(i) = all.iter().position(|c| c["Id"] == parts[1] || c["Names"][0] == format!("/{}", parts[1])) else {
+        return (404, json!({ "message": "No such container" }));
+    };
+    match (method, &parts[2..]) {
+        ("DELETE", []) => drop(all.remove(i)),
+        ("POST", ["start"]) => all[i]["State"] = json!("running"),
+        ("POST", ["stop"]) => all[i]["State"] = json!("exited"),
+        ("POST", ["rename"]) => all[i]["Names"] = json!([name]),
+        ("POST", ["update"]) => {}
+        ("GET", ["json"]) => {
+            let state = json!({ "Running": all[i]["State"] == "running", "Restarting": false, "ExitCode": 0, "StartedAt": "", "Health": { "Status": "healthy" } });
+            return (200, json!({ "RestartCount": 0, "State": state, "NetworkSettings": { "Networks": {} } }));
+        }
+        _ => return (400, json!({ "message": asked })),
+    }
+    (204, Value::Null)
+}

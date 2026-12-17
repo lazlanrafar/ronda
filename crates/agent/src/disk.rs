@@ -14,6 +14,8 @@ use std::{
 const TOP_FOLDERS: usize = 20;
 /// Deeper folders count toward their ancestor at this depth, which bounds memory.
 const MAX_DEPTH: usize = 5;
+/// 5 MB of memory. More hard links, as on a server with backups, are counted each time they are seen.
+const MAX_HARD_LINKS: usize = 400_000;
 /// The last three are reported as Docker and log items; newer Docker keeps its images in containerd.
 const SKIP: [&str; 7] = ["/proc", "/sys", "/dev", "/run", "/var/lib/docker", "/var/lib/containerd", "/var/log"];
 
@@ -116,6 +118,11 @@ struct Node {
     largest_child: u64,
 }
 
+/// False when the file was counted under another name before.
+fn first(seen: &mut HashSet<u64>, inode: u64) -> bool {
+    if seen.len() < MAX_HARD_LINKS { seen.insert(inode) } else { !seen.contains(&inode) }
+}
+
 /// The largest folders below `root`, without overlap: a folder is split into its children
 /// while one child holds at least a quarter of it.
 fn folders(root: &Path, skip: &[&str]) -> Vec<(String, u64)> {
@@ -129,7 +136,7 @@ fn folders(root: &Path, skip: &[&str]) -> Vec<(String, u64)> {
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
             // DirEntry::metadata does not follow symlinks.
             let Ok(m) = e.metadata() else { continue };
-            if m.dev() != dev || (m.nlink() > 1 && !m.is_dir() && !hard_links.insert(m.ino())) {
+            if m.dev() != dev || (m.nlink() > 1 && !m.is_dir() && !first(&mut hard_links, m.ino())) {
                 continue;
             }
             let size = m.blocks() * 512;
@@ -178,6 +185,13 @@ fn folders(root: &Path, skip: &[&str]) -> Vec<(String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hard_links_do_not_fill_the_memory() {
+        let mut seen = HashSet::new();
+        assert!((0..500_000).all(|i| first(&mut seen, i)) && !first(&mut seen, 7) && first(&mut seen, 499_999));
+        assert_eq!(seen.len(), MAX_HARD_LINKS);
+    }
 
     #[test]
     fn folders_split_and_count_hard_links_once() {

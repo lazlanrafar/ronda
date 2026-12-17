@@ -11,7 +11,9 @@ use std::{
 };
 use temuku_proto::deploy::{JobResult, Step};
 
+/// A field that a later version adds is empty in the files of this one.
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct State {
     /// What serves now.
     pub current: Option<Version>,
@@ -20,7 +22,7 @@ pub struct State {
     /// The version that was replaced and still has to stop, after this many seconds for its open requests.
     pub old: Option<(Version, u32)>,
     pub last: Option<JobResult>,
-    /// Images of the good deploys, newest first.
+    /// Images of the good deploys, newest first. At the end also those that Docker did not remove yet.
     pub images: Vec<(String, String)>,
     /// Domains that were seen to reach this server, so that they may ask for a certificate.
     pub reached: Vec<String>,
@@ -126,6 +128,8 @@ mod tests {
         folder.save(&state).unwrap();
         assert_eq!(folder.load().unwrap(), state);
         assert_eq!(apps(&root), ["shop"]);
+        fs::write(folder.path.join("state.json"), "{\"reached\": [\"a.test\"]}").unwrap();
+        assert_eq!(folder.load().unwrap().reached, ["a.test"], "a later version can add fields");
         fs::write(folder.path.join("state.json"), "{\"current\"").unwrap();
         assert!(folder.load().is_err());
         fs::remove_dir_all(root).unwrap();

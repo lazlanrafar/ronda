@@ -129,14 +129,22 @@ pub fn read(cfg: &Config, app: &str) -> io::Result<Option<String>> {
     }
 }
 
-/// None takes the route away.
-pub fn write(cfg: &Config, app: &str, content: Option<&str>) -> io::Result<()> {
-    // Traefik ignores a configuration that became empty, so the last route would stay for ever.
+/// Traefik ignores a configuration that became empty, so the last route would stay for ever.
+pub fn base(cfg: &Config) -> io::Result<()> {
     let base = cfg.routes.join("temuku.yml");
     let keep = "{ \"http\": { \"middlewares\": { \"temuku-base\": { \"retry\": { \"attempts\": 1 } } } } }\n";
     if fs::read(&base).ok().as_deref() != Some(keep.as_bytes()) {
         replace(&base, &cfg.routes.parent().unwrap_or(&cfg.routes).join(".temuku.tmp"), keep.as_bytes(), 0o644)?;
     }
+    Ok(())
+}
+
+/// None takes the route away. What is there already needs no write, which could fail.
+pub fn write(cfg: &Config, app: &str, content: Option<&str>) -> io::Result<()> {
+    if read(cfg, app).is_ok_and(|now| now.as_deref() == content) {
+        return Ok(());
+    }
+    base(cfg)?;
     match content {
         Some(text) => replace(&file(cfg, app), &tmp(cfg, app), text.as_bytes(), 0o644),
         None => match fs::remove_file(file(cfg, app)) {
@@ -146,9 +154,18 @@ pub fn write(cfg: &Config, app: &str, content: Option<&str>) -> io::Result<()> {
     }
 }
 
+/// Does each entrypoint use the route of this job? A closed path answers like a proof, but for every job: also for
+/// number 0, which never exists.
+fn proofs<'a>(cfg: &'a Config, domain: &'a str, job: i64) -> impl Iterator<Item = Result<bool, String>> + 'a {
+    cfg.proxy.iter().map(move |p| {
+        let ask = |job| web::get(&p.address, p.tls, &proof_host(domain), &proof_path(job), PROBE);
+        Ok(ask(job)? == 418 && ask(0) != Ok(418))
+    })
+}
+
 /// True when every entrypoint answers the proof of this job, so the file that holds it is the one in use.
 pub fn confirmed(cfg: &Config, domain: &str, job: i64) -> bool {
-    cfg.proxy.iter().all(|p| web::get(&p.address, p.tls, &proof_host(domain), &proof_path(job), PROBE) == Ok(418))
+    proofs(cfg, domain, job).all(|seen| seen == Ok(true))
 }
 
 pub fn confirm(cfg: &Config, domain: &str, job: i64, wait: Duration) -> bool {
@@ -166,8 +183,7 @@ pub fn confirm(cfg: &Config, domain: &str, job: i64, wait: Duration) -> bool {
 
 /// True when no entrypoint uses the route of this job. False also means "cannot tell".
 pub fn gone(cfg: &Config, domain: &str, job: i64) -> bool {
-    let answers = cfg.proxy.iter().map(|p| web::get(&p.address, p.tls, &proof_host(domain), &proof_path(job), PROBE));
-    answers.into_iter().all(|a| a.as_ref().map_or_else(|e| e == web::CLOSED, |status| *status != 418))
+    proofs(cfg, domain, job).all(|seen| seen.map_or_else(|e| e == web::CLOSED, |seen| !seen))
 }
 
 /// Does the name lead here from outside? Only then may Traefik ask for a certificate: every failed try counts
@@ -178,7 +194,12 @@ pub fn reaches_us(domain: &str, job: i64) -> bool {
 
 /// Who serves one of these domains already, in words.
 pub fn taken(cfg: &Config, app: &str, domains: &[String], containers: &[Listed]) -> io::Result<Option<String>> {
-    let named = |text: &str| domains.iter().find(|d| text.to_ascii_lowercase().contains(&format!("`{d}`"))).cloned();
+    // Host(`a.test`) or Host("a.test"), where a file can have a backslash before each quote.
+    let named = |text: &str| {
+        let text = text.to_ascii_lowercase().replace('\\', "");
+        let quoted: Vec<_> = text.split("host(").skip(1).filter_map(|t| t.split(')').next()).flat_map(|t| t.split(',')).map(|h| h.trim().trim_matches('"')).collect();
+        domains.iter().find(|d| text.contains(&format!("`{d}`")) || quoted.contains(&d.as_str())).cloned()
+    };
     for c in containers.iter().filter(|c| c.state == "running" && c.label("traefik.enable") != Some("false")) {
         let rules = c.labels.iter().flatten().filter(|(k, _)| k.starts_with("traefik.") && k.ends_with(".rule"));
         if let Some(d) = rules.filter_map(|(_, rule)| named(rule)).next() {
@@ -270,6 +291,7 @@ mod tests {
         write(&cfg, "shop", Some("Host(`b.test`)")).unwrap();
         let listed: Vec<Listed> = serde_json::from_value(json!([
             { "Id": "x", "Names": ["/web-1"], "Labels": { "traefik.http.routers.x.rule": "Host(`c.test`) && PathPrefix(`/`)" }, "State": "running", "Status": "Up" },
+            { "Id": "x", "Names": ["/web-3"], "Labels": { "traefik.http.routers.x.rule": "Host(\"e.test\", \"f.test\")" }, "State": "running", "Status": "Up" },
             { "Id": "x", "Names": ["/web-2"], "Labels": { "traefik.http.routers.x.rule": "Host(`d.test`)" }, "State": "exited", "Status": "Exited" },
         ]))
         .unwrap();
@@ -277,10 +299,35 @@ mod tests {
         assert!(taken("shop", "a.test").unwrap().contains("other.yaml"));
         assert!(taken("blog", "b.test").unwrap().contains("temuku-shop.yml"));
         assert!(taken("shop", "c.test").unwrap().contains("web-1"));
-        for free in ["b.test", "d.test", "x.a.test", "test"] {
+        assert!(taken("shop", "e.test").unwrap().contains("web-3") && taken("shop", "f.test").is_some());
+        fs::write(root.join("dynamic/quoted.yaml"), r#"{ "rule": "Host(\"g.test\")", "other": "h.test" }"#).unwrap();
+        assert!(taken("shop", "g.test").unwrap().contains("quoted.yaml"));
+        for free in ["b.test", "h.test", "d.test", "x.a.test", "test"] {
             assert_eq!(taken("shop", free), None, "{free}");
         }
         assert!(suspects(&cfg).contains("other.yaml") && !suspects(&cfg).contains("temuku-shop"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An old version could close `/.well-known`, which answers like the proof of every job.
+    #[test]
+    fn a_closed_path_is_no_proof() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let cfg = config(&[("TEMUKU_PROXY", &proxy)]).unwrap();
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let c = closed.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let head: Vec<_> = io::BufRead::lines(io::BufReader::new(&s)).map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let proof = head[0].starts_with("GET /.well-known/temuku/7 ");
+                let code = if proof || c.load(std::sync::atomic::Ordering::SeqCst) { 418 } else { 404 };
+                let _ = io::Write::write_all(&mut s, format!("HTTP/1.1 {code} X\r\n\r\n").as_bytes());
+            }
+        });
+        assert!(!confirmed(&cfg, "a.test", 7) && gone(&cfg, "a.test", 7), "the old version closes the path");
+        closed.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(confirmed(&cfg, "a.test", 7) && !gone(&cfg, "a.test", 7), "the new version serves");
+        assert!(!confirmed(&cfg, "a.test", 8) && gone(&cfg, "a.test", 8), "another one serves");
     }
 }

@@ -96,7 +96,6 @@ pub enum Step {
     Starting,
     Checking,
     Switching,
-    Draining,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -198,6 +197,13 @@ pub mod check {
             && !s.contains("//")
     }
 
+    /// A path that must stay open on an app with a domain: the deployer asks `/.well-known/temuku/JOB` whether a version
+    /// serves, and a closed path gives the same answer.
+    pub fn hides_proof(s: &str) -> bool {
+        let s = s.trim_end_matches('/').to_ascii_lowercase();
+        s == "/.well-known" || s == "/.well-known/temuku" || s.starts_with("/.well-known/temuku/")
+    }
+
     /// Where a volume or file may be mounted. Over these the container would break or fool itself.
     pub fn mount(s: &str) -> bool {
         path(s) && s.len() > 1 && !s.ends_with('/') && !["/proc", "/sys", "/dev"].iter().any(|p| s == *p || s.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
@@ -229,6 +235,7 @@ mod tests {
             (domain, &["shop.example.com", "*.shop.example.com"], &["com", "*", "*.com", "a.*.com", "10.0.0.1", "a b.com", "a.com`)", "A.com", "a..com", "a.com/x", "{{a}}.com"]),
             (path, &["/", "/health", "/v1/internal"], &["", "health", "/a b", "/../a", "/a/./b", "//a", "/a`", "/a?b", "/{{env}}", "/a\n"]),
             (mount, &["/data", "/run/secrets/key.pem", "/devices"], &["/", "/data/", "/proc", "/proc/1", "/sys/x", "/dev/sda", "/a:ro", "/a,b"]),
+            (hides_proof, &["/.well-known", "/.well-known/", "/.WELL-known/Temuku", "/.well-known/temuku/7"], &["/", "/.well-known/acme", "/.well-known/temuku-x", "/x/.well-known", "/well-known"]),
             (env_key, &["A", "DATABASE_URL", "_x"], &["", "1A", "A=B", "A B", "A-B", "A\n"]),
         ] {
             good.iter().for_each(|s| assert!(f(s), "{s:?} should pass"));

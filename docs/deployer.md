@@ -6,7 +6,7 @@
 
 1. The hub never sends a command, a Docker option or a Compose file. It sends typed fields, and the deployer checks each one again with `temuku_proto::deploy::check`.
 2. No shell and no docker command anywhere in the deployer. It calls the Docker API on its socket.
-3. Which images may run is decided on the server: `TEMUKU_IMAGES` in `/etc/temuku/deployer.env`. The hub reads the list, it cannot change it. An empty list refuses everything. The list limits images, not code: env values and files come from the hub and can change what an image does, inside its container.
+3. Which images may run is decided on the server: `TEMUKU_IMAGES` in `/etc/temuku/deployer.env`. The hub reads the list, it cannot change it. An empty list refuses everything. The list limits images, not code: env values and files come from the hub and can change what an image does, inside its container. That code runs on the network shared with Traefik, so whoever controls the hub can also reach every other container on that network, such as databases.
 4. The running version is never touched before the new image is on the disk and its digest is known.
 5. "Unknown" never means "remove". When Docker or Traefik cannot be asked, nothing is stopped or deleted.
 6. Only containers, volumes, images and route files that the deployer made are ever changed. For a container, label and name must both fit, because an image can carry any label.
@@ -36,14 +36,14 @@ The installer uses the Traefik that is there (a Coolify proxy is recognised). On
 
 One job per app at a time, under `flock`. At most two pulls at once per server. Every step has a deadline and is written to `state.json` before it starts.
 
-1. **Pulling.** Ask the registry for the digest of the tag, and from here on use the digest only. Pull it, unless it is on the disk already: a rollback works without the registry and on a full disk. Refuse to pull when less than 1 GB or 5% of the disk is free. Same digest and same spec as the running version: done, nothing changes.
+1. **Pulling.** Ask the registry for the digest of the tag, and from here on use the digest only. Pull it, unless it is on the disk already: a rollback works without the registry and on a full disk. Refuse to pull when less than 1 GB or 5% of the disk is free, and stop the pull when less than 512 MB is left: an image can need much more room than its download. Docker with its containerd image store keeps the part it has for up to 8 hours, so that a next pull goes on from there. `docker image prune` removes that part at once. The deployer does not do that, because it would break a pull of somebody else. Same digest and same spec as the running version: done, nothing changes.
 2. **Starting.** Container `temuku-NAME-JOB` on the shared network, alias `NAME`, labels `temuku.app`, `temuku.job`, `temuku.managed=true`, `traefik.enable=false`. With a volume or `single` (also when only the running version has it), the old container gets `restart=no` and is stopped first, but kept. It loses its name 0.3 s before that, so that no request arrives while it stops. Refused for a new app when somebody else on that network already uses the name.
 3. **Checking.** From the deployer to the address of the container. With `health_path`: status 200 to 399, no redirects followed, `Host` is the first domain, every 500 ms with a 5 s timeout, two successes in a row, until `health_secs` (60). Without it: the image's own health check if it has one, else the port accepts connections and the container stays up for 5 s without a restart. A worker without a port: own health check, else up for 10 s.
-4. **Switching.** Write the route file, confirm through Traefik on every entrypoint, every 100 ms for at most 15 s. Not confirmed: put the old file back, wait until no entrypoint uses the new one, fail. One switch at a time on a server, so that two apps cannot take one domain.
+4. **Switching.** Write the route file, confirm through Traefik on every entrypoint, every 100 ms for at most 15 s. Not confirmed: put the old file back, wait until no entrypoint uses the new one, fail. One switch at a time on a server, so that two apps cannot take one domain. Asking whether the domains lead here comes after that, so a slow one holds up no other app.
 5. The result is stored and sent. Then **draining**: wait `drain_secs` (10), `restart=no`, SIGTERM, `stop_secs` (30), SIGKILL, remove. A new job for the app waits for this. The job is over by then, so the hub hears nothing about it.
-6. **Cleanup.** Keep the images of the current and the 4 previous good deploys of this app, by digest, from our own record. Older ones are removed unless a container uses them.
+6. **Cleanup.** Keep the images of the current and the 4 previous good deploys of this app, by digest, from our own record. Older ones are removed unless a container uses them. One that Docker does not remove is tried again after the next job.
 
-Any failure before step 4 removes the new container, and starts the old one again when it was stopped. The message says which version is active. The end of its log stays in `apps/NAME/failed.log` on the server, because it can hold secrets.
+Any failure before step 4 removes the new container, and starts the old one again when it was stopped, also when Docker called it unhealthy. If Docker refuses that start, the new image is removed to make room and the start is tried again for a minute. The message says which version is active, or that the old one does not run. The end of its log stays in `apps/NAME/failed.log` on the server, because it can hold secrets.
 
 After a crash or reboot the deployer reads `state.json` and the route file first. The container in the route file stays. An unfinished job before the switch is undone; after it, it is finished. Docker may still create the container of a job that was cut off, so the deployer waits 10 s for it, and every job removes containers of versions that failed. While Docker or Traefik does not answer, the deployer asks again and leaves both versions alone.
 
@@ -60,11 +60,11 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 `TEMUKU_ROUTES/temuku-NAME.yml`, one per app, one server URL with the container name, never an address. An app that stops first has the fixed name `temuku-NAME-live`, which goes to the new container after its check: Traefik keeps asking for the name a request started with, so a name per version would lose every request it holds. JSON is valid YAML, so it is written with `serde_json`; every value passed `check`, none can hold `{{`.
 
 - Written and synced in a temporary file beside the watched folder, then renamed. Beside it, because any event in the watched folder starts a reload.
-- A permanent `temuku.yml` makes sure that the configuration never becomes empty: Traefik ignores that, and the last route would stay.
-- Proof: a router for the domain and `/.well-known/temuku/JOB` with the service `noop@internal` answers 418 only when the new file is live.
+- A permanent `temuku.yml` makes sure that the configuration never becomes empty: Traefik ignores that, and the last route would stay. It is written at the start when it is missing. If that fails, the deployer does not start, because no route could be written later.
+- Proof: a router for the domain and `/.well-known/temuku/JOB` with the service `noop@internal` answers 418 only when the new file is live. A closed path gives the same answer for every number, so 418 counts only when number 0, which never exists, gets another one. For that reason an app with a domain cannot close `/.well-known`, `/.well-known/temuku` or a path below it: such a deploy or rollback is refused with that reason. Stop, start, restart and remove still work. An app that answers 418 to everything cannot be deployed with a domain.
 - Retry of failed connections, 3 attempts. For apps that stop first 30 attempts over about 20 seconds, which turns the gap into waiting, and no connection to the container is reused, because Traefik does not retry on those. A longer gap still loses requests.
 - http redirects to https. The certificate resolver is set only when the proof of the domain was once seen through its public name (which also works behind a proxy like Cloudflare), so that a missing DNS record does not use up the limit of Let's Encrypt.
-- A domain that another container or file already serves is refused, with its name.
+- A domain that another container or file already serves is refused, with its name. This reads `Host` rules with backticks or double quotes. A pattern of somebody else (`HostRegexp`) is not understood.
 - Closed paths answer 418, in any case of letters. Traefik passes `%2F` on while many apps read it as a slash, so a path with `%2F`, `%5C` or `;` is refused as soon as it also holds the last part of a closed path. Closed paths are a second lock: an app must still check who may use its internal pages.
 - On a wildcard domain they rank just above the wildcard's own route, so they close nothing on an exact name of another app.
 - A broken file of somebody else blocks every change in Traefik. Traefik does not say which one, so when a switch is not confirmed the message names the files of others that changed last.
@@ -79,7 +79,7 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 
 ## Hub
 
-Deploys: `queued`, `running`, `succeeded`, `failed`, `superseded`. A finished one never changes its status. One runs, one waits, a newer one replaces the waiting one. An order of an agent never replaces one of a person. CI does, except a stop: until that is done, a deploy of CI gets 409 `stop_waiting` and its workflow fails. A stop, start or restart is refused with `deploy_waiting` while a deploy waits, except when an agent asked for that deploy and a person asks now. Who asks for the same deploy that already waits joins it, and it then belongs to the highest who asked: a person, then CI, then an agent. Waiting longer than 15 minutes for a deployer, or running longer than 30, ends in `failed`. The hub starts with what the database says and asks the deployer; a restart of the hub fails nothing.
+Deploys: `queued`, `running`, `succeeded`, `failed`, `superseded`. A finished one never changes its status. One runs, one waits, a newer one replaces the waiting one. An order of an agent never replaces one of a person. CI does, except a stop and a rollback: until that is done, a deploy of CI gets 409 `stop_waiting` or `rollback_waiting` and its workflow fails. A stop of a person takes the place of a deploy that CI or an agent asked for, so neither can keep an app from being stopped. Otherwise a stop, start or restart is refused with `deploy_waiting` while a deploy or a rollback waits, except when an agent asked for that one and a person asks now. Who asks for the same deploy that already waits joins it, and it then belongs to the highest who asked: a person, then CI, then an agent. Waiting longer than 15 minutes for a deployer, or running longer than 30, ends in `failed`. The hub starts with what the database says and asks the deployer; a restart of the hub fails nothing.
 
 Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to their row, with the key in `temuku.key` beside the database (or `TEMUKU_KEY_FILE`). The key is made once, when the first value is stored. If values exist and the key does not, the hub says so and never makes a new one. A backup needs both files. Each deploy stores its own encrypted spec, so a rollback brings back env, domains and settings too. The last 20 are kept.
 
@@ -101,7 +101,7 @@ Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to the
 | `POST /api/deploy/apps/{id}/token` (admin) | `{days}`, 1 to 365 | `{token, expires_at}`, shown once, the old one stops |
 | `DELETE /api/deploy/apps/{id}/token` (admin) | | 204 |
 | `GET /api/deploy/apps/{id}/logs` (admin) | | SSE: `log` with `string[]`, `end` with a reason |
-| `POST /api/ci/deploy` (`Bearer tmd_...`) | `{tag}` | 202 `CiDeploy`; 429 `too_many_deploys` after 10 new ones in a minute; 409 `stop_waiting` while a stop of a person waits. The same tag while it waits or runs returns that deploy |
+| `POST /api/ci/deploy` (`Bearer tmd_...`) | `{tag}` | 202 `CiDeploy`; 429 `too_many_deploys` after 10 new ones in a minute; 409 `stop_waiting` or `rollback_waiting` while a stop or a rollback of a person waits. The same tag while it waits or runs returns that deploy |
 | `GET /api/ci/deploy/{id}?wait=50` (`Bearer tmd_...`) | | `CiDeploy`, as soon as it is finished or after `wait` seconds |
 | `GET /install-deployer.sh`, `GET /download/temuku-deployer-linux-{amd64,arm64}[.sha256]` | | as for the agent |
 
@@ -126,7 +126,7 @@ type AppConfig = { port: number | null; domains: string[]; blocked_paths: string
   token: { expires_at: number; last_used: number | null } | null }
 type NewApp = { name: string; image: string } & Partial<Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token'>>
 type Deploy = { id: string; kind: 'deploy' | 'rollback' | 'restart' | 'stop' | 'start' | 'remove'; tag: string; digest: string | null
-  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'superseded'; step: 'pulling' | 'starting' | 'checking' | 'switching' | 'draining' | null
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'superseded'; step: 'pulling' | 'starting' | 'checking' | 'switching' | null
   message: string; warnings: string[]; by: string; created_at: number; started_at: number | null; finished_at: number | null
   can_roll_back: boolean }
 type Activity = { id: string; at: number; by: string; app: string | null; what: string }

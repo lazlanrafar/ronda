@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     env, fs,
     io::{Read, Write},
-    net::TcpListener,
+    net::{Shutdown, TcpListener, TcpStream},
     os::fd::AsRawFd,
     process::{exit, Child, Command, Stdio},
     sync::{
@@ -25,6 +25,8 @@ mod web;
 
 const ROUTES: &str = "/data/coolify/proxy/dynamic";
 const REPO: &str = "localhost:5000/acme/shop";
+/// The same registry, but slow: 10 MB a second.
+const SLOW: &str = "localhost:5001/acme/shop";
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -223,7 +225,7 @@ fn deployer() -> Child {
         .envs([
             ("TEMUKU_HUB", "http://127.0.0.1:8090"),
             ("TEMUKU_TOKEN", "tmr_test"),
-            ("TEMUKU_IMAGES", "localhost:5000/acme/*"),
+            ("TEMUKU_IMAGES", "localhost:5000/acme/*,localhost:5001/acme/*"),
             ("TEMUKU_ROUTES", ROUTES),
             ("TEMUKU_NETWORK", "coolify"),
             ("TEMUKU_CERT_RESOLVER", "letsencrypt"),
@@ -358,6 +360,27 @@ fn memory(pid: u32) -> String {
     sh(&format!("grep -E 'VmRSS|RssAnon' /proc/{pid}/status | tr -s '\\t ' ' ' | tr '\\n' ' '"))
 }
 
+fn slow_registry() {
+    let listener = TcpListener::bind("127.0.0.1:5001").unwrap();
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let server = TcpStream::connect("127.0.0.1:5000").unwrap();
+            for (mut from, mut to, pause) in [(client.try_clone().unwrap(), server.try_clone().unwrap(), 0), (server, client, 10)] {
+                thread::spawn(move || {
+                    let mut b = vec![0; 100 * 1024];
+                    while let Ok(n @ 1..) = from.read(&mut b) {
+                        if to.write_all(&b[..n]).is_err() {
+                            break;
+                        }
+                        sleep(ms(pause));
+                    }
+                    let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
+                });
+            }
+        }
+    });
+}
+
 fn title(s: &str) {
     println!("\n== {s}");
 }
@@ -401,7 +424,7 @@ fn main() {
 
     let t = Test { hub: Hub::start(), job: AtomicI64::new(100), child: Mutex::new(deployer()) };
     let (_, hello) = t.hub.wait("hello", 0, 20, |m| if let FromDeployer::Hello { images, .. } = m { Some(images.clone()) } else { None });
-    assert_eq!(hello, ["localhost:5000/acme/*"]);
+    assert_eq!(hello, ["localhost:5000/acme/*", "localhost:5001/acme/*"]);
     let neighbour = visit("label.test");
 
     title("first deploy");
@@ -476,6 +499,60 @@ fn main() {
         t.good("bad", t.spec("stubborn", "bad.test", 204));
         t.good("bad", t.spec("v4", "bad.test", 205));
         t.one("bad", "bad.test", &[205]);
+    }
+
+    if want("back") {
+        title("the way back from a version that closed /.well-known");
+        t.good("closed", t.spec("v1", "closed.test", 201));
+        // Such a path is refused now, so write what an older deployer did.
+        t.bad("closed", json_with(t.spec("v2", "closed.test", 222), "blocked_paths", json!(["/.well-known"])), "cannot be closed");
+        let file = format!("{ROUTES}/temuku-closed.yml");
+        let mut route: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        route["http"]["routers"]["temuku-closed-blocked"]["rule"] = json!(r"Host(`closed.test`) && PathRegexp(`(?i)^/\.well-known([/;\\]|%2f|%5c|$)`)");
+        fs::write("/data/coolify/proxy/closed.tmp", route.to_string()).unwrap();
+        fs::rename("/data/coolify/proxy/closed.tmp", &file).unwrap();
+        until("the path is closed", 20, || web::get("127.0.0.1:443", true, "closed.test", "/.well-known/temuku/1", ms(3000)) == Ok(418));
+        sh(&format!("printf 'http: [broken' > {ROUTES}/somebody.yaml"));
+        t.bad("closed", t.spec("v2", "closed.test", 202), "somebody.yaml");
+        sh(&format!("rm {ROUTES}/somebody.yaml"));
+        t.one("closed", "closed.test", &[201]);
+        t.good("closed", t.spec("v2", "closed.test", 202));
+        t.one("closed", "closed.test", &[202]);
+
+        title("the way back to a version that Docker calls unhealthy");
+        build("sick", "normal", "HEALTHCHECK --interval=1s --retries=1 CMD [\"/e2e\",\"sick\"]\n");
+        let single = |tag: &str, code: u16| json_with(t.spec(tag, "sick.test", code), "single", json!(true));
+        t.good("sick", single("sick", 201));
+        until("Docker calls it unhealthy", 20, || sh("docker ps --filter label=temuku.app=sick --format '{{.Status}}'").contains("(unhealthy)"));
+        t.bad("sick", json_with(single("never", 222), "health_secs", json!(5)), "sick is still the active version");
+        t.one("sick", "sick.test", &[201]);
+    }
+
+    if want("room") {
+        title("a disk that gets full during the download");
+        slow_registry();
+        sh("cd /t && head -c 150000000 /dev/urandom > big");
+        build("big", "normal", "COPY big /big\n");
+        sh("rm /t/big; docker builder prune -af >/dev/null; mkdir -p /var/lib/containerd && mount -t tmpfs -o size=1100m none /var/lib/containerd");
+        let used = || sh("du -sm /var/lib/docker | cut -f1").parse::<i64>().unwrap();
+        let before = used();
+        let mut big = t.spec("big", "room.test", 201);
+        big["image"] = json!(SLOW);
+        let (job, from) = t.send("room", big);
+        t.hub.wait("pulling", from, 20, |m| (step_name(m)? == (job, "pulling".into())).then_some(()));
+        sleep(Duration::from_secs(5));
+        let during = used();
+        sh("fallocate -l 800m /var/lib/containerd/full");
+        let start = Instant::now();
+        let r = t.hub.result(from, job, 60);
+        println!("     after {:.1} s: {}", start.elapsed().as_secs_f64(), r.message);
+        assert!(!r.ok && r.message.contains("before the disk is full"), "{}", r.message);
+        assert!(during > before + 10, "the download had begun: {before} MB, then {during} MB");
+        let stopped = used();
+        sleep(Duration::from_secs(5));
+        assert!(used() < stopped + 20, "Docker goes on with it");
+        println!("     Docker used {before} MB before, {during} MB during it, {stopped} MB after it");
+        sh("umount /var/lib/containerd && rmdir /var/lib/containerd");
     }
 
     if want("hostile") {

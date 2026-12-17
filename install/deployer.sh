@@ -81,7 +81,7 @@ read_traefik() {
 
 start_traefik() {
   if ss -Hltn 2>/dev/null | awk '{ print $4 }' | grep -qE ':(80|443)$'; then
-    die "something else than a Traefik in Docker uses the ports 80 or 443. Stop it, or put Traefik in front of it"
+    die "something uses the ports 80 or 443, and no Traefik in Docker with its settings on the command line was found. If it is a Traefik with a settings file, pass --routes, --network and --entrypoints. If not, stop it or put Traefik in front of it"
   fi
   if docker inspect temuku-proxy >/dev/null 2>&1; then die "there is a stopped container temuku-proxy. Start it, then run this again"; fi
   echo "temuku: no Traefik found, starting one"
@@ -94,8 +94,11 @@ start_traefik() {
     --entrypoints.http.address=:80 --entrypoints.https.address=:443 --entrypoints.https.http3 \
     --providers.file.directory=/traefik/dynamic --providers.file.watch=true \
     --certificatesresolvers.letsencrypt.acme.httpchallenge=true --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=http \
-    --certificatesresolvers.letsencrypt.acme.storage=/traefik/acme.json --global.sendanonymoususage=false --global.checknewversion=false >/dev/null ||
+    --certificatesresolvers.letsencrypt.acme.storage=/traefik/acme.json --global.sendanonymoususage=false --global.checknewversion=false >/dev/null || {
+    # What is left of it would be in the way of the next try.
+    docker rm -f temuku-proxy >/dev/null 2>&1 || true
     die "Traefik did not start"
+  }
   traefik=temuku-proxy
 }
 
@@ -189,6 +192,8 @@ main() {
     case "$value" in *[!A-Za-z0-9/.,_-]*) die "unexpected characters in $value" ;; esac
   done
   [ -d "$routes" ] || die "the folder $routes does not exist"
+  # The deployer writes beside it, and may not write in / itself.
+  case "$routes" in /*/*) ;; *) die "the folder $routes is directly below /. Traefik has to watch one like /srv/traefik/dynamic" ;; esac
 
   # Mode 0700 for the state, from the mask above.
   mkdir -p /etc/temuku "$STATE"
@@ -249,7 +254,10 @@ U
   # A deploy that is running is finished or undone by the new version.
   systemctl restart temuku-deployer || true
   sleep 2
-  systemctl is-active -q temuku-deployer || die "the deployer did not start, see: journalctl -u temuku-deployer"
+  if ! systemctl is-active -q temuku-deployer; then
+    journalctl -u temuku-deployer -n 2 --no-pager -o cat >&2 || true
+    die "the deployer did not start, see: journalctl -u temuku-deployer"
+  fi
   echo "temuku: deployer installed. It may run: $images"
   echo "temuku: routes go to $routes, on the network $network${resolver:+, certificates from $resolver}"
   echo "temuku: for a private registry run: docker login ghcr.io"

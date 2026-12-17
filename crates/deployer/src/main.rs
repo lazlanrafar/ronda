@@ -1,5 +1,7 @@
 mod config;
 mod docker;
+#[cfg(test)]
+mod fake;
 mod job;
 mod live;
 mod login;
@@ -17,6 +19,7 @@ fn start() -> Result<(), String> {
     // The mode of every file is set where it is written. A stricter mask would hide the files of an app from it.
     unsafe { libc::umask(0o022) };
     state::private_dir(&cfg.state).map_err(|e| format!("{} cannot be used: {e}", cfg.state.display()))?;
+    route::base(&cfg).map_err(|e| format!("No route can be written to {} ({e}). That folder and the one above it must be writable and on the same disk. Set TEMUKU_ROUTES.", cfg.routes.display()))?;
     let hub = live::Outbox::new().map_err(|e| e.to_string())?;
     let (url, token) = (cfg.hub.clone(), cfg.token.clone());
     eprintln!("temuku-deployer {VERSION} started for {url}, images: {}", if cfg.images.is_empty() { "none".into() } else { cfg.images.join(", ") });
