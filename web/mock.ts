@@ -338,6 +338,6 @@ Bun.serve({
     const file = Bun.file(join(dist, normalize(url.pathname)))
     const found = url.pathname !== '/' && (await file.exists())
     // Same strictness as the hub, so a CSP problem shows up here.
-    return new Response(found ? file : Bun.file(join(dist, 'index.html')), { headers: { 'Content-Security-Policy': "default-src 'self'" } })
+    return new Response(found ? file : Bun.file(join(dist, 'index.html')), { headers: { 'Content-Security-Policy': "default-src 'self'; img-src 'self' data:" } })
   },
 })
