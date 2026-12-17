@@ -267,6 +267,15 @@
     background-image: radial-gradient(circle, var(--c-line) 1px, transparent 1px);
     background-size: 16px 16px;
   }
+  /* The lines of the canvas run from a service to what it uses. The pattern of a line is 10 or 20 long. */
+  .flow {
+    animation: flow 1.2s linear infinite;
+  }
+  @keyframes flow {
+    to {
+      stroke-dashoffset: -20;
+    }
+  }
   .panel {
     transition: translate 0.2s ease-out;
     @starting-style {

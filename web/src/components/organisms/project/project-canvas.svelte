@@ -211,7 +211,8 @@
         {/each}
       </defs>
       {#each lines as l (l.key)}
-        <path d={l.path} fill="none" class={l.on ? 'stroke-primary' : 'stroke-field'} stroke-width={l.on ? 1.5 : 1} stroke-dasharray={l.on ? undefined : '5 5'} marker-end="url(#{id}{l.on ? '-on' : ''})" />
+        <path d={l.path} fill="none" class={l.on ? 'stroke-primary' : 'stroke-field flow'} stroke-width={l.on ? 1.5 : 1} stroke-dasharray={l.on ? undefined : '5 5'} marker-end="url(#{id}{l.on ? '-on' : ''})" />
+        {#if l.on}<path d={l.path} fill="none" class="stroke-primary flow" stroke-width="3" stroke-linecap="round" stroke-dasharray="2 18" />{/if}
       {/each}
     </svg>
     {#each services as s (s.id)}
