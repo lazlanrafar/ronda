@@ -22,7 +22,7 @@
   async function remove() {
     await api('DELETE', path, { name: typed })
     await loadProjects()
-    go('/')
+    go('/projects')
   }
 </script>
 

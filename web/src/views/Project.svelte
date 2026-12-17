@@ -135,14 +135,14 @@
 <div class="grid h-dvh grid-rows-[auto_minmax(0,1fr)_auto] lg:grid-cols-[3.5rem_minmax(0,1fr)] lg:grid-rows-[auto_minmax(0,1fr)]">
   <header class="safe-top col-span-full px-2 lg:pr-4">
     <div class="flex h-14 min-w-0 items-center gap-1">
-      <a href="/" class="hover:bg-muted grid size-10 shrink-0 place-items-center rounded-md [&>svg]:size-5" aria-label="All projects"><Icon name="logo" /></a>
+      <a href="/projects" class="hover:bg-muted grid size-10 shrink-0 place-items-center rounded-md [&>svg]:size-5" aria-label="All projects"><Icon name="logo" /></a>
       <Menu label="Switch project, now {project?.name ?? ''}" buttonClass="hover:bg-muted flex min-h-10 min-w-0 max-w-full items-center gap-2 rounded-md px-2 text-sm font-medium" panelClass="left-0 w-64">
         {#snippet button()}<span class="truncate">{project?.name ?? 'Project'}</span><span class="text-muted-ink"><Icon name="down" /></span>{/snippet}
         {#each others as p (p.id)}
           <a href={projectHref(p.id)} role="menuitemradio" aria-checked={p.id === id} tabindex="-1" class="menu-item" data-name={p.name}><span class="min-w-0 flex-1 truncate">{p.name}</span>{#if p.id === id}<Icon name="check" />{/if}</a>
         {/each}
         {#snippet bottom()}
-          <a href="/" role="menuitem" tabindex="-1" class="menu-item"><Icon name="list" />All projects</a>
+          <a href="/projects" role="menuitem" tabindex="-1" class="menu-item"><Icon name="list" />All projects</a>
         {/snippet}
       </Menu>
       {#if server}

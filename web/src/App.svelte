@@ -23,21 +23,23 @@
   const current = $derived(store.servers?.find((s) => s.id === at?.id))
   // Loaded when first opened. The last ones are for admins only.
   const pages: Record<string, [title: string, load: () => Promise<{ default: Component }>, admin?: boolean]> = {
-    '/servers': ['Servers', () => import('./views/Home.svelte')],
+    '/': ['Servers', () => import('./views/Home.svelte')],
     '/account': ['Your account', () => import('./views/Account.svelte')],
     '/users': ['Users', () => import('./views/Users.svelte'), true],
     '/groups': ['Groups', () => import('./views/Groups.svelte'), true],
     '/settings': ['Hub settings', () => import('./views/Settings.svelte'), true],
   }
+  // /servers is the older address of the first page.
+  const page = $derived(pages[path === '/servers' ? '/' : path])
   // Without a deployer there is nothing to show about projects.
-  const page = $derived(path === '/' && store.deploys === false ? pages['/servers'] : pages[path])
+  const projects = $derived(path === '/projects' && store.deploys !== false)
   const denied = $derived(!isAdmin() && (page?.[2] || at?.page === 'settings' || agents?.proposal))
   const title = $derived(
     denied ? 'Page not found'
     : path === '/welcome' ? 'Welcome'
     : path === '/oauth/authorize' ? 'Connect an AI agent'
     : page ? page[0]
-    : path === '/' ? 'Projects'
+    : projects ? 'Projects'
     : project ? (projectName ?? 'Project')
     : path === '/alerts' ? 'Alerts'
     : agents && store.agents !== false ? (agents.proposal ? 'Proposal' : 'AI agents')
@@ -156,7 +158,7 @@
     </header>
     <main tabindex="-1" class="safe-x safe-bottom pt-7 lg:px-8">
       <!-- The projects have their number and a button beside the title. -->
-      {#if page || path !== '/' || !store.projects}
+      {#if !projects || !store.projects}
         <div class="mb-8">
           <h1 class="page-title">{title}</h1>
           {#if current}<p class="text-muted-ink text-sm break-words sm:hidden">{current.name}</p>{/if}
@@ -173,7 +175,7 @@
         <Alerts />
       {:else if page}
         {#key page[0]}<Lazy load={page[1]} />{/key}
-      {:else if path === '/'}
+      {:else if projects}
         {#if store.projects}<Lazy load={() => import('./views/Projects.svelte')} />{:else if !store.error}<p class="text-muted-ink" role="status">Loading projects.</p>{/if}
       {:else if agents && store.agents !== false}
         {#if agents.proposal}

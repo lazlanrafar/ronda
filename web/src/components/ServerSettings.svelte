@@ -31,7 +31,7 @@
   async function remove() {
     await api('DELETE', path)
     dropServer(server.id)
-    go('/servers')
+    go('/')
   }
 
   function close() {

@@ -32,8 +32,8 @@
 {/snippet}
 
 <nav class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] content-start gap-1 overflow-y-auto p-2" aria-label="Main">
-  {#if store.deploys}{@render link('/', 'Projects', 'canvas')}{/if}
-  {@render link('/servers', 'Servers', 'server', path === '/servers' || (path === '/' && store.deploys === false))}
+  {@render link('/', 'Servers', 'server', path === '/' || path === '/servers')}
+  {#if store.deploys}{@render link('/projects', 'Projects', 'canvas')}{/if}
   {#if store.agents}{@render link('/agents', 'AI agents', 'agent', !!agentsRoute(path), store.proposals.length)}{/if}
   {#if current}
     {@render group(current.name)}
