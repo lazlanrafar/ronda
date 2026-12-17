@@ -4,7 +4,7 @@
   import Icon, { type IconName } from './Icon.svelte'
   import Menu from './Menu.svelte'
 
-  /** small: only the letter, for the narrow rail of a project. */
+  /** small: only the letter, for a narrow rail. */
   let { logout, small = false }: { logout: () => void; small?: boolean } = $props()
 </script>
 
@@ -40,6 +40,7 @@
     {/if}
     {#snippet bottom()}
       <button type="button" role="menuitem" tabindex="-1" class="menu-item" onclick={logout}><Icon name="logout" />Log out</button>
+      <p class="text-muted-ink px-2 pt-1.5 pb-1 text-xs">Temuku {store.me?.version}</p>
     {/snippet}
   </Menu>
 {/if}

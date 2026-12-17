@@ -16,49 +16,47 @@
 
 :root {
   color-scheme: light;
-  --c-bg: #f9f8fc;
+  --c-bg: #ffffff;
   --c-card: #ffffff;
-  --c-tile: #f6f5fa;
-  --c-muted: #efedf5;
-  --c-muted-ink: #5f5c6d;
-  --c-line: #e4e2ec;
-  --c-field: #918ea0;
-  --c-ink: #13111c;
-  --c-primary: #7c35c2;
-  --c-action: #7c35c2;
-  --c-on-primary: #ffffff;
-  --c-sidebar: #f9f8fc;
+  --c-tile: #fafafa;
+  --c-muted: #f5f5f5;
+  --c-muted-ink: #6f6f6f;
+  --c-line: #e5e5e5;
+  --c-field: #949494;
+  --c-ink: #0a0a0a;
+  --c-primary: #171717;
+  --c-on-primary: #fafafa;
+  --c-sidebar: #fafafa;
   --c-ok: #1f7a50;
   --c-warn: #9a5500;
   --c-bad: #c9303c;
   --c-s2: #2463c9;
   --c-s3: #a8327e;
   --c-s4: #0b766d;
-  --c-glow: rgb(116 68 208 / 0.2);
+  --c-glow: rgb(23 23 23 / 0.12);
 }
 
 /* theme.js sets data-theme before the first paint, from the saved choice or the system. */
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --c-bg: #13111c;
-  --c-card: #181622;
-  --c-tile: #1f1d2b;
-  --c-muted: #252333;
-  --c-muted-ink: #a1a0ab;
-  --c-line: #33323e;
-  --c-field: #6f6d7d;
-  --c-ink: #f7f7f8;
-  --c-primary: #b98af0;
-  --c-action: #853bce;
-  --c-on-primary: #13111c;
-  --c-sidebar: #13111c;
+  --c-bg: #0a0a0a;
+  --c-card: #101010;
+  --c-tile: #171717;
+  --c-muted: #262626;
+  --c-muted-ink: #a1a1a1;
+  --c-line: #272727;
+  --c-field: #707070;
+  --c-ink: #fafafa;
+  --c-primary: #e5e5e5;
+  --c-on-primary: #171717;
+  --c-sidebar: #171717;
   --c-ok: #5fc299;
   --c-warn: #e5ac5c;
   --c-bad: #f2767f;
   --c-s2: #75a2f0;
   --c-s3: #e58ac0;
   --c-s4: #56c7bb;
-  --c-glow: rgb(177 140 242 / 0.25);
+  --c-glow: rgb(229 229 229 / 0.16);
 }
 
 @theme inline {
@@ -157,11 +155,11 @@
     @apply bg-card hover:bg-muted inline-flex min-h-10 items-center justify-center gap-2 rounded-md border px-3 text-sm font-medium whitespace-nowrap disabled:opacity-50 lg:min-h-8;
   }
   .btn-primary {
-    background: var(--c-action);
+    background: var(--c-primary);
     border-color: transparent;
-    color: #fff;
+    color: var(--c-on-primary);
     &:hover {
-      background: color-mix(in srgb, var(--c-action) 85%, #fff);
+      background: color-mix(in srgb, var(--c-primary) 85%, var(--c-bg));
     }
     &:disabled {
       opacity: 0.5;
@@ -184,10 +182,14 @@
     }
   }
   .link {
-    @apply text-primary underline-offset-4 hover:underline;
+    /* Underlined, because the colour alone does not set it apart. */
+    @apply text-primary decoration-field underline underline-offset-4 hover:decoration-current;
   }
   .num {
     @apply text-right whitespace-nowrap;
+  }
+  .page-title {
+    @apply text-xl/7 font-semibold tracking-tight;
   }
   .small-caps {
     @apply text-muted-ink text-xs font-medium;
@@ -245,6 +247,12 @@
   }
   .safe-bottom {
     padding-bottom: max(1.5rem, env(safe-area-inset-bottom));
+  }
+  .side-link {
+    @apply hover:bg-muted aria-[current=page]:bg-muted flex min-h-10 items-center gap-2 rounded-lg px-2 text-sm aria-[current=page]:font-medium lg:min-h-8;
+  }
+  .icon-btn {
+    @apply hover:bg-muted aria-expanded:bg-muted relative grid size-10 shrink-0 place-items-center rounded-lg lg:size-8;
   }
   .menu-item {
     @apply flex min-h-10 w-full items-center gap-2.5 rounded-md px-2 text-left text-sm;

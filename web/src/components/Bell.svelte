@@ -16,7 +16,7 @@
 
 <Menu
   label={alerts.length === 1 ? '1 open alert' : `${alerts.length} open alerts`}
-  buttonClass="hover:bg-muted relative grid size-10 place-items-center rounded-lg lg:border"
+  buttonClass="icon-btn"
   panelClass="right-0 w-80 max-sm:fixed max-sm:inset-x-3 max-sm:w-auto"
 >
   {#snippet button()}

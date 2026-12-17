@@ -2,7 +2,6 @@
   import type { Component } from 'svelte'
   import { api, message } from './api'
   import Bell from './components/Bell.svelte'
-  import Badge from './components/Badge.svelte'
   import Icon from './components/Icon.svelte'
   import Lazy from './components/Lazy.svelte'
   import Nav from './components/Nav.svelte'
@@ -48,11 +47,32 @@
   )
   const trouble = $derived(store.servers?.filter(inTrouble).length)
   let drawer = $state<HTMLDialogElement>()
+  let folded = $state(read())
+
+  function read() {
+    try {
+      return localStorage.getItem('sidebar') === 'folded'
+    } catch {
+      return false
+    }
+  }
+  function fold() {
+    folded = !folded
+    try {
+      if (folded) localStorage.setItem('sidebar', 'folded')
+      else localStorage.removeItem('sidebar')
+    } catch {
+      // Storage is blocked, so the choice lasts until the page is closed.
+    }
+  }
 
   $effect(() => {
     void path
     drawer?.close()
     store.adding = false
+  })
+  $effect(() => {
+    if (store.adding) drawer?.close()
   })
   // Turning a tablet can bring the sidebar back while the drawer is open.
   matchMedia('(width >= 64rem)').addEventListener('change', () => drawer?.close())
@@ -79,11 +99,9 @@
 <svelte:head><title>{authenticated ? `${trouble ? `(${trouble}) ` : ''}${title}${current ? `, ${current.name}` : ''}, Temuku` : 'Temuku'}</title></svelte:head>
 
 {#snippet tools()}
-  <span class="mx-1 shrink-0" title={store.live ? 'Live' : 'Reconnecting'}>
-    <Badge tone={store.live ? 'ok' : 'warn'}>
-      <span class="size-2 rounded-full {store.live ? 'bg-ok' : 'border-warn border'}" aria-hidden="true"></span>
-      <span class="max-sm:sr-only">{store.live ? 'Live' : 'Reconnecting'}</span>
-    </Badge>
+  <span class="mx-1 flex shrink-0 items-center gap-1.5 rounded-lg text-xs sm:border sm:px-2 sm:py-0.5" title={store.live ? 'Live' : 'Reconnecting'}>
+    <span class="size-2 rounded-full {store.live ? 'bg-ok' : 'border-warn border'}" aria-hidden="true"></span>
+    <span class="max-sm:sr-only">{store.live ? 'Live' : 'Reconnecting'}</span>
   </span>
   <Bell {current} />
   <Theme />
@@ -109,35 +127,43 @@
 {:else if project}
   <Lazy load={() => import('./views/Project.svelte')}>{#snippet children(Project)}{#key project.id}<Project at={project} {tools} {logout} />{/key}{/snippet}</Lazy>
 {:else}
-  <aside class="bg-sidebar safe-top fixed inset-y-0 left-0 z-20 hidden w-60 flex-col lg:flex">
-    <div class="border-b p-2"><Switcher {current} /></div>
-    <Nav {current} {logout} />
+  <aside class="bg-sidebar safe-top fixed inset-y-0 left-0 z-20 hidden flex-col border-r transition-[width] duration-200 lg:flex {folded ? 'w-12' : 'w-64'}">
+    <div class="flex shrink-0 gap-1 {folded ? 'flex-col items-center pt-3' : 'h-14 items-center px-1.5'}">
+      <div class={folded ? '' : 'min-w-0 flex-1'}><Switcher {current} small={folded} /></div>
+      <button class="icon-btn" aria-label={folded ? 'Open the side bar' : 'Fold the side bar'} aria-pressed={folded} onclick={fold}><Icon name="sidebar" /></button>
+    </div>
+    <Nav {current} {logout} {folded} />
   </aside>
   <!-- Small screens get the same navigation in a drawer. A modal dialog traps the focus and closes on Escape. -->
   <dialog bind:this={drawer} class="drawer bg-sidebar text-ink safe-top m-0 h-dvh max-h-none w-72 max-w-[85vw] border-r" aria-label="Menu" onclick={(e) => e.target === drawer && drawer.close()}>
     <div class="flex h-full flex-col">
-      <div class="flex h-14 shrink-0 items-center gap-2 border-b pr-2 pl-4 font-sans">
-        <span class="min-w-0 flex-1 truncate text-sm font-medium" title={current?.name}>{current?.name ?? 'All servers'}</span>
-        <button class="hover:bg-muted grid size-10 place-items-center rounded-md" aria-label="Close menu" onclick={() => drawer?.close()}><Icon name="close" /></button>
+      <div class="flex h-14 shrink-0 items-center gap-1 px-1.5">
+        <div class="min-w-0 flex-1"><Switcher {current} /></div>
+        <button class="icon-btn" aria-label="Close menu" onclick={() => drawer?.close()}><Icon name="sidebar" /></button>
       </div>
       <Nav {current} {logout} />
     </div>
   </dialog>
-  <div class="lg:pl-60">
-    <header class="bg-bg safe-x safe-top sticky top-0 z-10 max-lg:border-b">
-      <div class="flex h-14 items-center gap-1 lg:gap-2">
-        <button class="hover:bg-muted -ml-2 grid size-10 shrink-0 place-items-center rounded-md lg:hidden" aria-label="Open menu" onclick={() => drawer?.showModal()}><Icon name="menu" /></button>
-        <div class="mr-auto min-w-0 sm:w-64 lg:hidden"><Switcher {current} /></div>
-        <span class="mr-auto hidden lg:block"></span>
+  <div class="transition-[padding] duration-200 {folded ? 'lg:pl-12' : 'lg:pl-64'}">
+    <header class="bg-bg safe-x safe-top sticky top-0 z-10 border-b lg:px-3">
+      <div class="flex h-14 items-center gap-1">
+        <button class="icon-btn -ml-2 lg:hidden" aria-label="Open menu" onclick={() => drawer?.showModal()}><Icon name="sidebar" /></button>
+        <p class="mr-auto flex min-w-0 gap-1.5 pr-2 font-medium">
+          {#if current}<span class="text-muted-ink truncate max-sm:hidden" title={current.name}>{current.name}</span><span class="text-muted-ink max-sm:hidden" aria-hidden="true">/</span>{/if}
+          <span class="truncate">{title}</span>
+        </p>
         {@render tools()}
       </div>
     </header>
-    <main tabindex="-1" class="safe-x safe-bottom pt-4 lg:mr-2 lg:mb-2 lg:min-h-[calc(100dvh-4rem)] lg:rounded-xl lg:border lg:pt-10">
-      <div class="mx-auto max-w-6xl">
-      <div class="mb-5 lg:mb-8">
-        <h1 class="text-xl lg:text-[28px]/9 lg:tracking-[-0.01em]">{title}</h1>
-        {#if current}<p class="text-muted-ink text-sm break-words lg:hidden">{current.name}</p>{/if}
-      </div>
+    <main tabindex="-1" class="safe-x safe-bottom pt-5 lg:px-8 lg:pt-7">
+      <div class="mx-auto max-w-[90rem]">
+      <!-- The projects have their number and a button beside the title. -->
+      {#if page || path !== '/' || !store.projects}
+        <div class="mb-5 lg:mb-7">
+          <h1 class="page-title">{title}</h1>
+          {#if current}<p class="text-muted-ink text-sm break-words sm:hidden">{current.name}</p>{/if}
+        </div>
+      {/if}
       {#if !store.live || store.error}
         <p role="status" class="text-warn border-warn mb-4 border px-3 py-2 text-xs">
           {store.error || 'Live updates stopped. Trying to reconnect.'}

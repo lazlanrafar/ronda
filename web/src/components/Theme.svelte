@@ -31,7 +31,7 @@
   }
 </script>
 
-<Menu label="Theme, now {theme}" buttonClass="hover:bg-muted grid size-10 place-items-center rounded-lg lg:border" panelClass="right-0 w-44">
+<Menu label="Theme, now {theme}" buttonClass="icon-btn" panelClass="right-0 w-44">
   {#snippet button()}<Icon name={themes.find(([key]) => key === theme)![2]} />{/snippet}
   {#each themes as [key, label, icon] (key)}
     <button type="button" role="menuitemradio" aria-checked={theme === key} tabindex="-1" class="menu-item" onclick={() => pick(key)}>

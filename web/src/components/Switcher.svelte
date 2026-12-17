@@ -8,7 +8,8 @@
   import Menu from './Menu.svelte'
   import StatusMark from './StatusMark.svelte'
 
-  let { current }: { current: ServerSummary | undefined } = $props()
+  /** small: only the icon, for the folded side bar. */
+  let { current, small = false }: { current: ServerSummary | undefined; small?: boolean } = $props()
 
   const FILTER_FROM = 8
   let filter = $state('')
@@ -29,11 +30,12 @@
   bottom={isAdmin() ? add : undefined}
   label="Switch server, now {current?.name ?? 'All servers'}, {status}"
   onopen={() => (filter = '')}
-  buttonClass="hover:bg-muted flex w-full min-w-0 items-center gap-2.5 rounded-lg p-1.5 text-left font-sans"
-  panelClass="left-0 w-72 max-sm:fixed max-sm:inset-x-3 max-sm:w-auto"
+  buttonClass="hover:bg-muted aria-expanded:bg-muted flex w-full min-w-0 items-center gap-2 rounded-lg text-left {small ? '' : 'p-1.5'}"
+  panelClass="left-0 w-[16.5rem]"
 >
   {#snippet button()}
     <span class="bg-bg grid size-8 shrink-0 place-items-center rounded-lg border"><Icon name={current ? 'server' : 'list'} /></span>
+    {#if !small}
     <span class="grid min-w-0 flex-1 text-xs">
       <span class="truncate font-medium" title={current?.name}>{current?.name ?? 'All servers'}</span>
       <span class="text-muted-ink flex min-w-0 items-center gap-1.5">
@@ -42,6 +44,7 @@
       </span>
     </span>
     <span class="text-muted-ink"><Icon name="updown" /></span>
+    {/if}
   {/snippet}
 
   {#snippet top()}

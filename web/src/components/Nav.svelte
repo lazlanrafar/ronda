@@ -6,7 +6,8 @@
   import Icon, { type IconName } from './Icon.svelte'
   import UserMenu from './UserMenu.svelte'
 
-  let { current, logout }: { current: ServerSummary | undefined; logout: () => void } = $props()
+  /** folded: icons only. */
+  let { current, logout, folded = false }: { current: ServerSummary | undefined; logout: () => void; folded?: boolean } = $props()
 
   const pages: [Page, string, IconName][] = [
     ['overview', 'Overview', 'chart'],
@@ -20,34 +21,31 @@
 </script>
 
 {#snippet link(href: string, label: string, icon: IconName, on = path === href, count = 0)}
-  <a
-    {href}
-    class="text-muted-ink hover:bg-muted hover:text-ink aria-[current=page]:bg-muted aria-[current=page]:text-ink aria-[current=page]:[&>svg]:text-primary flex min-h-10 items-center gap-3 rounded-md px-3 text-sm lg:min-h-9"
-    aria-current={on ? 'page' : undefined}><Icon name={icon} />{label}{#if count}<span class="bg-warn/10 text-warn ml-auto rounded-md px-1.5 text-xs font-medium">{count}<span class="sr-only"> open {count === 1 ? 'proposal' : 'proposals'}</span></span>{/if}</a
-  >
+  <a {href} class="side-link relative {folded ? 'justify-center px-0' : ''}" title={folded ? label : undefined} aria-current={on ? 'page' : undefined}>
+    <Icon name={icon} /><span class={folded ? 'sr-only' : 'truncate'}>{label}</span>
+    {#if count}<span class={folded ? 'bg-warn absolute top-1 right-1 size-2 rounded-full' : 'bg-warn/10 text-warn ml-auto rounded-md px-1.5 text-xs font-medium'}><span class={folded ? 'sr-only' : ''}>{count}</span><span class="sr-only"> open {count === 1 ? 'proposal' : 'proposals'}</span></span>{/if}
+  </a>
 {/snippet}
 
-<nav class="grid min-h-0 flex-1 content-start gap-0.5 overflow-y-auto p-2 font-sans" aria-label="Main">
+{#snippet group(label: string)}
+  {#if folded}<div class="my-2"></div>{:else}<p class="text-muted-ink mt-4 flex h-8 items-center truncate px-2 text-xs font-medium" title={label}>{label}</p>{/if}
+{/snippet}
+
+<nav class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] content-start gap-1 overflow-y-auto p-2" aria-label="Main">
   {#if store.deploys}{@render link('/', 'Projects', 'canvas')}{/if}
   {@render link('/servers', 'Servers', 'server', path === '/servers' || (path === '/' && store.deploys === false))}
   {#if store.agents}{@render link('/agents', 'AI agents', 'agent', !!agentsRoute(path), store.proposals.length)}{/if}
-  <div class="-mx-2 my-2 border-t"></div>
   {#if current}
-    <p class="text-muted-ink truncate px-3 py-1.5 text-xs font-medium" title={current.name}>{current.name}</p>
+    {@render group(current.name)}
     {#each pages.filter(([page]) => page !== 'settings' || isAdmin()) as [page, label, icon] (page)}{@render link(serverHref(current.id, page), label, icon)}{/each}
   {:else}
     {@render link('/alerts', 'Alerts', 'bell')}
     {#if isAdmin()}
+      {@render group('Manage')}
       {@render link('/users', 'Users', 'users')}
       {@render link('/groups', 'Groups', 'project')}
       {@render link('/settings', 'Hub settings', 'settings')}
     {/if}
   {/if}
 </nav>
-<div class="grid gap-0.5 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] font-sans">
-  <UserMenu {logout} />
-  <p class="-mx-2 mt-1.5 flex items-center gap-2 border-t px-4 pt-2.5 pb-1 text-xs">
-    <Icon name="logo" /><span class="font-medium">Temuku</span>
-    <span class="text-muted-ink ml-auto">{store.me?.version}</span>
-  </p>
-</div>
+<div class="pb-[max(0.5rem,env(safe-area-inset-bottom))] {folded ? 'grid justify-center pt-2' : 'p-2'}"><UserMenu {logout} small={folded} /></div>

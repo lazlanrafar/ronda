@@ -13,6 +13,7 @@
     bell: 'M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4',
     lock: 'M5 11h14v9H5zM8 11V8a4 4 0 0 1 8 0v3',
     menu: 'M4 7h16M4 12h16M4 17h16',
+    sidebar: 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM9.5 4v16',
     updown: 'M8 9.5l4-4l4 4M8 14.5l4 4l4-4',
     down: 'M7 10l5 5l5-5',
     right: 'M10 7l5 5l-5 5',
