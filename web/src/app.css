@@ -20,16 +20,17 @@
   --c-card: #ffffff;
   --c-tile: #fafafa;
   --c-muted: #f5f5f5;
-  --c-muted-ink: #6f6f6f;
+  --c-muted-ink: #737373;
   --c-line: #e5e5e5;
-  --c-field: #949494;
+  --c-field: #e5e5e5;
+  --c-ring: #a1a1a1;
   --c-ink: #0a0a0a;
   --c-primary: #171717;
   --c-on-primary: #fafafa;
   --c-sidebar: #fafafa;
   --c-ok: #1f7a50;
   --c-warn: #9a5500;
-  --c-bad: #c9303c;
+  --c-bad: #e7000b;
   --c-s2: #2463c9;
   --c-s3: #a8327e;
   --c-s4: #0b766d;
@@ -40,19 +41,20 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
   --c-bg: #0a0a0a;
-  --c-card: #101010;
-  --c-tile: #171717;
+  --c-card: #171717;
+  --c-tile: #1f1f1f;
   --c-muted: #262626;
   --c-muted-ink: #a1a1a1;
-  --c-line: #272727;
-  --c-field: #707070;
+  --c-line: rgb(255 255 255 / 0.1);
+  --c-field: rgb(255 255 255 / 0.15);
+  --c-ring: #737373;
   --c-ink: #fafafa;
   --c-primary: #e5e5e5;
   --c-on-primary: #171717;
   --c-sidebar: #171717;
   --c-ok: #5fc299;
   --c-warn: #e5ac5c;
-  --c-bad: #f2767f;
+  --c-bad: #ff6467;
   --c-s2: #75a2f0;
   --c-s3: #e58ac0;
   --c-s4: #56c7bb;
@@ -69,6 +71,7 @@
   --color-muted-ink: var(--c-muted-ink);
   --color-line: var(--c-line);
   --color-field: var(--c-field);
+  --color-ring: var(--c-ring);
   --color-ink: var(--c-ink);
   --color-primary: var(--c-primary);
   --color-on-primary: var(--c-on-primary);
@@ -150,7 +153,7 @@
   }
   /* After .border, which it overrules. */
   .card {
-    border-radius: 14px;
+    border-radius: 10px;
   }
   /* A list inside a card: rows from edge to edge. */
   .rows {
@@ -172,7 +175,7 @@
     }
   }
   .btn {
-    @apply bg-card hover:bg-muted inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border px-3 text-sm font-medium whitespace-nowrap shadow-xs disabled:opacity-50 lg:min-h-8 lg:text-xs;
+    @apply bg-bg border-field hover:bg-muted inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border px-3 text-sm font-medium whitespace-nowrap shadow-xs disabled:opacity-50 lg:min-h-8 lg:text-xs;
   }
   /* The ring lies over the text, so the width stays. Work that is done at once shows nothing. */
   .btn[aria-busy] {
@@ -215,10 +218,10 @@
     border-color: var(--c-bad);
   }
   .input {
-    @apply bg-bg border-field placeholder:text-muted-ink min-h-10 w-full rounded-md border px-3 text-sm disabled:opacity-50;
+    @apply border-field placeholder:text-muted-ink min-h-10 w-full rounded-lg border bg-transparent px-3 text-sm disabled:opacity-50 lg:min-h-9;
     /* The border alone shows the focus. High contrast mode still draws the transparent outline. */
     &:focus-visible {
-      border-color: var(--c-ink);
+      border-color: var(--c-ring);
       outline-color: transparent;
     }
     /* 16px stops iOS from zooming into the field. */

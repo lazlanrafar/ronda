@@ -51,12 +51,13 @@ Defined in `src/app.css`, for light and dark. Use the Tailwind names, never a co
 |---|---|
 | `bg`, `card`, `tile`, `sidebar` | Page, card, quiet area in a card, side bar |
 | `muted`, `muted-ink` | Hover and chosen rows, second text |
-| `ink`, `line`, `field` | Text, borders, borders of fields |
+| `ink`, `line`, `field`, `ring` | Text, borders, borders of fields and buttons, the border of a field with focus |
 | `primary`, `on-primary` | The main button and its text |
 | `ok`, `warn`, `bad` | State. Never without a word or another shape |
 | `s2`, `s3`, `s4` | Further lines in a chart |
 
 - Text has a contrast of at least 4.5 to 1.
 - Type: Geist, and Geist Mono for code, images and log lines. Body 14 px, small text and buttons on large screens 12 px. Numbers are tabular everywhere.
-- Radius: 14 px for a card, 8 px for buttons and menus, 6 px for fields and rows.
+- Radius: 10 px for a card, 8 px for buttons, menus and fields, 6 px for rows.
+- Colours and sizes follow the neutral theme of shadcn/ui. On large screens a button is 32 px high with 12 px text, a small one (in a row) 28 px with 11 px text, a field 36 px with 14 px text and no fill. A field shows its focus with the `ring` colour on its border.
 - Touch targets are 40 px high on small screens. The focus of a field changes only the colour of its border.
