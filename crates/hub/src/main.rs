@@ -155,7 +155,10 @@ pub fn now() -> i64 {
 
 /// The URL ends up in a shell command, so only plain scheme, host and port are allowed.
 fn public_url(value: &str) -> Result<String, String> {
-    let url = value.trim().trim_end_matches('/').to_ascii_lowercase();
+    let mut url = value.trim().trim_end_matches('/').to_ascii_lowercase();
+    // Browsers and clients leave the usual port out, and compare the address as text.
+    let usual = if url.starts_with("https://") { ":443" } else { ":80" };
+    url.truncate(url.strip_suffix(usual).map_or(url.len(), str::len));
     let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
     match host {
         _ if url.is_empty() => Ok(url),
@@ -304,4 +307,22 @@ fn spawn_background(app: &Shared) -> std::io::Result<()> {
         }
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod setting_tests {
+    /// Clients compare the issuer letter by letter with the address they asked.
+    #[test]
+    fn the_usual_port_is_not_part_of_the_address() {
+        for (given, kept) in [
+            ("https://a.test:443/", "https://a.test"),
+            ("http://a.test:80", "http://a.test"),
+            ("https://a.test:80", "https://a.test:80"),
+            ("http://localhost:443", "http://localhost:443"),
+            ("https://a.test:4443", "https://a.test:4443"),
+            ("", ""),
+        ] {
+            assert_eq!(super::public_url(given).unwrap(), kept);
+        }
+    }
 }

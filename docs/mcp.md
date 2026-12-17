@@ -15,7 +15,7 @@ AI agents watch servers and deploy apps through `POST /mcp` of the hub, under th
 
 `tmm_` and 64 hex characters as a Bearer header, stored as a hash, shown once, never read from a URL. A connection has a name, rights, servers (a list, or all that the user sees) and an end, at most 365 days away. At most 20 per user, each with its own name, because the history tells them apart by it. One that expired makes room and frees its name. The servers of a connection are the cut of its list and of what its user sees at that moment; a list whose servers are all gone means none. A new password that its owner sets keeps the connections. A reset, by link or on the command line, ends all of them: that is what people do after somebody took the account over.
 
-Every new connection, also one through the browser, is in the history of its servers and goes to Telegram and the webhook (event `connection`, kind `new`, `server` null) with name, user, rights and servers. Otherwise somebody with a session for a minute could leave a door open that nobody sees. The end of one is told the same way (kind `ended`) with the reason, whoever ended it. One that only reached its end date is not. A request with an `Origin` header is refused unless it is the hub's own.
+Every new connection, also one through the browser, is in the history of its servers and goes to Telegram and the webhook (event `connection`, kind `new`, `server` null) with name, user, rights and servers. Otherwise somebody with a session for a minute could leave a door open that nobody sees. The end of one is told the same way (kind `ended`) with the reason, whoever ended it. One that only reached its end date is not. At most 10 such messages an hour for each user, the last of them says so; the history has them all. A name has visible characters, no quotes and no links. What a program calls itself stands in quotes, behind its owner. A request with an `Origin` header is refused unless it is the hub's own.
 
 | Right | Tools |
 |---|---|
@@ -70,7 +70,8 @@ Limits: 10 deploys, rollbacks and restarts an hour for each connection. After 3 
 - Both are stored, so a restart of the hub does not clear them. The failures count for the app, over all connections.
 - Only a deploy through MCP that works starts the count over. A restart or a rollback that works does not, else an agent could try forever. Neither does CI. Approving a proposal for the app counts as a person.
 - Asking for the deploy that already runs or waits gives the same id and does not count.
-- While an order of a person waits for an app, agents get `a_person_waits`: theirs would take its place. An order of CI can be replaced.
+- While an order of a person waits for an app, agents get `a_person_waits`: theirs would take its place. An order of CI can be replaced. An order of a person always replaces one of an agent that waits.
+- When a connection is ended, or its user is no longer an admin, its orders that still wait are dropped (`superseded`). One that runs goes on.
 - `get_deploy` with `wait` has 5 held requests for each app, apart from the 5 of CI. `get_logs` uses at most 2 of the 4 log windows of a server. Without a free place: `busy`. Both end as soon as the connection does.
 
 ### Values in logs
@@ -117,7 +118,7 @@ type Connection = { id: string; user: string; name: string; rights: Right[]; ser
   kind: 'token' | 'oauth'; client: string | null }   // see oauth.md
 type Proposal = { id: string; status: 'open' | 'approved' | 'rejected' | 'expired' | 'outdated'
   by: string                       // "admin through Claude Code"
-  server_id: string; project_id: string; app_id: string | null; title: string   // PROJECT/NAME
+  server_id: string; project_id: string; app_id: string | null; title: string   // PROJECT/NAME of now
   reason: string                   // written by an AI: show it as a quote
   new_app: boolean
   changes: { what: string; how: 'added' | 'changed' | 'removed'; before: string | null; after: string | null

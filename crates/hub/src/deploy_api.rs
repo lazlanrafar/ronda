@@ -5,7 +5,7 @@ use crate::{
     auth::{self, User},
     db,
     connections,
-    deploy::{self, actor, Activity, Deploy, DeployApp, Row},
+    deploy::{self, actor, Activity, Deploy, DeployApp, Row, Asker, CI},
     deployer, monitor, projects, App, Shared, VERSION,
 };
 use axum::{
@@ -20,7 +20,6 @@ use std::{collections::BTreeMap, time::Duration};
 use temuku_proto::deploy::DEPLOY_PROTOCOL;
 use tokio::time::Instant;
 
-const CI: &str = "GitHub Actions";
 const CI_A_MINUTE: i64 = 10;
 /// Below the 60 seconds after which proxies usually give up.
 const MAX_HOLD: u64 = 50;
@@ -325,7 +324,7 @@ pub async fn delete(
             if !deployer::connected(app, row.server_id) {
                 return Err(deployer::offline());
             }
-            let job = deploy::ask_action(app, &tx, &row, "remove", &by)?;
+            let job = deploy::ask_action(app, &tx, &row, "remove", &Asker::of(&tx, user)?)?;
             tx.commit()?;
             deploy::publish(app, &conn, row.id)?;
             deployer::wake(app, row.server_id);
@@ -376,39 +375,31 @@ pub fn order(app: &App, user: User, id: &str, order: &Order) -> Result<Deploy, A
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let row = deploy::find(&tx, user, id)?;
-    let by = actor(&tx, user)?;
+    let asker = Asker::of(&tx, user)?;
     let agent = user.connection.is_some();
     if agent {
         connections::start(&tx, user, &row, app.now())?;
     } else if !matches!(order, Order::Action(_)) {
         connections::trust(&tx, row.id)?;
     }
-    // A person who waits for a stop must not get a deploy in its place.
-    let person = "SELECT 1 FROM deploys WHERE app_id = ? AND status = 'queued' AND NOT agent AND by <> ?";
-    let person_waits = agent && tx.prepare_cached(person)?.exists(params![row.id, CI])?;
     let (job, what) = match order {
         Order::Deploy { tag } => {
             let loaded = projects::load(app, &tx, row.project_id)?;
             // An agent asks again when its first answer got lost, like CI.
-            let (job, new) = deploy::ask_deploy(app, &tx, &row, &loaded, tag, &by, agent)?;
+            let (job, new) = deploy::ask_deploy(app, &tx, &row, &loaded, tag, &asker, agent)?;
             if !new {
                 // Without a commit, so it does not count as a start either.
                 return deploy::deploy(&tx, row.id, job)?.ok_or_else(|| ApiError::internal("deploy", "the running deploy is gone"));
             }
             (job, format!("deploy of {tag} asked"))
         }
-        Order::Rollback { to } => (deploy::ask_rollback(app, &tx, &row, to, &by)?, format!("rollback to deploy {to} asked")),
+        Order::Rollback { to } => (deploy::ask_rollback(app, &tx, &row, to, &asker)?, format!("rollback to deploy {to} asked")),
         Order::Action(kind) if !["restart", "stop", "start"].contains(&kind.as_str()) => {
             return Err(ApiError::bad("invalid_action", "Use restart, stop or start."));
         }
-        Order::Action(kind) => (deploy::ask_action(app, &tx, &row, kind, &by)?, format!("{kind} asked")),
+        Order::Action(kind) => (deploy::ask_action(app, &tx, &row, kind, &asker)?, format!("{kind} asked")),
     };
-    if person_waits {
-        let message = "A person asked for something else on this app, and it still waits. Look at list_deploys, and try again after it or ask your user.";
-        return Err(ApiError::conflict("a_person_waits", message));
-    }
-    tx.execute("UPDATE deploys SET agent = ? WHERE id = ?", params![agent, job])?;
-    deploy::note(&tx, row.server_id, Some(&row.title()), &by, &what, app.now())?;
+    deploy::note(&tx, row.server_id, Some(&row.title()), &asker.by, &what, app.now())?;
     tx.commit()?;
     queued(app, &conn, &row, job)
 }
@@ -547,7 +538,7 @@ pub fn order_by_token(app: &App, hash: &[u8; 32], tag: &str) -> Result<Deploy, A
     let tx = conn.transaction()?;
     let row = deploy::find_by_token(&tx, hash, app.now())?;
     let loaded = projects::load(app, &tx, row.project_id)?;
-    let (job, new) = deploy::ask_deploy(app, &tx, &row, &loaded, tag, CI, true)?;
+    let (job, new) = deploy::ask_deploy(app, &tx, &row, &loaded, tag, &Asker::ci(), true)?;
     if new {
         let asked = "SELECT count(*) FROM deploys WHERE app_id = ? AND by = ? AND created_at > ?";
         if tx.prepare_cached(asked)?.query_row(params![row.id, CI, app.now() - 60], |r| r.get::<_, i64>(0))? > CI_A_MINUTE {

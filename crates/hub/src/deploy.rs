@@ -524,12 +524,73 @@ pub fn deploys(conn: &Connection, app: i64, before: Option<i64>) -> rusqlite::Re
         .collect()
 }
 
-/// Puts a job into the queue, where it takes the place of the one that waits.
-fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, by: &str, stored: Option<&Stored>) -> Result<i64, ApiError> {
+/// How CI is called in the history. No user can have this name, it has a space.
+pub const CI: &str = "GitHub Actions";
+
+/// Who goes before whom in the queue, from the last to the first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Agent,
+    Ci,
+    Person,
+}
+
+/// Who asks for an order.
+pub struct Asker {
+    pub by: String,
+    connection: Option<i64>,
+}
+
+impl Asker {
+    pub fn of(conn: &Connection, user: User) -> rusqlite::Result<Self> {
+        Ok(Asker { by: actor(conn, user)?, connection: user.connection })
+    }
+
+    pub fn ci() -> Self {
+        Asker { by: CI.into(), connection: None }
+    }
+
+    fn rank(&self) -> Rank {
+        rank(self.connection.is_some(), &self.by)
+    }
+}
+
+fn rank(agent: bool, by: &str) -> Rank {
+    match (agent, by) {
+        (true, _) => Rank::Agent,
+        (_, CI) => Rank::Ci,
+        _ => Rank::Person,
+    }
+}
+
+/// The order that waits for this app: its id, its kind, and whose it is.
+fn waiting(conn: &Connection, app: i64) -> rusqlite::Result<Option<(i64, String, Rank)>> {
+    conn.prepare_cached("SELECT id, kind, agent, by FROM deploys WHERE app_id = ? AND status = 'queued'")?
+        .query_row([app], |r| Ok((r.get(0)?, r.get(1)?, rank(r.get(2)?, &r.get::<_, String>(3)?))))
+        .optional()
+}
+
+/// Drops what a connection asked for and what still waits. Returns the apps, for `publish` after the commit.
+pub fn drop_orders(conn: &Connection, connection: i64, now: i64) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare_cached(
+        "UPDATE deploys SET status = 'superseded', message = 'The connection that asked for it ended.', finished_at = ?, spec = NULL
+         WHERE connection_id = ? AND agent AND status = 'queued' RETURNING app_id",
+    )?
+    .query_map([now, connection], |r| r.get(0))?
+    .collect()
+}
+
+/// Puts a job into the queue, where it takes the place of the one that waits. Every order comes through here.
+fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, asker: &Asker, stored: Option<&Stored>) -> Result<i64, ApiError> {
     need_deployer(conn, row.server_id)?;
     let removing = "SELECT 1 FROM deploys WHERE app_id = ? AND kind = 'remove' AND status IN ('queued', 'running')";
     if conn.prepare_cached(removing)?.exists([row.id])? {
         return Err(ApiError::conflict("being_removed", "This app is being removed."));
+    }
+    // A person who waits for a stop must not get a deploy of an agent in its place.
+    if asker.rank() == Rank::Agent && waiting(conn, row.id)?.is_some_and(|(.., of)| of == Rank::Person) {
+        let message = "A person asked for something else on this app, and it still waits. Look at list_deploys, and try again after it or ask your user.";
+        return Err(ApiError::conflict("a_person_waits", message));
     }
     let now = app.now();
     conn.execute(
@@ -537,8 +598,8 @@ fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, by: &
         [now, row.id],
     )?;
     let id = conn
-        .prepare_cached("INSERT INTO deploys (app_id, kind, tag, by, created_at) VALUES (?, ?, ?, ?, ?)")?
-        .insert(params![row.id, kind, tag, by, now])?;
+        .prepare_cached("INSERT INTO deploys (app_id, kind, tag, by, agent, connection_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")?
+        .insert(params![row.id, kind, tag, asker.by, asker.connection.is_some(), asker.connection, now])?;
     if let Some(stored) = stored {
         store(app, conn, id, stored)?;
     }
@@ -644,7 +705,8 @@ pub fn hidden(app: &App, conn: &Connection, id: i64) -> Result<Hidden, ApiError>
 
 /// Asks for a deploy and returns it, and whether it is a new one. The tag becomes the one the app wants.
 /// With `again` the same deploy is not started twice: CI may ask again when its first answer got lost.
-pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag: &str, by: &str, again: bool) -> Result<(i64, bool), ApiError> {
+/// One that waits then belongs to the highest of those who asked for it, so that nobody below can replace or drop it.
+pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag: &str, asker: &Asker, again: bool) -> Result<(i64, bool), ApiError> {
     check_tag(tag)?;
     let new = build(row, loaded, tag)?;
     if again {
@@ -652,13 +714,22 @@ pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag:
             .prepare_cached("SELECT id FROM deploys WHERE app_id = ? AND kind = 'deploy' AND tag = ? AND status IN ('queued', 'running') ORDER BY id DESC")?
             .query_map(params![row.id, tag], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
+        let next = waiting(conn, row.id)?.map(|(id, _, of)| (id, of < asker.rank()));
         for id in open {
-            if stored(app, conn, id)?.is_some_and(|old| old.spec == new.spec) {
-                return Ok((id, false));
+            let same = stored(app, conn, id)?.is_some_and(|old| old.spec == new.spec);
+            match next {
+                Some((next, true)) if same && next == id => {
+                    conn.execute("UPDATE deploys SET by = ?, agent = ?, connection_id = ? WHERE id = ?", params![asker.by, asker.connection.is_some(), asker.connection, id])?;
+                    return Ok((id, true));
+                }
+                // The same one runs, but something of a lower rank would undo it right after.
+                Some((_, true)) if same => break,
+                _ if same => return Ok((id, false)),
+                _ => {}
             }
         }
     }
-    let id = enqueue(app, conn, row, "deploy", tag, by, Some(&new))?;
+    let id = enqueue(app, conn, row, "deploy", tag, asker, Some(&new))?;
     conn.execute("UPDATE deploy_apps SET tag = ? WHERE id = ?", params![tag, row.id])?;
     if let Some(row) = by_id(conn, row.id)? {
         projects::refresh_app(app, conn, &row, loaded)?;
@@ -667,7 +738,7 @@ pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag:
 }
 
 /// The app's own config stays as it is, so the page shows that the next deploy changes more than the tag.
-pub fn ask_rollback(app: &App, conn: &Connection, row: &Row, to: &str, by: &str) -> Result<i64, ApiError> {
+pub fn ask_rollback(app: &App, conn: &Connection, row: &Row, to: &str, asker: &Asker) -> Result<i64, ApiError> {
     let id: i64 = to.parse().unwrap_or_default();
     let cannot = || ApiError::conflict("cannot_roll_back", "This deploy cannot be brought back. Choose one that worked and is still kept.");
     let old = deploy(conn, row.id, id)?.filter(|d| d.can_roll_back).ok_or_else(cannot)?;
@@ -679,21 +750,22 @@ pub fn ask_rollback(app: &App, conn: &Connection, row: &Row, to: &str, by: &str)
         }
     }
     stored.spec.digest = old.digest;
-    enqueue(app, conn, row, "rollback", &old.tag, by, Some(&stored))
+    enqueue(app, conn, row, "rollback", &old.tag, asker, Some(&stored))
 }
 
-pub fn ask_action(app: &App, conn: &Connection, row: &Row, kind: &str, by: &str) -> Result<i64, ApiError> {
+pub fn ask_action(app: &App, conn: &Connection, row: &Row, kind: &str, asker: &Asker) -> Result<i64, ApiError> {
     let tag = row.current_id.map(|id| deploy(conn, row.id, id)).transpose()?.flatten().map(|d| d.tag);
-    let waiting = "SELECT 1 FROM deploys WHERE app_id = ? AND status = 'queued' AND kind IN ('deploy', 'rollback')";
     if kind != "remove" {
         if tag.is_none() {
             return Err(ApiError::conflict("not_deployed", "This app was never deployed."));
         }
-        if conn.prepare_cached(waiting)?.exists([row.id])? {
+        // That of an agent gives way to a person, or an agent could keep people from stopping an app.
+        let stays = |of: Rank| of != Rank::Agent || asker.rank() == Rank::Agent;
+        if waiting(conn, row.id)?.is_some_and(|(_, waits, of)| ["deploy", "rollback"].contains(&waits.as_str()) && stays(of)) {
             return Err(ApiError::conflict("deploy_waiting", "A deploy is waiting and will start this app anew. Try again after it."));
         }
     }
-    enqueue(app, conn, row, kind, &tag.unwrap_or_default(), by, None)
+    enqueue(app, conn, row, kind, &tag.unwrap_or_default(), asker, None)
 }
 
 // ---- the queue
@@ -994,7 +1066,7 @@ pub fn tell(conn: &Connection, server: i64, app: Option<&str>, by: &str, what: &
     let name: String = conn.query_row("SELECT name FROM servers WHERE id = ?", [server], |r| r.get(0))?;
     let place = app.map_or(name.clone(), |app| format!("{name}, {app}"));
     let message = clip(format!("{place}: {what} (by {by})"));
-    notify::queue(conn, &json!({ "event": "deploy", "kind": kind, "server": name, "subject": app, "message": message, "at": now }), now)?;
+    notify::queue(conn, &json!({ "event": "deploy", "kind": kind, "server": name, "subject": app, "message": message, "at": now }), Some(&format!("{by}/{}", app.unwrap_or_default())), now)?;
     Ok(())
 }
 

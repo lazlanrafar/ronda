@@ -475,7 +475,7 @@ pub fn apply(app: &App, user: User, id: &str, apps: Option<&[String]>) -> Result
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let project = find(&tx, user, id)?;
-    let by = deploy::actor(&tx, user)?;
+    let asker = deploy::Asker::of(&tx, user)?;
     let mut jobs = Vec::new();
     let rows = chosen(&tx, &project, apps)?;
     let loaded = load(app, &tx, project.id)?;
@@ -486,9 +486,9 @@ pub fn apply(app: &App, user: User, id: &str, apps: Option<&[String]>) -> Result
         };
         let tag = row.tag.as_deref().ok_or_else(|| named(ApiError::conflict("no_tag", "Choose the tag of the image to deploy first.")))?;
         // Pressing the button again must not start again what already runs.
-        let (job, new) = deploy::ask_deploy(app, &tx, row, &loaded, tag, &by, true).map_err(named)?;
+        let (job, new) = deploy::ask_deploy(app, &tx, row, &loaded, tag, &asker, true).map_err(named)?;
         if new {
-            deploy::note(&tx, row.server_id, Some(&row.title()), &by, &format!("deploy of {tag} asked"), app.now())?;
+            deploy::note(&tx, row.server_id, Some(&row.title()), &asker.by, &format!("deploy of {tag} asked"), app.now())?;
         }
         connections::trust(&tx, row.id)?;
         jobs.push((row.id, job));

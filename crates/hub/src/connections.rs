@@ -20,6 +20,8 @@ const MAX_PER_USER: i64 = 20;
 /// Deploys, rollbacks and restarts of one connection.
 const STARTS_AN_HOUR: usize = 10;
 const MAX_FAILURES: i64 = 3;
+/// About the connections of one user.
+const MESSAGES_AN_HOUR: usize = 10;
 const CALLS_A_MINUTE: u32 = 120;
 const CALLS_AT_ONCE: u32 = 4;
 
@@ -202,10 +204,25 @@ pub struct Shown {
     token: String,
 }
 
+const QUOTES: [char; 9] = ['"', '\u{201c}', '\u{201d}', '\u{201e}', '\u{201f}', '\u{ab}', '\u{bb}', '\u{2033}', '\u{ff02}'];
+
+/// Names go into the history and into messages, where they must not pass for something else.
+pub fn odd_name(name: &str) -> bool {
+    proposals::misleads(name) || name.contains("://")
+}
+
+/// Foreign text inside a sentence. Nothing in it can end the quote.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace(QUOTES, "'"))
+}
+
 impl NewConnection {
     /// Checks what needs no database. Reading is always on.
     pub fn clean(mut self) -> Result<Self, ApiError> {
         self.name = clean_name(&self.name)?;
+        if odd_name(&self.name) || self.name.contains(QUOTES) {
+            return Err(ApiError::bad("invalid_name", "Use a name of visible characters, without quotes and links."));
+        }
         if !(1..=365).contains(&self.days) {
             return Err(ApiError::bad("invalid_days", "Use 1 to 365 days."));
         }
@@ -247,7 +264,7 @@ pub fn add(conn: &Db, user: User, new: &NewConnection, token: &str, client: Opti
     }
     let rights = monitor::to_json(&new.rights)?.replace(['[', ']', '"'], "").replace(',', ", ");
     let servers = if new.servers.is_none() { "all servers that this user sees".into() } else { names.join(", ") };
-    let client = client.map_or(String::new(), |client| format!(", made in the browser by {client}"));
+    let client = client.map_or(String::new(), |client| format!(", made in the browser by {}", quoted(client)));
     let what = format!("new connection \"{}\" for {} days: {rights} on {servers}{client}", new.name, new.days);
     let by = deploy::actor(conn, user)?;
     tell(conn, id, &by, &what, "new", now)?;
@@ -255,26 +272,53 @@ pub fn add(conn: &Db, user: User, new: &NewConnection, token: &str, client: Opti
 }
 
 /// Ends a connection and says why. Its open proposals go too: `proposals::settle` ends them after the commit.
-pub fn end(conn: &Db, id: i64, by: &str, why: &str, now: i64) -> rusqlite::Result<()> {
+/// So do its orders that wait. Returns their apps for `ended`.
+pub fn end(conn: &Db, id: i64, by: &str, why: &str, now: i64) -> rusqlite::Result<Vec<i64>> {
     let known = "SELECT c.name, u.username, coalesce(c.refresh_ends, c.expires_at) > ? FROM connections c JOIN users u ON u.id = c.user_id WHERE c.id = ?";
     let (name, user, running): (String, String, bool) = conn.query_row(known, [now, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     if running {
         tell(conn, id, by, &format!("connection \"{name}\" of {user} ended: {why}"), "ended", now)?;
     }
     conn.execute("UPDATE proposals SET user_id = NULL WHERE connection_id = ? AND status = 'open'", [id])?;
-    conn.execute("DELETE FROM connections WHERE id = ?", [id]).map(drop)
+    let apps = deploy::drop_orders(conn, id, now)?;
+    conn.execute("DELETE FROM connections WHERE id = ?", [id])?;
+    Ok(apps)
+}
+
+/// Like `end`, when the program did it. The owner answers for it, and `client` is only what it calls itself.
+pub fn end_by_program(conn: &Db, id: i64, client: &str, now: i64) -> rusqlite::Result<Vec<i64>> {
+    let owner: String = conn.query_row("SELECT username FROM users WHERE id = (SELECT user_id FROM connections WHERE id = ?)", [id], |r| r.get(0))?;
+    end(conn, id, &owner, &format!("the program {} ended it itself", quoted(client)), now)
+}
+
+fn all_of(conn: &Db, user: i64) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare("SELECT id FROM connections WHERE user_id = ?")?.query_map([user], |r| r.get(0))?.collect()
+}
+
+/// For somebody who is no longer an admin: the connections stay, and can only read.
+pub fn demote(conn: &Db, user: i64, now: i64) -> rusqlite::Result<Vec<i64>> {
+    let mut apps = Vec::new();
+    for id in all_of(conn, user)? {
+        apps.extend(deploy::drop_orders(conn, id, now)?);
+    }
+    Ok(apps)
 }
 
 /// Ends all that one user has, and the proposals of earlier ones.
-pub fn end_all(conn: &Db, user: i64, by: &str, why: &str, now: i64) -> rusqlite::Result<()> {
-    let all: Vec<i64> = conn.prepare("SELECT id FROM connections WHERE user_id = ?")?.query_map([user], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    all.into_iter().try_for_each(|id| end(conn, id, by, why, now))?;
-    conn.execute("UPDATE proposals SET user_id = NULL WHERE user_id = ? AND status = 'open'", [user]).map(drop)
+pub fn end_all(conn: &Db, user: i64, by: &str, why: &str, now: i64) -> rusqlite::Result<Vec<i64>> {
+    let mut apps = Vec::new();
+    for id in all_of(conn, user)? {
+        apps.extend(end(conn, id, by, why, now)?);
+    }
+    conn.execute("UPDATE proposals SET user_id = NULL WHERE user_id = ? AND status = 'open'", [user])?;
+    Ok(apps)
 }
 
-/// For requests that are held: call it after the commit that ended a connection.
-pub fn ended(app: &App, conn: &Db) -> Result<(), ApiError> {
+/// For browsers and requests that are held: call it after the commit, with the apps that lost an order.
+pub fn ended(app: &App, conn: &Db, apps: &[i64]) -> Result<(), ApiError> {
     app.access_changed();
+    apps.iter().try_for_each(|id| deploy::publish(app, conn, *id))?;
+    app.deployed.send_replace(());
     proposals::settle(app, conn)
 }
 
@@ -284,8 +328,19 @@ pub fn tell(conn: &Db, id: i64, by: &str, what: &str, kind: &str, now: i64) -> r
     for server in servers.query_map([-id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()? {
         deploy::note(conn, server, None, by, what, now)?;
     }
-    let message = clip(format!("AI agents: {what} (by {by})"));
-    notify::queue(conn, &json!({ "event": "connection", "kind": kind, "server": null, "subject": null, "message": message, "at": now }), now).map(drop)
+    // Also a viewer can make and end them in a loop.
+    let (user, mut told): (i64, Vec<i64>) =
+        conn.query_row("SELECT id, told FROM users WHERE id = (SELECT user_id FROM connections WHERE id = ?)", [id], |r| Ok((r.get(0)?, deploy::parsed(r, 1)?)))?;
+    told.retain(|at| (now - 3600..=now).contains(at));
+    if told.len() >= MESSAGES_AN_HOUR {
+        return Ok(());
+    }
+    told.push(now);
+    let more = if told.len() == MESSAGES_AN_HOUR { " More of this hour is only in the history." } else { "" };
+    // The owner stands first, where no text of a program can come before it.
+    let message = clip(format!("AI agents: {by}: {what}")) + more;
+    conn.execute("UPDATE users SET told = ? WHERE id = ?", params![json!(told).to_string(), user])?;
+    notify::queue(conn, &json!({ "event": "connection", "kind": kind, "server": null, "subject": null, "message": message, "at": now }), Some(by), now).map(drop)
 }
 
 pub async fn create(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<NewConnection>) -> Result<Json<Shown>, ApiError> {
@@ -312,9 +367,9 @@ pub async fn delete(State(app): State<Shared>, Extension(user): Extension<User>,
         if !tx.prepare_cached("SELECT 1 FROM connections WHERE id = ? AND (? OR user_id = ?)")?.exists(params![id, user.admin, user.id])? {
             return Err(ApiError::not_found("This connection does not exist. It may have been ended."));
         }
-        end(&tx, id, &deploy::actor(&tx, user)?, "somebody ended it on the page AI agents", app.now())?;
+        let apps = end(&tx, id, &deploy::actor(&tx, user)?, "somebody ended it on the page AI agents", app.now())?;
         tx.commit()?;
-        ended(app, &conn)?;
+        ended(app, &conn, &apps)?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await

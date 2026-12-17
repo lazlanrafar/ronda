@@ -4,7 +4,7 @@ use crate::{
     api::{with_body, ApiError, Body},
     auth::{self, User},
     connections::{self, NewConnection, Right},
-    db, deploy, monitor, proposals, App, Shared,
+    db, deploy, monitor, App, Shared,
 };
 use axum::{
     extract::{Query, Request, State},
@@ -121,8 +121,8 @@ fn place(uri: &str) -> Option<Place> {
 
 impl Client {
     fn check(&self) -> Result<(), (&'static str, &'static str)> {
-        if self.name.is_empty() || self.name.chars().count() > 100 || self.name.contains(char::is_control) || proposals::misleads(&self.name) {
-            return Err(("invalid_client_metadata", "Use a client_name of 1 to 100 visible characters."));
+        if self.name.is_empty() || self.name.chars().count() > 100 || self.name.contains(char::is_control) || connections::odd_name(&self.name) {
+            return Err(("invalid_client_metadata", "Use a client_name of 1 to 100 visible characters, without a link."));
         }
         if !(1..=5).contains(&self.redirect_uris.len()) {
             return Err(("invalid_redirect_uri", "Send 1 to 5 redirect_uris."));
@@ -348,7 +348,7 @@ fn failed(e: ApiError) -> Refused {
     if e.status == StatusCode::INTERNAL_SERVER_ERROR { ("server_error", e.message) } else { ("invalid_grant", e.message) }
 }
 
-/// Requests of this minute by address. Only against load: nobody guesses 256 bits.
+/// Requests of this minute by address that named nothing known. Only against load: nobody guesses 256 bits.
 #[derive(Default)]
 pub struct Requests {
     minute: i64,
@@ -377,27 +377,35 @@ pub async fn token(State(app): State<Shared>, req: Request) -> Response {
     if let Err(e) = hub(&app) {
         return e.into_response();
     }
-    if !crate::lock(&app.token_requests).take(auth::caller_ip(req.headers(), req.extensions()), app.now()) {
-        let mut res = refuse(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable", "More than 30 requests in one minute. Wait a minute.");
-        res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-        return res;
-    }
+    let from = auth::caller_ip(req.headers(), req.extensions());
     let form = form(req).await;
-    let done = app.blocking(move |app| Ok(answer(app, form))).await.unwrap_or_else(|e| Err(failed(e)));
+    let done = app.blocking(move |app| Ok(answer(app, from, form))).await.unwrap_or_else(|e| Err(failed(e)));
     match done {
         Ok(tokens) => ([(header::CACHE_CONTROL, "no-store")], Json(tokens)).into_response(),
+        Err(("temporarily_unavailable", why)) => {
+            let mut res = refuse(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable", &why);
+            res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+            res
+        }
         Err((error, why)) => refuse(if error == "server_error" { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::BAD_REQUEST }, error, &why),
     }
 }
 
-fn answer(app: &App, form: Option<Vec<(String, String)>>) -> Result<Value, Refused> {
+fn answer(app: &App, from: IpAddr, form: Option<Vec<(String, String)>>) -> Result<Value, Refused> {
     let invalid = |why: &str| ("invalid_request", why.to_owned());
-    let form = form.ok_or_else(|| invalid("Send a form (application/x-www-form-urlencoded) of at most 16 KB."))?;
-    // Before anything else is looked at: a code is gone after the first try, right or wrong.
-    let code = {
-        let mut codes = crate::lock(&app.codes);
-        form.iter().filter(|(name, _)| name == "code").filter_map(|(_, code)| codes.remove(&auth::sha256(code))).next()
+    let all = |name: &'static str| form.iter().flatten().filter(move |field| field.0 == name).map(|field| field.1.as_str());
+    // Before anything else is looked at: every code is gone after the first try, right or wrong.
+    let mut codes: Vec<Code> = {
+        let mut known = crate::lock(&app.codes);
+        all("code").filter(|code| code.len() == 64).filter_map(|code| known.remove(&auth::sha256(code))).collect()
     };
+    // Only strangers are counted: many people can share an address, and junk from one of them must not stop the others.
+    let known = !codes.is_empty() || all("refresh_token").next().is_some_and(|token| known_family(app, token));
+    if !known && !crate::lock(&app.token_requests).take(from, app.now()) {
+        return Err(("temporarily_unavailable", "More than 30 requests in one minute. Wait a minute.".into()));
+    }
+    let code = codes.pop();
+    let form = form.ok_or_else(|| invalid("Send a form (application/x-www-form-urlencoded) of at most 16 KB."))?;
     let form = once(form).ok_or_else(|| invalid("A field is there twice."))?;
     let field = |name: &str| form.get(name).map(String::as_str).unwrap_or_default();
     if !for_us(hub(app).map_err(failed)?, &form) {
@@ -442,6 +450,12 @@ fn family(token: &str) -> Option<&str> {
     Some(&hex[..32])
 }
 
+/// Whether a refresh token, also an old one, belongs to a connection.
+fn known_family(app: &App, token: &str) -> bool {
+    let look = |family: &str| app.conn().prepare_cached("SELECT 1 FROM connections WHERE refresh_family = ?")?.exists([auth::sha256(family)]);
+    family(token).is_some_and(|family| look(family).unwrap_or(false))
+}
+
 /// Replaces both tokens of a connection.
 fn issue(conn: &Db, id: i64, client_id: &str, family: &str, now: i64) -> Result<Value, ApiError> {
     let (access, refresh) = (format!("tma_{}", auth::random_hex(32)), format!("tmf_{family}{}", auth::random_hex(32)));
@@ -475,18 +489,18 @@ fn refresh(app: &App, token: &str, client_id: &str) -> Result<Value, Refused> {
     let done = if !newest {
         // One of two holders stole it, and nobody can tell which one asks.
         let why = "an old token of it came back, so somebody may have stolen it. Connect again only if you know why";
-        connections::end(&tx, id, "Temuku", why, now).map_err(ApiError::from).map(|()| None)
+        connections::end(&tx, id, "Temuku", why, now).map_err(ApiError::from).map(Err)
     } else if !same_client {
         return Err(grant("This refresh token belongs to another client_id."));
     } else {
-        issue(&tx, id, client_id, family, now).map(Some)
+        issue(&tx, id, client_id, family, now).map(Ok)
     };
     let tokens = done.map_err(failed)?;
     tx.commit().map_err(|e| failed(e.into()))?;
-    if tokens.is_none() {
-        connections::ended(app, &conn).map_err(failed)?;
-    }
-    tokens.ok_or_else(|| grant("This refresh token was used before, so the connection was ended. Connect again."))
+    tokens.or_else(|apps| {
+        connections::ended(app, &conn, &apps).map_err(failed)?;
+        Err(grant("This refresh token was used before, so the connection was ended. Connect again."))
+    })
 }
 
 /// Says the same whether the token was known or not.
@@ -503,9 +517,9 @@ pub async fn revoke(State(app): State<Shared>, req: Request) -> Result<Response,
         let tx = conn.transaction()?;
         let known = format!("SELECT id, client FROM connections WHERE {column} = ?");
         let Some((id, client)) = tx.query_row(&known, [auth::sha256(secret)], |r| Ok((r.get(0)?, r.get::<_, String>(1)?))).optional()? else { return Ok(()) };
-        connections::end(&tx, id, &client, "the program ended it itself", app.now())?;
+        let apps = connections::end_by_program(&tx, id, &client, app.now())?;
         tx.commit()?;
-        connections::ended(app, &conn)
+        connections::ended(app, &conn, &apps)
     })
     .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(json!({}))).into_response())

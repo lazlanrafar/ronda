@@ -590,10 +590,10 @@ pub async fn accept_link(State(app): State<Shared>, Body(body): Body<Accept>) ->
                 let email = users::clean_email(body.email.as_deref())?;
                 tx.execute("UPDATE users SET username = ?, email = ? WHERE id = ?", params![username, email, account.id]).map_err(users::constraint)?;
             }
-            set_password(&tx, account.id, &hash, app.now())?;
+            let apps = set_password(&tx, account.id, &hash, app.now())?;
             let token = new_session(&tx, account.id, &hash)?.ok_or_else(bad_link)?;
             tx.commit()?;
-            connections::ended(app, &conn)?;
+            connections::ended(app, &conn, &apps)?;
             Ok((token, hash))
         })
         .await?;
@@ -606,8 +606,8 @@ pub fn void_links(conn: &Connection) -> rusqlite::Result<usize> {
 }
 
 /// For someone who lost the old password, and maybe the phone too: turns two-factor login off and ends
-/// every session and every connection, because whoever took the account over may have made some.
-fn set_password(conn: &Connection, user: i64, hash: &str, now: i64) -> rusqlite::Result<()> {
+/// every session and every connection, because whoever took the account over may have made some. Returns the apps for `ended`.
+fn set_password(conn: &Connection, user: i64, hash: &str, now: i64) -> rusqlite::Result<Vec<i64>> {
     if conn.query_row("SELECT admin AND password_hash IS NOT NULL FROM users WHERE id = ?", [user], |r| r.get(0))? {
         void_links(conn)?;
     }

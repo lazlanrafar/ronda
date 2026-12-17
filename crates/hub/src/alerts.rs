@@ -221,7 +221,7 @@ fn tell(conn: &Connection, group: &[Due], now: i64) -> Result<(), ApiError> {
         "message": message,
         "at": first.resolved_at.unwrap_or(first.opened_at),
     });
-    let state = if notify::queue(conn, &event, now)? > 0 { SENT } else { SKIPPED };
+    let state = if notify::queue(conn, &event, None, now)? > 0 { SENT } else { SKIPPED };
     for d in group {
         if opened {
             conn.prepare_cached("UPDATE alerts SET open_state = ?, message = ? WHERE id = ?")?.execute(params![state, message, d.id])?;

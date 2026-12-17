@@ -393,6 +393,13 @@ CREATE UNIQUE INDEX connections_refresh ON connections (refresh_family);
 -- Who stands behind a proposal, also after its connection expired and is gone. Empty when somebody ended the connection.
 ALTER TABLE proposals ADD COLUMN user_id INTEGER;
 UPDATE proposals SET user_id = (SELECT user_id FROM connections c WHERE c.id = connection_id);
+","
+-- The connection of an agent that asked for it, so that what still waits ends with it.
+ALTER TABLE deploys ADD COLUMN connection_id INTEGER;
+-- Who caused a message that is not an alert. Empty for alerts, which go first.
+ALTER TABLE outbox ADD COLUMN who TEXT;
+-- When this user's connections sent a message within the last hour.
+ALTER TABLE users ADD COLUMN told TEXT NOT NULL DEFAULT '[]';
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

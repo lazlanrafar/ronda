@@ -1200,8 +1200,6 @@ async fn an_agent_never_takes_the_place_of_a_person() {
     assert_eq!(ci(&hub, "POST", "/api/ci/deploy", &ci_token, json!({ "tag": "v4" })).await.status(), 202);
     tool(&hub, &token, "deploy_app", orders[0].1.clone()).await;
 
-    assert_eq!(hub.call("POST", &format!("/api/deploy/apps/{app}/action"), json!({ "action": "stop" })).await.status(), 409, "a stop does not jump the queue");
-    hub.app.conn().execute("UPDATE deploys SET status = 'superseded' WHERE status = 'queued'", []).unwrap();
     assert_eq!(hub.call("POST", &format!("/api/deploy/apps/{app}/action"), json!({ "action": "stop" })).await.status(), 202);
     let used = count(&hub, "SELECT json_array_length(starts) FROM connections");
     for (name, args) in orders.clone() {
@@ -1306,5 +1304,258 @@ async fn the_end_of_a_connection_is_told() {
     let lines = ["connection \"theirs\" of second ended: its user was deleted", "connection \"mine\" of admin ended: somebody ended it on the page AI agents"];
     assert_eq!(history(&hub, &server).await[..2], lines.map(|line| format!("admin: {line}")));
     assert!(!format!("{:?}", history(&hub, &other).await).contains("\"mine\" of admin ended"), "it was never for this server");
-    assert_eq!(hub.messages(), [lines[1], lines[0]].map(|line| format!("AI agents: {line} (by admin)")));
+    assert_eq!(hub.messages(), [lines[1], lines[0]].map(|line| format!("AI agents: admin: {line}")));
+}
+
+/// Takes every message of the webhook. Returns what came, in order.
+fn webhook(hub: &Hub) -> Arc<std::sync::Mutex<Vec<Value>>> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    hub.app.conn().execute("UPDATE settings SET webhook_url = ?", [format!("http://{}/", listener.local_addr().unwrap())]).unwrap();
+    let seen: Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+    let all = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut text = String::new();
+            let body = loop {
+                let mut buf = [0; 4096];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+                text += &String::from_utf8_lossy(&buf[..n]);
+                let Some((_, body)) = text.split_once("\r\n\r\n") else { continue };
+                if let Ok(body) = serde_json::from_str(body) {
+                    break body;
+                }
+            };
+            all.lock().unwrap().push(body);
+            std::io::Write::write_all(&mut stream, b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
+        }
+    });
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alerts_never_wait_behind_other_messages() {
+    let hub = Hub::ready().await;
+    let seen = webhook(&hub);
+    let (_, viewer) = hub.join("viewer", "viewer", &[], &[]).await;
+    for _ in 0..40 {
+        let (id, _) = connection(&viewer, "loop", &[], Value::Null).await;
+        assert_eq!(viewer.call("DELETE", &format!("/api/connections/{id}"), Value::Null).await.status(), 204);
+    }
+    let waiting = || count(&hub, "SELECT count(*) FROM outbox");
+    assert_eq!(waiting(), 10, "ten an hour for each user");
+    // Those of somebody else still come, and the last one says that there were more.
+    connection(&hub, "mine", &[], Value::Null).await;
+    let (_, agent) = hub.enroll().await;
+    let t0 = now();
+    for minute in 0..2 {
+        hub.at(t0 + minute * 60, &agent, &sample(1.0, 1, 90)).await;
+    }
+    let drain = |t: i64| tokio::task::block_in_place(|| crate::notify::drain_outbox(&hub.app, "webhook", t).unwrap());
+    drain(t0 + 60);
+    let kinds: Vec<Value> = seen.lock().unwrap().iter().map(|e| e["event"].clone()).collect();
+    assert_eq!(kinds, ["opened", "connection"], "the alert first, and not all others at once: a full chat refuses alerts too");
+    while waiting() > 0 {
+        drain(t0 + 60);
+    }
+    let all = seen.lock().unwrap().clone();
+    assert!(all[10]["message"].as_str().unwrap().ends_with("More of this hour is only in the history."), "{}", all[10]);
+    assert!(all[11]["message"].as_str().unwrap().contains("\"mine\""), "{}", all[11]);
+    // An hour later there is room again.
+    hub.clock(now() + 3700);
+    connection(&viewer, "later", &[], Value::Null).await;
+    assert_eq!(waiting(), 1);
+}
+
+/// CI with a token can ask ten times a minute, for as long as it likes.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_source_can_fill_the_queue_of_messages() {
+    let hub = Hub::ready().await;
+    let (server, _) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    hub.telegram();
+    for n in 0..80 {
+        crate::deploy::tell(&hub.app.conn(), server.parse().unwrap(), Some("p/shop"), "GitHub Actions", &format!("v{n} is deployed"), "succeeded", 5).unwrap();
+    }
+    assert_eq!(hub.messages().len(), 50);
+    set_env(&hub, &app, json!({ "A": "1" })).await;
+    assert!(hub.messages()[50].contains("env changed"));
+}
+
+/// Deploys v1 and then lets v2 of a person run, so that every later order waits.
+async fn busy(hub: &Hub, ws: &mut Agent, app: &str) -> (String, String) {
+    let (good, _) = deployed(hub, ws, app, "v0").await;
+    deployed(hub, ws, app, "v1").await;
+    let running = ask(hub, app, json!({ "tag": "v2" })).await;
+    hear(ws);
+    (good, running)
+}
+
+async fn latest(hub: &Hub, app: &str) -> (String, String, String) {
+    let latest = hub.json("GET", &format!("/api/deploy/apps/{app}"), Value::Null).await["latest"].clone();
+    let text = |key: &str| latest[key].as_str().unwrap().to_owned();
+    (format!("{} {}", text("kind"), text("tag")), text("status"), text("by"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_goes_before_a_waiting_agent() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, deployer) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let mut ws = connect(addr, &deployer);
+    let (good, running) = busy(&hub, &mut ws, &app).await;
+    let (_, token) = connection(&hub, "agent", ALL, Value::Null).await;
+    let (path, agent) = (format!("/api/deploy/apps/{app}"), json!({ "app": app, "tag": "v9" }));
+    for (to, body, shown) in [
+        ("action", json!({ "action": "stop" }), "stop v1"),
+        ("action", json!({ "action": "restart" }), "restart v1"),
+        ("action", json!({ "action": "start" }), "start v1"),
+        ("deploys", json!({ "tag": "v3" }), "deploy v3"),
+        ("deploys", json!({ "rollback_to": good }), "rollback v0"),
+        ("", json!({ "name": "shop" }), "remove v1"),
+    ] {
+        hub.app.conn().execute("UPDATE deploys SET status = 'superseded' WHERE status = 'queued'", []).unwrap();
+        tool(&hub, &token, "deploy_app", agent.clone()).await;
+        if to.is_empty() {
+            // It answers when the app is gone, which is not what this is about.
+            assert!(tokio::time::timeout(Duration::from_secs(1), hub.call("DELETE", &path, body)).await.is_err());
+        } else {
+            assert_eq!(hub.call("POST", &format!("{path}/{to}"), body).await.status(), 202, "{shown}");
+        }
+        assert_eq!(latest(&hub, &app).await, (shown.into(), "queued".into(), "admin".into()));
+        assert_eq!(count(&hub, "SELECT count(*) FROM deploys WHERE status = 'queued'"), 1);
+        hub.app.conn().execute("UPDATE connections SET starts = '[]'", []).unwrap();
+    }
+    // That of a person still stands in the way of a stop, as before.
+    hub.app.conn().execute("UPDATE deploys SET status = 'superseded' WHERE status = 'queued'", []).unwrap();
+    ask(&hub, &app, json!({ "tag": "v4" })).await;
+    assert_eq!(code(hub.call("POST", &format!("{path}/action"), json!({ "action": "stop" })).await).await, "deploy_waiting");
+    say(&mut ws, done(&running, true));
+    assert_eq!(hear(&mut ws)["action"]["tag"], "v4");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_a_connection_drops_what_it_waits_for() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, deployer) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let mut ws = connect(addr, &deployer);
+    let (_, running) = busy(&hub, &mut ws, &app).await;
+    let order = async |token: &str| tool(&hub, token, "deploy_app", json!({ "app": app, "tag": "v9" })).await["deploy"].as_str().unwrap().to_owned();
+    let dropped = async |job: &str, how: &str| {
+        let shown = hub.json("GET", &format!("/api/deploy/apps/{app}/deploys"), Value::Null).await;
+        let found = shown.as_array().unwrap().iter().find(|d| d["id"] == job).unwrap().clone();
+        assert_eq!((&found["status"], &found["message"]), (&json!("superseded"), &json!("The connection that asked for it ended.")), "{how}");
+        assert!(found["finished_at"].is_i64());
+    };
+
+    let (id, token) = connection(&hub, "a", ALL, Value::Null).await;
+    let (_, other) = connection(&hub, "b", ALL, Value::Null).await;
+    let job = order(&token).await;
+    let waiting = aside(&hub, &other, "get_deploy", json!({ "deploy": job, "wait": 50 }));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut events = hub.app.events.subscribe();
+    assert_eq!(hub.call("DELETE", &format!("/api/connections/{id}"), Value::Null).await.status(), 204);
+    dropped(&job, "ended by its owner").await;
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| !matches!(e, live::Event::Proposal { .. })), "browsers hear of it");
+    let (text, _) = tokio::time::timeout(Duration::from_secs(10), waiting).await.unwrap().unwrap();
+    assert!(text.contains("superseded"), "{text}");
+
+    let client = oauth::client(&hub).await;
+    let (access, first, _) = oauth::good(oauth::exchange(&hub, &client, &oauth::code_of(&hub, &client, "c", ALL).await).await).await;
+    let job = order(&access).await;
+    oauth::post_form(&hub, "/oauth/revoke", &[("token", &first)]).await;
+    dropped(&job, "ended by the program").await;
+    let (_, first, _) = oauth::good(oauth::exchange(&hub, &client, &oauth::code_of(&hub, &client, "c", ALL).await).await).await;
+    let (access, ..) = oauth::good(oauth::refresh(&hub, &client, &first).await).await;
+    let job = order(&access).await;
+    oauth::refresh(&hub, &client, &first).await;
+    dropped(&job, "a stolen token").await;
+
+    let (user, second) = hub.join("second", "admin", &[], &[]).await;
+    let (_, token) = connection(&second, "d", ALL, Value::Null).await;
+    let job = order(&token).await;
+    hub.json("PATCH", &format!("/api/users/{user}"), json!({ "role": "viewer" })).await;
+    dropped(&job, "no longer an admin").await;
+    hub.json("PATCH", &format!("/api/users/{user}"), json!({ "role": "admin" })).await;
+    let job = order(&token).await;
+    let link = hub.json("POST", &format!("/api/users/{user}/link"), Value::Null).await;
+    assert_eq!(hub.with("").call("POST", "/api/link/accept", json!({ "token": link_token(&link), "password": PASSWORD })).await.status(), 204);
+    dropped(&job, "a reset").await;
+    let (user, third) = hub.join("third", "admin", &[], &[]).await;
+    let (_, token) = connection(&third, "e", ALL, Value::Null).await;
+    let job = order(&token).await;
+    assert_eq!(hub.call("DELETE", &format!("/api/users/{user}"), Value::Null).await.status(), 204);
+    dropped(&job, "a deleted user").await;
+
+    // Not those of others: one of another connection, and one that a person joined.
+    let (id, _) = connection(&hub, "f", ALL, Value::Null).await;
+    let job = order(&other).await;
+    assert_eq!(hub.call("DELETE", &format!("/api/connections/{id}"), Value::Null).await.status(), 204);
+    assert_eq!(latest(&hub, &app).await.1, "queued");
+    say(&mut ws, done(&running, true));
+    assert_eq!(hear(&mut ws)["job"].to_string(), job);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_belongs_to_the_highest_who_asked_for_it() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, deployer) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let mut ws = connect(addr, &deployer);
+    let (_, running) = busy(&hub, &mut ws, &app).await;
+    let (id, token) = connection(&hub, "agent", ALL, Value::Null).await;
+    let deploy = |tag: &str| json!({ "app": app, "tag": tag });
+    let apply = async || {
+        let res = hub.call("POST", &format!("/api/projects/{}/apply", project_on(&hub, &server).await), json!({ "apps": [app] })).await;
+        assert_eq!(res.status(), 202);
+        read(res).await[0]["id"].as_str().unwrap().to_owned()
+    };
+    let ci_token = token_of(&hub, &app).await;
+    let ci_asks = async |tag: &str| read(ci(&hub, "POST", "/api/ci/deploy", &ci_token, json!({ "tag": tag })).await).await["id"].as_str().unwrap().to_owned();
+    let owner = async || latest(&hub, &app).await.2;
+
+    let job = tool(&hub, &token, "deploy_app", deploy("v5")).await["deploy"].as_str().unwrap().to_owned();
+    assert_eq!((ci_asks("v5").await, owner().await), (job.clone(), "GitHub Actions".into()));
+    assert_eq!((tool(&hub, &token, "deploy_app", deploy("v5")).await["deploy"].as_str().unwrap(), owner().await), (job.as_str(), "GitHub Actions".into()));
+    assert_eq!((apply().await, owner().await), (job.clone(), "admin".into()));
+    assert_eq!((ci_asks("v5").await, owner().await), (job.clone(), "admin".into()));
+    assert_eq!(fails(&hub, &token, "deploy_app", deploy("v9")).await, "a_person_waits");
+    assert_eq!(history(&hub, &server).await[0], "admin: deploy of v5 asked");
+    // It is no longer an order of that connection.
+    assert_eq!(hub.call("DELETE", &format!("/api/connections/{id}"), Value::Null).await.status(), 204);
+    say(&mut ws, done(&running, true));
+    assert_eq!(hear(&mut ws)["job"].to_string(), job);
+    say(&mut ws, done(&job, true));
+    until(&hub, &app, "/latest/status", "succeeded").await;
+
+    // While an order of an agent runs: the same one is joined, unless something of an agent waits that would undo it.
+    let (_, token) = connection(&hub, "agent", ALL, Value::Null).await;
+    let running = tool(&hub, &token, "deploy_app", deploy("v6")).await["deploy"].as_str().unwrap().to_owned();
+    hear(&mut ws);
+    assert_eq!(apply().await, running);
+    tool(&hub, &token, "restart_app", json!({ "app": app })).await;
+    let own = apply().await;
+    assert_ne!(own, running);
+    assert_eq!((latest(&hub, &app).await, count(&hub, "SELECT count(*) FROM deploys WHERE status = 'queued'")), (("deploy v6".into(), "queued".into(), "admin".into()), 1));
+    say(&mut ws, done(&running, false));
+    assert_eq!(hear(&mut ws)["job"].to_string(), own);
+}
+
+#[tokio::test]
+async fn a_proposal_has_the_name_of_now() {
+    let hub = Hub::ready().await;
+    let (server, _) = server(&hub).await;
+    let app = app_on(&hub, &server, "shop").await;
+    let (_, token) = connection(&hub, "agent", ALL, Value::Null).await;
+    let id = propose(&hub, &token, &app, json!({ "settings": { "memory_mb": 64 } })).await["proposal"].as_str().unwrap().to_owned();
+    hub.json("PATCH", &format!("/api/deploy/apps/{app}"), json!({ "name": "store" })).await;
+    let title = async || hub.json("GET", &format!("/api/proposals/{id}"), Value::Null).await["title"].clone();
+    assert_eq!(title().await, "p/store");
+    assert_eq!(tool(&hub, &token, "get_proposal", json!({ "proposal": id })).await["title"], "p/store");
+    hub.app.conn().execute("DELETE FROM services WHERE id = ?", [&app]).unwrap();
+    assert_eq!(title().await, "p/shop", "the name it had then");
 }

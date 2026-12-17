@@ -232,14 +232,17 @@ pub fn propose(app: &App, user: User, args: &Map<String, Value>) -> Result<Value
     }))
 }
 
+/// The name of now, or the one of then when the app is gone.
+const TITLE: &str = "coalesce((SELECT p.name || '/' || s.name FROM services s JOIN projects p ON p.id = s.project_id WHERE s.id = app_id), title)";
+
 /// The tool `get_proposal`. Those of other connections do not exist here.
 pub fn state(app: &App, user: User, id: &str) -> Result<Value, ApiError> {
     let conn = app.conn();
     settle(app, &conn)?;
-    let mut found = conn.prepare_cached(
-        "SELECT title, status, note, app_id, changes FROM proposals
+    let mut found = conn.prepare_cached(&format!(
+        "SELECT {TITLE}, status, note, app_id, changes FROM proposals
          WHERE id = ? AND connection_id = ? AND server_id IN (SELECT server_id FROM visible WHERE user_id = ?)",
-    )?;
+    ))?;
     let found = found.query_row(params![id.parse::<i64>().unwrap_or_default(), user.connection, user.viewer()], |r| {
         let changes: Vec<Asked> = deploy::parsed(r, 4)?;
         let status: String = r.get(1)?;
@@ -339,10 +342,10 @@ impl Proposal {
 fn load(app: &App, conn: &Connection, id: Option<i64>, status: Option<&str>) -> Result<Vec<Proposal>, ApiError> {
     settle(app, conn)?;
     let mut all: Vec<Proposal> = conn
-        .prepare_cached(
-            "SELECT id, status, by, server_id, project_id, app_id, title, reason, new_app, changes, note, created_at, expires_at, decided_at, decided_by, content
+        .prepare_cached(&format!(
+            "SELECT id, status, by, server_id, project_id, app_id, {TITLE}, reason, new_app, changes, note, created_at, expires_at, decided_at, decided_by, content
              FROM proposals WHERE (?1 IS NULL OR id = ?1) AND (?2 IS NULL OR status = ?2) ORDER BY id DESC LIMIT 50",
-        )?
+        ))?
         .query_map(params![id, status], |r| {
             let key: i64 = r.get(0)?;
             Ok(Proposal {

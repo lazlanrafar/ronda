@@ -55,14 +55,20 @@ pub fn webhook_url(app: &App) -> Result<Option<String>, ApiError> {
     Ok(app.conn().query_row("SELECT webhook_url FROM settings WHERE webhook_url <> ''", [], |r| r.get(0)).optional()?)
 }
 
+/// Messages of one source that wait on one channel. What is too much stands in the history only.
+const MAX_WAITING: i64 = 50;
+
 /// Puts a message into the outbox of every channel that is set up, in the caller's transaction. Returns how many that are.
-pub fn queue(conn: &Connection, event: &Value, now: i64) -> rusqlite::Result<usize> {
+/// `who` caused it. An alert has nobody: it goes before all others and is never left out.
+pub fn queue(conn: &Connection, event: &Value, who: Option<&str>, now: i64) -> rusqlite::Result<usize> {
     conn.prepare_cached(
-        "INSERT INTO outbox (channel, event, next_at)
-         SELECT 'telegram', ?1, ?2 FROM settings WHERE telegram_token <> '' AND telegram_chat_id <> ''
-         UNION ALL SELECT 'webhook', ?1, ?2 FROM settings WHERE webhook_url <> ''",
+        "INSERT INTO outbox (channel, event, next_at, who)
+         SELECT channel, ?1, ?2, ?3 FROM (
+           SELECT 'telegram' AS channel FROM settings WHERE telegram_token <> '' AND telegram_chat_id <> ''
+           UNION ALL SELECT 'webhook' FROM settings WHERE webhook_url <> '') c
+         WHERE ?3 IS NULL OR (SELECT count(*) FROM outbox o WHERE o.channel = c.channel AND o.who = ?3) < ?4",
     )?
-    .execute(params![event.to_string(), now])
+    .execute(params![event.to_string(), now, who, MAX_WAITING])
 }
 
 /// The body in the form the receiver knows, told apart by its host.
@@ -95,15 +101,18 @@ pub fn send_webhook(url: &str, event: &Value) -> Result<(), String> {
 
 /// Sends what is due on one channel. Stops at the first failure: the next message would most likely fail too.
 /// A crash between a send and its delete repeats that one message; losing it would be worse.
+/// Alerts first, then one other message: a chat that gets too many refuses the next alert (Telegram: 20 a minute in a group).
 pub fn drain_outbox(app: &App, channel: &str, now: i64) -> Result<(), ApiError> {
-    loop {
-        let due: Option<(i64, String, usize)> = app
+    let mut others = true;
+    while others {
+        let due: Option<(i64, String, usize, bool)> = app
             .conn()
-            .query_row("SELECT id, event, attempts FROM outbox WHERE channel = ? AND next_at <= ? ORDER BY id LIMIT 1", params![channel, now], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as usize))
+            .query_row("SELECT id, event, attempts, who IS NULL FROM outbox WHERE channel = ? AND next_at <= ? ORDER BY who IS NOT NULL, id LIMIT 1", params![channel, now], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as usize, r.get(3)?))
             })
             .optional()?;
-        let Some((id, event, attempts)) = due else { return Ok(()) };
+        let Some((id, event, attempts, alert)) = due else { return Ok(()) };
+        others = alert;
         let event: Value = serde_json::from_str(&event).map_err(|e| ApiError::internal("queued message", e))?;
         let sent = if channel == "webhook" {
             webhook_url(app)?.map(|url| send_webhook(&url, &event))
@@ -133,6 +142,7 @@ pub fn drain_outbox(app: &App, channel: &str, now: i64) -> Result<(), ApiError> 
             }
         }
     }
+    Ok(())
 }
 
 pub fn ping(app: &App) -> Result<(), ApiError> {

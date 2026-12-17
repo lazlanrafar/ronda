@@ -19,7 +19,7 @@ fn at_address(url: &str) -> Hub {
     Hub { app: App::new(config, now()).unwrap(), cookie: String::new() }
 }
 
-async fn post_form(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> Response<Body> {
+pub async fn post_form(hub: &Hub, path: &str, fields: &[(&str, &str)]) -> Response<Body> {
     let body = fields.iter().map(|(k, v)| format!("{k}={}", escaped(v))).collect::<Vec<_>>().join("&");
     let req = Request::post(path).header("content-type", "application/x-www-form-urlencoded").body(body.into()).unwrap();
     hub.send(req).await
@@ -35,7 +35,7 @@ async fn register(hub: &Hub, body: Value) -> (u16, Value) {
     (res.status().as_u16(), read(res).await)
 }
 
-async fn client(hub: &Hub) -> String {
+pub async fn client(hub: &Hub) -> String {
     let (status, made) = register(hub, json!({ "client_name": "Claude", "redirect_uris": [BACK, "http://localhost:3118/cb?a=b"], "grant_types": ["authorization_code"], "token_endpoint_auth_method": "client_secret_post" })).await;
     assert_eq!((status, &made["client_name"], &made["token_endpoint_auth_method"]), (201, &json!("Claude"), &json!("none")));
     made["client_id"].as_str().unwrap().into()
@@ -65,21 +65,21 @@ fn allow(query: &str, name: &str, rights: &[&str]) -> Value {
 }
 
 /// The code that the browser of this person brings back.
-async fn code_of(hub: &Hub, client: &str, name: &str, rights: &[&str]) -> String {
+pub async fn code_of(hub: &Hub, client: &str, name: &str, rights: &[&str]) -> String {
     let to = hub.json("POST", "/api/oauth/approve", allow(&query(client, &[]), name, rights)).await["redirect"].as_str().unwrap().to_owned();
     to.split("code=").nth(1).unwrap().split('&').next().unwrap().into()
 }
 
-async fn exchange(hub: &Hub, client: &str, code: &str) -> Response<Body> {
+pub async fn exchange(hub: &Hub, client: &str, code: &str) -> Response<Body> {
     let fields = [("grant_type", "authorization_code"), ("code", code), ("client_id", client), ("redirect_uri", BACK), ("code_verifier", VERIFIER), ("resource", "https://temuku.test/mcp")];
     post_form(hub, "/oauth/token", &fields).await
 }
 
-async fn refresh(hub: &Hub, client: &str, token: &str) -> Response<Body> {
+pub async fn refresh(hub: &Hub, client: &str, token: &str) -> Response<Body> {
     post_form(hub, "/oauth/token", &[("grant_type", "refresh_token"), ("refresh_token", token), ("client_id", client)]).await
 }
 
-async fn good(res: Response<Body>) -> (String, String, Value) {
+pub async fn good(res: Response<Body>) -> (String, String, Value) {
     assert_eq!((res.status().as_u16(), res.headers()["cache-control"].to_str().unwrap()), (200, "no-store"));
     let all = read(res).await;
     let text = |key: &str| all[key].as_str().unwrap().to_owned();
@@ -280,8 +280,8 @@ async fn from_the_consent_to_the_first_call() {
 
     let shown = hub.json("GET", "/api/connections", Value::Null).await[0].clone();
     assert_eq!((&shown["kind"], &shown["client"], &shown["name"], &shown["rights"]), (&json!("oauth"), &json!("Claude (claude.ai)"), &json!("Claude on the phone"), &json!(["read", "deploy"])));
-    let said = "new connection \"Claude on the phone\" for 90 days: read, deploy on web-1; rm -rf /, made in the browser by Claude (claude.ai)";
-    assert_eq!(hub.messages().last().unwrap(), &format!("AI agents: {said} (by admin)"));
+    let said = "new connection \"Claude on the phone\" for 90 days: read, deploy on web-1; rm -rf /, made in the browser by \"Claude (claude.ai)\"";
+    assert_eq!(hub.messages().last().unwrap(), &format!("AI agents: admin: {said}"));
     let history = hub.json("GET", &format!("/api/servers/{server}/deploy/activity"), Value::Null).await;
     assert_eq!((&history[0]["what"], &history[0]["by"], &history[0]["app"]), (&json!(said), &json!("admin"), &Value::Null));
 
@@ -502,7 +502,7 @@ async fn each_kind_of_token_has_its_own_door() {
     assert_eq!(post_form(&hub, "/oauth/revoke", &[("token", &access), ("token_type_hint", "refresh_token")]).await.status(), 200);
     assert_eq!((works(&hub, &access).await, bad(refresh(&hub, &id, &refresh_token).await).await), (false, invalid_grant()));
     assert_eq!(post_form(&hub, "/oauth/revoke", &[("token", &access)]).await.status(), 200);
-    assert_eq!(hub.messages(), ["AI agents: connection \"a\" of admin ended: the program ended it itself (by Claude (claude.ai))"]);
+    assert_eq!(hub.messages(), ["AI agents: admin: connection \"a\" of admin ended: the program \"Claude (claude.ai)\" ended it itself"]);
     let (access, refresh_token, _) = good(exchange(&hub, &id, &code).await).await;
     assert_eq!(post_form(&hub, "/oauth/revoke", &[("token", &refresh_token)]).await.status(), 200);
     assert!(!works(&hub, &access).await && works(&hub, &made).await);
@@ -563,7 +563,7 @@ async fn a_connection_made_by_hand_is_told_too() {
     let (server, _) = server(&hub).await;
     let (_, token) = connection(&hub, "Claude Code", ALL, Value::Null).await;
     let told = hub.messages();
-    assert_eq!(told.last().unwrap(), "AI agents: new connection \"Claude Code\" for 30 days: read, logs, deploy, propose on all servers that this user sees (by admin)");
+    assert_eq!(told.last().unwrap(), "AI agents: admin: new connection \"Claude Code\" for 30 days: read, logs, deploy, propose on all servers that this user sees");
     let history = hub.json("GET", &format!("/api/servers/{server}/deploy/activity"), Value::Null).await;
     assert_eq!(history[0]["what"], "new connection \"Claude Code\" for 30 days: read, logs, deploy, propose on all servers that this user sees");
     assert!(!format!("{told:?}{history}").contains(&token[4..]));
@@ -590,4 +590,70 @@ fn connections_stay_when_oauth_comes() {
     let conn = db::open(&dir).unwrap();
     assert!(crate::connections::enter(&conn, &auth::sha256("tmm_x"), 499).is_ok() && crate::connections::enter(&conn, &auth::sha256("tmm_x"), 500).is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---- what the second review found
+
+#[tokio::test]
+async fn junk_stops_nobody_behind_the_same_address() {
+    let hub = Hub::ready().await;
+    let id = client(&hub).await;
+    hub.clock(now() / 60 * 60);
+    let code = code_of(&hub, &id, "a", &[]).await;
+    for _ in 0..40 {
+        refresh(&hub, "x", &format!("tmf_{}", "0".repeat(96))).await;
+    }
+    assert_eq!(bad(exchange(&hub, &id, "junk").await).await.0, 429);
+    let (_, token, _) = good(exchange(&hub, &id, &code).await).await;
+    let (access, token, _) = good(refresh(&hub, &id, &token).await).await;
+    assert!(works(&hub, &access).await);
+    // Known ones use up nothing of the count.
+    hub.clock(now() / 60 * 60 + 60);
+    let mut token = token;
+    for _ in 0..35 {
+        token = good(refresh(&hub, &id, &token).await).await.1;
+    }
+    assert_eq!(bad(exchange(&hub, &id, "junk").await).await, invalid_grant());
+}
+
+#[tokio::test]
+async fn every_code_of_a_request_is_used_up() {
+    let hub = Hub::ready().await;
+    let id = client(&hub).await;
+    let (first, second) = (code_of(&hub, &id, "a", &[]).await, code_of(&hub, &id, "b", &[]).await);
+    let twice = [("grant_type", "authorization_code"), ("code", first.as_str()), ("code", second.as_str())];
+    assert_eq!(bad(post_form(&hub, "/oauth/token", &twice).await).await, (400, "invalid_request".into()));
+    for code in [&first, &second] {
+        assert_eq!(bad(exchange(&hub, &id, code).await).await, invalid_grant());
+    }
+}
+
+#[tokio::test]
+async fn names_cannot_pass_for_another_entry() {
+    let hub = Hub::ready().await;
+    let (server, _) = server(&hub).await;
+    for name in ["web\" stopped", "a\u{201d} b", "a\u{202e}b", "a\u{3164}b", "see https://evil.test", "a\nb"] {
+        let body = json!({ "name": name, "rights": [], "servers": null, "days": 5 });
+        assert_eq!(code(hub.call("POST", "/api/connections", body).await).await, "invalid_name", "{name:?}");
+    }
+    connection(&hub, "Ann's (old) laptop", &[], Value::Null).await;
+    assert_eq!(register(&hub, json!({ "client_name": "Go to https://evil.test", "redirect_uris": ["http://localhost/"] })).await.0, 400);
+
+    let (_, viewer) = hub.join("viewer", "viewer", &[], &[&server]).await;
+    let to = "http://localhost/";
+    let id = register(&hub, json!({ "client_name": "X\" ended it. admin: \u{201c}web\u{201d} stopped (by admin)", "redirect_uris": [to] })).await.1["client_id"].as_str().unwrap().to_owned();
+    let asked = query(&id, &[("redirect_uri", to)]);
+    let back = viewer.json("POST", "/api/oauth/approve", allow(&asked, "a", &[])).await["redirect"].as_str().unwrap().to_owned();
+    let code = back.split("code=").nth(1).unwrap().split('&').next().unwrap();
+    hub.telegram();
+    let fields = [("grant_type", "authorization_code"), ("code", code), ("client_id", &id), ("redirect_uri", to), ("code_verifier", VERIFIER)];
+    let (access, ..) = good(post_form(&hub, "/oauth/token", &fields).await).await;
+    post_form(&hub, "/oauth/revoke", &[("token", &access)]).await;
+    let program = "\"X' ended it. admin: 'web' stopped (by admin) (localhost)\"";
+    let lines = [format!("new connection \"a\" for 90 days: read on all servers that this user sees, made in the browser by {program}"), format!("connection \"a\" of viewer ended: the program {program} ended it itself")];
+    assert_eq!(hub.messages(), lines.clone().map(|line| format!("AI agents: viewer: {line}")));
+    let history = hub.json("GET", &format!("/api/servers/{server}/deploy/activity"), Value::Null).await;
+    for (entry, line) in history.as_array().unwrap().iter().zip(lines.iter().rev()) {
+        assert_eq!((&entry["by"], &entry["what"]), (&json!("viewer"), &json!(line)));
+    }
 }

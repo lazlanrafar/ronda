@@ -120,7 +120,8 @@ impl Hidden {
         for text in [plain(&all), decoded(&all), unescaped(plain(&all)), unescaped(decoded(&all))] {
             self.find(&text, &ends, &mut holes);
         }
-        let longest = self.values.iter().map(|v| v.text.len() * 3).max().unwrap_or(0);
+        // Six letters for one, as in \u0041.
+        let longest = self.values.iter().map(|v| v.text.len() * 6).max().unwrap_or(0);
         let gap = |line: Option<&String>| line.is_some_and(|line| is_gap(line));
         let mut start = 0;
         for (n, line) in lines.iter().enumerate() {
@@ -365,5 +366,16 @@ mod tests {
         assert_eq!(line.len(), LONG_LINE);
         let seen = log(&h, &[&line]);
         assert!(seen[0].ends_with("[cut]") && !seen[0].contains("hunter2"), "{}", &seen[0][seen[0].len() - 40..]);
+    }
+
+    /// Six letters for one, and the log begins in the middle of them.
+    #[test]
+    fn the_rest_of_a_value_in_its_longest_form_is_cut() {
+        let secret = "hunter2-very-secret";
+        let written: String = secret.bytes().map(|b| format!("\\u{b:04x}")).collect();
+        let h = hidden(&[("PW", secret)]);
+        for from in 1..written.len() {
+            assert_eq!(h.log(&[format!("{} end", &written[from..])], true)[0].find("\\u"), None, "{from}");
+        }
     }
 }

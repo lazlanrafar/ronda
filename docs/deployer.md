@@ -79,7 +79,7 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 
 ## Hub
 
-Deploys: `queued`, `running`, `succeeded`, `failed`, `superseded`. A finished one never changes its status. One runs, one waits, a newer one replaces the waiting one. Waiting longer than 15 minutes for a deployer, or running longer than 30, ends in `failed`. The hub starts with what the database says and asks the deployer; a restart of the hub fails nothing.
+Deploys: `queued`, `running`, `succeeded`, `failed`, `superseded`. A finished one never changes its status. One runs, one waits, a newer one replaces the waiting one. An order of an agent never replaces one of a person. A stop, start or restart is refused with `deploy_waiting` while a deploy waits, except when an agent asked for that deploy and a person asks now. Who asks for the same deploy that already waits joins it, and it then belongs to the highest who asked: a person, then CI, then an agent. Waiting longer than 15 minutes for a deployer, or running longer than 30, ends in `failed`. The hub starts with what the database says and asks the deployer; a restart of the hub fails nothing.
 
 Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to their row, with the key in `temuku.key` beside the database (or `TEMUKU_KEY_FILE`). The key is made once, when the first value is stored. If values exist and the key does not, the hub says so and never makes a new one. A backup needs both files. Each deploy stores its own encrypted spec, so a rollback brings back env, domains and settings too. The last 20 are kept.
 

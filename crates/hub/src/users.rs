@@ -254,9 +254,10 @@ pub async fn update(
             replace(&tx, "user_servers", "user_id", "server_id", id, &parse_ids(ids)?)?;
         }
         let user = load_user(&tx, id)?;
+        let apps = if user.role == Role::Viewer { connections::demote(&tx, id, app.now())? } else { Vec::new() };
         tx.commit()?;
         // Also ends the proposals of somebody who is no longer an admin.
-        connections::ended(app, &conn)?;
+        connections::ended(app, &conn, &apps)?;
         Ok(Json(user))
     })
     .await
@@ -270,11 +271,11 @@ pub async fn delete(State(app): State<Shared>, Extension(user): Extension<User>,
         if load_user(&tx, id)?.role == Role::Admin {
             auth::void_links(&tx)?;
         }
-        connections::end_all(&tx, id, &deploy::actor(&tx, user)?, "its user was deleted", app.now())?;
+        let apps = connections::end_all(&tx, id, &deploy::actor(&tx, user)?, "its user was deleted", app.now())?;
         tx.execute("DELETE FROM users WHERE id = ?", [id])?;
         keep_an_admin(&tx)?;
         tx.commit()?;
-        connections::ended(app, &conn)?;
+        connections::ended(app, &conn, &apps)?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
