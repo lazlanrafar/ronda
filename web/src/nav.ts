@@ -32,6 +32,13 @@ export const PROJECT_PAGES = ['canvas', 'metrics', 'logs', 'settings'] as const
 export type ProjectPage = (typeof PROJECT_PAGES)[number]
 export const PROJECT_TITLES: Record<ProjectPage, string> = { canvas: 'Canvas', metrics: 'Metrics', logs: 'Logs', settings: 'Project settings' }
 export const PROJECT_ICONS: Record<ProjectPage, IconName> = { canvas: 'canvas', metrics: 'chart', logs: 'process', settings: 'settings' }
+/** The sections of the project settings, in the second side bar. The first one needs no ?section= in the address. */
+export const PROJECT_SETTINGS: [string, string, IconName][] = [
+  ['general', 'General', 'settings'],
+  ['shared', 'Shared variables', 'braces'],
+  ['server', 'Server', 'server'],
+  ['danger', 'Danger', 'alert'],
+]
 
 /** `service` is set while the panel of one service is open over the canvas. */
 export function projectRoute(path: string): { id: string; page: ProjectPage; service?: string } | null {

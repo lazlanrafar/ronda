@@ -7,7 +7,9 @@
   import SearchLauncher from './components/organisms/search/search-launcher.svelte'
   import Lazy from './components/molecules/lazy.svelte'
   import ThemeMenu from './components/molecules/theme-menu.svelte'
-  import { agentsRoute, inTrouble, projectRoute, PROJECT_TITLES, serverRoute, SERVER_PAGES } from './nav'
+  import SettingsNav from './components/molecules/settings-nav.svelte'
+  import Icon from './components/atoms/icon.svelte'
+  import { agentsRoute, inTrouble, projectRoute, PROJECT_SETTINGS, PROJECT_TITLES, serverRoute, SERVER_PAGES } from './nav'
   import { route } from './router.svelte'
   import { follow, isAdmin, loadMe, store, watchServer } from './store.svelte'
   import AlertListView from './views/alert/alert-list-view.svelte'
@@ -85,6 +87,14 @@
 
 {#snippet search()}<SearchLauncher />{/snippet}
 
+{#snippet settingsBar()}
+  <div class="flex h-14 shrink-0 items-center gap-2 px-4 font-medium"><Icon name="canvas" /><span class="truncate">{projectName ?? 'Project'}</span></div>
+  <div class="px-2">
+    <p class="text-muted-ink flex h-8 items-center px-2 text-xs font-medium">Settings</p>
+    <SettingsNav items={PROJECT_SETTINGS} />
+  </div>
+{/snippet}
+
 {#snippet tools()}
   <span class="mx-1 flex shrink-0 items-center gap-1.5 rounded-lg text-xs sm:border sm:px-2 sm:py-0.5" title={store.live ? 'Live' : 'Reconnecting'}>
     <span class="size-2 rounded-full {store.live ? 'bg-ok' : 'border-warn border'}" aria-hidden="true"></span>
@@ -112,7 +122,7 @@
 {:else if path === '/oauth/authorize'}
   <Lazy load={() => import('./views/agent/agent-consent-view.svelte')} />
 {:else}
-  <AppShell {current} {title} parent={project ? projectParent : undefined} full={project?.page === 'canvas' && !denied} {search} {tools} {logout}>
+  <AppShell {current} {title} parent={project ? projectParent : undefined} full={project?.page === 'canvas' && !denied} second={project?.page === 'settings' && !denied ? settingsBar : undefined} {search} {tools} {logout}>
     <!-- The projects have their number and a button beside the title. A project names itself. -->
     {#if project}
       <!-- Nothing here: the canvas fills the shell. -->

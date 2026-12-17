@@ -33,9 +33,11 @@
     search: Snippet
     tools: Snippet
     logout: () => void
+    /** A second side bar on wide screens, for the sections of a page. */
+    second?: Snippet
     children: Snippet
   }
-  let { current, title, parent = current?.name, full = false, search, tools, logout, children }: Props = $props()
+  let { current, title, parent = current?.name, full = false, search, tools, logout, second, children }: Props = $props()
   let drawer = $state<HTMLDialogElement>()
   function fold() {
     folded = !folded
@@ -77,7 +79,10 @@
     <AppSidebar {current} {logout} />
   </div>
 </dialog>
-<div class="transition-[padding] duration-200 {folded ? 'lg:pl-12' : 'lg:pl-64'}">
+{#if second}
+  <aside class="bg-sidebar safe-top fixed inset-y-0 z-20 hidden w-60 flex-col border-r transition-[left] duration-200 lg:flex {folded ? 'left-12' : 'left-64'}">{@render second()}</aside>
+{/if}
+<div class="transition-[padding] duration-200 {second ? (folded ? 'lg:pl-72' : 'lg:pl-[31rem]') : folded ? 'lg:pl-12' : 'lg:pl-64'}">
   <header class="bg-bg safe-x safe-top sticky top-0 z-10 border-b lg:pr-3 lg:pl-2">
     <!-- One pixel less, for the line below. -->
     <div class="flex h-[47px] items-center gap-1 lg:grid lg:h-[55px] lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:gap-3">

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
+  import { untrack, type Snippet } from 'svelte'
   import { api } from '../../api'
   import Button from '../../components/atoms/button.svelte'
   import Input from '../../components/atoms/input.svelte'
@@ -9,7 +9,7 @@
   import SettingsTabs from '../../components/molecules/settings-tabs.svelte'
   import Icon from '../../components/atoms/icon.svelte'
   import ServiceVariables from '../../components/organisms/service/service-variables.svelte'
-  import { serverHref, serviceHref } from '../../nav'
+  import { PROJECT_SETTINGS, serverHref, serviceHref } from '../../nav'
   import { EXTERNALS, offers } from '../../projects'
   import { go } from '../../router.svelte'
   import { loadProjects, store } from '../../store.svelte'
@@ -28,6 +28,11 @@
     await loadProjects()
     go('/projects')
   }
+  const NOTES: Record<string, string> = {
+    shared: 'Every service of this project can use them, as ${shared.KEY}.',
+    server: 'A project stays on its server. Other containers there can reach its services.',
+  }
+  const BODIES: Record<string, Snippet> = { general, shared, server: place, danger }
 </script>
 
 {#snippet general()}
@@ -72,14 +77,7 @@
   </div>
 {/snippet}
 
-<SettingsTabs
-  sections={[
-    { id: 'general', title: 'General', icon: 'settings', body: general },
-    { id: 'shared', title: 'Shared variables', icon: 'braces', note: 'Every service of this project can use them, as ${shared.KEY}.', body: shared },
-    { id: 'server', title: 'Server', icon: 'server', note: 'A project stays on its server. Other containers there can reach its services.', body: place },
-    { id: 'danger', title: 'Danger', icon: 'alert', body: danger },
-  ]}
-/>
+<SettingsTabs sections={PROJECT_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: BODIES[id]! }))} />
 
 {#if deleting}
   <Modal title="Delete {project.name}" onclose={() => ((deleting = false), (typed = ''))}>
