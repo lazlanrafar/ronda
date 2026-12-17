@@ -18,7 +18,6 @@
   import RangePicker from '../../molecules/range-picker.svelte'
   import Segmented from '../../atoms/segmented.svelte'
   import ServiceMetrics from './service-metrics.svelte'
-  import ServiceState from './service-state.svelte'
   import ServiceVariables from './service-variables.svelte'
 
   type Props = {
@@ -78,17 +77,8 @@
 <header class="grid gap-3 px-4 pt-4 sm:px-8 lg:pt-7">
   <div class="flex items-start gap-3">
     <span class="text-muted-ink mt-1.5 [&>svg]:size-6"><Icon name={service.icon} /></span>
-    <div class="min-w-0 flex-1">
-      <!-- The focus starts here, so that Tab goes on inside the panel. -->
-      <h2 class="truncate text-2xl font-semibold outline-none" tabindex="-1" title={service.name} {@attach (el) => el.focus({ preventScroll: true })}>{service.name}</h2>
-      <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-sm">
-        <ServiceState {service} />
-        {#each app?.domains ?? [] as domain (domain)}
-          {#if domain.startsWith('*')}<span class="text-muted-ink break-all">{domain}</span>{:else}<a class="link break-all" href="https://{domain}" target="_blank" rel="noreferrer">{domain}</a>{/if}
-        {/each}
-        {#if external}<span class="text-muted-ink">{EXTERNALS[external.icon].label}, outside of Temuku</span>{/if}
-      </div>
-    </div>
+    <!-- The focus starts here, so that Tab goes on inside the panel. -->
+    <h2 class="min-w-0 flex-1 truncate text-2xl font-semibold outline-none" tabindex="-1" title={service.name} {@attach (el) => el.focus({ preventScroll: true })}>{service.name}</h2>
     {#if isAdmin() && app?.current}
       <Menu label="Actions for {app.name}" variant="more" panelClass="right-0 w-44">
         {#snippet button()}<Icon name="more" />{/snippet}
