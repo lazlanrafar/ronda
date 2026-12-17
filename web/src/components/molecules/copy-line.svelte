@@ -8,7 +8,8 @@
   let note = $state('')
 </script>
 
-<div class="flex min-w-0">
+<!-- Looks disabled but is only readonly, so that the text can still be selected where the browser refuses to copy. -->
+<div class="has-[input:focus-visible]:border-ink flex min-w-0 overflow-hidden border">
   <Input bind:ref={field} variant="joined" class="min-w-0 flex-1" readonly value={text} aria-label={label ?? 'Command'} />
   <Button type="button" variant="joined" class="w-20 shrink-0" aria-label="Copy {label ?? text}" onclick={async () => (note = await copy(field!))}>{note === 'Copied.' ? 'Copied' : 'Copy'}</Button>
 </div>

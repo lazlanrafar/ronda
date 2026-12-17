@@ -11,7 +11,7 @@
   }
   let { variant = 'outline', size = 'md', pending = false, class: place = '', children, ...rest }: Props = $props()
   const look = $derived(
-    { outline: 'btn', primary: 'btn btn-primary', danger: 'btn btn-danger', accent: 'btn border-primary! text-primary', joined: 'btn border-field! px-0', icon: 'icon-btn' }[variant] + (size === 'sm' ? ' min-h-8!' : ''),
+    { outline: 'btn', primary: 'btn btn-primary', danger: 'btn btn-danger', accent: 'btn border-primary! text-primary', joined: 'btn rounded-none border-0 border-l px-0 shadow-none -outline-offset-2', icon: 'icon-btn' }[variant] + (size === 'sm' ? ' min-h-8!' : ''),
   )
   let working = $state(false)
   const busy = $derived(pending || working)

@@ -55,7 +55,7 @@
   }
 </script>
 
-<div class="grid max-w-4xl grid-cols-[minmax(0,1fr)] gap-4">
+<div class="grid grid-cols-[minmax(0,1fr)] gap-4">
   {#if isAdmin()}
     <Card icon="bell" title="Open proposals" note="Changes that an agent suggests. Nothing happens until you approve one.">
       {#if store.proposals.length}
