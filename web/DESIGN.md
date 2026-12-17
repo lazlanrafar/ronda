@@ -34,7 +34,7 @@ Modules: agent, alert, auth, hub, project, server, service, storage, user.
 
 | Atom | `variant` | `size` |
 |---|---|---|
-| Button, a link when it has `href` | `outline` (default), `primary`, `danger`, `accent`, `ghost` (no border, next to an `accent` one), `joined` (the end of a `copy-line`), `icon` | `md`, `sm` |
+| Button, a link when it has `href` | `outline` (default), `primary`, `danger` (solid red, for what cannot be undone), `accent`, `ghost` (no border, next to an `accent` one), `joined` (the end of a `copy-line`), `icon` | `md`, `sm` |
 | Input | `text` (default), `code`, `search`, `joined` (the text of a `copy-line`, looks disabled) | `md`, `sm` (as high as a button) |
 | Textarea | `text` (default), `code`, `prose` | |
 | Ring | | `md`, `lg` |

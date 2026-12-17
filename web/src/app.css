@@ -212,10 +212,21 @@
       opacity: 0.5;
     }
   }
+  /* Solid red, like the destructive button of shadcn/ui: darker in the dark, so white text stays readable. */
   .btn-danger {
-    --busy: var(--c-bad);
-    color: var(--c-bad);
-    border-color: var(--c-bad);
+    --busy: #fff;
+    background: var(--c-bad);
+    border-color: transparent;
+    color: #fff;
+    &:hover {
+      background: color-mix(in srgb, var(--c-bad) 90%, var(--c-bg));
+    }
+  }
+  :root[data-theme='dark'] .btn-danger {
+    background: color-mix(in srgb, var(--c-bad) 60%, var(--c-bg));
+    &:hover {
+      background: color-mix(in srgb, var(--c-bad) 50%, var(--c-bg));
+    }
   }
   .input {
     @apply border-field placeholder:text-muted-ink min-h-10 w-full rounded-lg border bg-transparent px-3 text-sm disabled:opacity-50 lg:min-h-9;
