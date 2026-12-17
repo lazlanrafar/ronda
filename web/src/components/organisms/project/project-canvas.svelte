@@ -52,7 +52,8 @@
   const BAR = 48
   function whole(): Camera {
     const c = fit([...boxes.values()], width * free, height - BAR)
-    return { ...c, y: c.y + BAR }
+    // One step of Zoom out more than a tight fit: the cards get room around them.
+    return zoomAt({ ...c, y: c.y + BAR }, (width * free) / 2, BAR + (height - BAR) / 2, c.k * 0.8)
   }
   const showAll = (animated = true) => look(whole(), animated)
 
