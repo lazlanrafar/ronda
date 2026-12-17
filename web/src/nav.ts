@@ -32,6 +32,12 @@ export const PROJECT_PAGES = ['canvas', 'metrics', 'logs', 'settings'] as const
 export type ProjectPage = (typeof PROJECT_PAGES)[number]
 export const PROJECT_TITLES: Record<ProjectPage, string> = { canvas: 'Canvas', metrics: 'Metrics', logs: 'Logs', settings: 'Project settings' }
 export const PROJECT_ICONS: Record<ProjectPage, IconName> = { canvas: 'canvas', metrics: 'chart', logs: 'process', settings: 'settings' }
+/** The sections of the hub settings, in the second side bar. */
+export const HUB_SETTINGS: [string, string, IconName][] = [
+  ['alerts', 'Alerts', 'bell'],
+  ['tests', 'Tests', 'check'],
+  ['mute', 'Mute every server', 'mute'],
+]
 /** The sections of the project settings, in the second side bar. The first one needs no ?section= in the address. */
 export const PROJECT_SETTINGS: [string, string, IconName][] = [
   ['general', 'General', 'settings'],

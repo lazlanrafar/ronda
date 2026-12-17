@@ -19,7 +19,9 @@ export function places({ servers, projects, agents, admin }: Known): Place[] {
       ? [
           page('/users', 'Users', 'users', 'invite member'),
           page('/groups', 'Groups', 'project'),
-          page('/settings', 'Hub settings', 'settings', 'telegram webhook discord slack ping test mute alerts'),
+          page('/settings', 'Hub settings', 'settings', 'telegram webhook discord slack ping alerts'),
+          { ...page('/settings?section=tests', 'Test messages', 'check', 'test telegram webhook'), note: 'Hub settings', deep: true },
+          { ...page('/settings?section=mute', 'Mute every server', 'mute', 'quiet maintenance'), note: 'Hub settings', deep: true },
         ]
       : []),
     page('/account', 'Your account', 'user', 'password two-step login'),

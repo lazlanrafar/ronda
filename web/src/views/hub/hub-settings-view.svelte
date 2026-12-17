@@ -4,7 +4,8 @@
   import Form from '../../components/molecules/form.svelte'
   import AlertMute from '../../components/organisms/alert/alert-mute.svelte'
   import SecretField from '../../components/molecules/secret-field.svelte'
-  import SettingsSections from '../../components/molecules/settings-sections.svelte'
+  import SettingsTabs from '../../components/molecules/settings-tabs.svelte'
+  import { HUB_SETTINGS } from '../../nav'
   import { loadServers } from '../../store.svelte'
   import type { Settings } from '../../types'
 
@@ -48,6 +49,10 @@
     saved = await api<Settings>('POST', '/mute', { minutes })
     await loadServers()
   }
+  const NOTES: Record<string, string> = {
+    alerts: 'One message when an alert opens, one when it ends.',
+    mute: 'Holds all messages back, for example during maintenance. The alert log goes on.',
+  }
 </script>
 
 {#if error}<p role="alert" class="alert mb-4">{error}</p>{/if}
@@ -82,13 +87,8 @@
 {#snippet quiet()}<AlertMute until={saved!.muted_until} who="every server" run={mute} />{/snippet}
 
 {#if saved}
-  <SettingsSections
-    filterable={false}
-    sections={[
-      { id: 'alerts', title: 'Alerts', icon: 'bell', note: 'One message when an alert opens, one when it ends.', body: messages },
-      { id: 'tests', title: 'Tests', icon: 'check', body: tests },
-      { id: 'mute', title: 'Mute every server', icon: 'mute', note: 'Holds all messages back, for example during maintenance. The alert log goes on.', body: quiet },
-    ]}
+  <SettingsTabs
+    sections={HUB_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { alerts: messages, tests, mute: quiet }[id]! }))}
   />
 {:else if !error}
   <p class="text-muted-ink" role="status">Loading settings.</p>

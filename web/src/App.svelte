@@ -8,7 +8,7 @@
   import Lazy from './components/molecules/lazy.svelte'
   import ThemeMenu from './components/molecules/theme-menu.svelte'
   import SettingsNav from './components/molecules/settings-nav.svelte'
-  import { agentsRoute, inTrouble, projectRoute, PROJECT_SETTINGS, PROJECT_TITLES, serverRoute, SERVER_PAGES } from './nav'
+  import { agentsRoute, HUB_SETTINGS, inTrouble, projectRoute, PROJECT_SETTINGS, PROJECT_TITLES, serverRoute, SERVER_PAGES } from './nav'
   import { route } from './router.svelte'
   import { follow, isAdmin, loadMe, store, watchServer } from './store.svelte'
   import AlertListView from './views/alert/alert-list-view.svelte'
@@ -89,7 +89,7 @@
 {#snippet settingsBar()}
   <div class="p-2">
     <p class="text-muted-ink flex h-8 items-center px-2 text-xs font-medium">Settings</p>
-    <SettingsNav items={PROJECT_SETTINGS} />
+    <SettingsNav items={project ? PROJECT_SETTINGS : HUB_SETTINGS} />
   </div>
 {/snippet}
 
@@ -120,7 +120,7 @@
 {:else if path === '/oauth/authorize'}
   <Lazy load={() => import('./views/agent/agent-consent-view.svelte')} />
 {:else}
-  <AppShell {current} {title} parent={project ? projectParent : undefined} full={project?.page === 'canvas' && !denied} second={project?.page === 'settings' && !denied ? settingsBar : undefined} {search} {tools} {logout}>
+  <AppShell {current} {title} parent={project ? projectParent : undefined} full={project?.page === 'canvas' && !denied} second={(project?.page === 'settings' || path === '/settings') && !denied ? settingsBar : undefined} {search} {tools} {logout}>
     <!-- The projects have their number and a button beside the title. A project names itself. -->
     {#if project}
       <!-- Nothing here: the canvas fills the shell. -->
