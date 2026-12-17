@@ -209,17 +209,17 @@
 
 <section bind:this={root} class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4">
   <header class="flex flex-wrap items-center gap-2 border-b pb-4">
-    <h2 class="min-w-0 flex-1 basis-40 text-base font-medium">{keys.length} {of.charAt(0).toUpperCase() + of.slice(1)} {keys.length === 1 ? 'Variable' : 'Variables'}</h2>
+    <h2 class="min-w-0 flex-1 basis-40 text-base">{keys.length} {of.charAt(0).toUpperCase() + of.slice(1)} {keys.length === 1 ? 'Variable' : 'Variables'}</h2>
     {#if shared}<Button variant="ghost" onclick={async () => { await edit(null); value = '${shared.' }}><Icon name="project" />Shared variable</Button>{/if}
     <Button variant="ghost" onclick={openRaw}><Icon name="braces" />Raw editor</Button>
     <Button variant="accent" onclick={() => edit(null)}><Icon name="plus" />New variable</Button>
   </header>
   {#if error}<p role="alert" class="alert">{error}</p>{/if}
-  {#if adding}<div class="bg-tile rounded-lg p-2">{@render form(false)}</div>{/if}
+  {#if adding}<div class="bg-tile rounded-md p-2">{@render form(false)}</div>{/if}
   {#if hint}
-    <div class="tint-primary flex min-h-12 items-center gap-3 rounded-lg px-4">
+    <div class="tint-primary flex min-h-11 items-center gap-3 rounded-md px-3">
       <span class="text-primary"><Icon name={hint.icon} /></span>
-      <p class="text-primary min-w-0 flex-1 text-sm">
+      <p class="text-primary min-w-0 flex-1 text-[13px]">
         Trying to connect {hint.service}?
         <button
           class="underline underline-offset-2"
@@ -233,15 +233,15 @@
     </div>
   {/if}
   {#if keys.length || removed.length}
-    <ul class="grid gap-2">
+    <ul class="grid gap-1">
       {#each keys as k (k)}
         {@const own = refs.filter((r) => r.key === k)}
         {@const how = changed.get(k)}
-        <li class="group min-w-0 rounded-lg {how ? 'tint-s2' : 'bg-tile'}">
+        <li class="group min-w-0 rounded-md {how ? 'tint-s2' : 'bg-tile'}">
           {#if editing === k}
             <div class="p-2">{@render form(true)}</div>
           {:else}
-            <div class="flex min-h-14 items-center gap-3 pl-4">
+            <div class="flex min-h-11 items-center gap-3 pl-3">
               <span class="text-muted-ink"><Icon name="braces" /></span>
               <div class="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)] items-center gap-x-4 gap-y-0.5 py-2 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
                 <code class="truncate text-[13px]" title={k}>{k}</code>
@@ -271,11 +271,11 @@
         </li>
       {/each}
       {#each removed as k (k)}
-        <li class="tint-s2 text-muted-ink flex min-h-14 items-center gap-3 rounded-lg px-4"><Icon name="braces" /><code class="min-w-0 flex-1 truncate text-[13px] line-through" title={k}>{k}</code><span class="text-xs">Removed with the next deploy</span></li>
+        <li class="tint-s2 text-muted-ink flex min-h-11 items-center gap-3 rounded-md px-3"><Icon name="braces" /><code class="min-w-0 flex-1 truncate text-[13px] line-through" title={k}>{k}</code><span class="text-xs">Removed with the next deploy</span></li>
       {/each}
     </ul>
   {:else if !adding}
-    <div class="text-muted-ink grid justify-items-center gap-1 rounded-lg border border-dashed px-6 py-10 text-center">
+    <div class="text-muted-ink grid justify-items-center gap-1 rounded-md border border-dashed px-6 py-10 text-center">
       <p>No variables yet.</p>
       <p class="text-xs">Add one, or paste a whole .env file in the raw editor.</p>
     </div>
@@ -287,10 +287,10 @@
       <summary class="flex min-h-11 cursor-pointer list-none items-center gap-2 text-sm [&::-webkit-details-marker]:hidden">
         <span class="text-muted-ink -rotate-90 transition-transform group-open/given:rotate-0"><Icon name="down" /></span>{all.length} {all.length === 1 ? 'variable' : 'variables'} added by Temuku
       </summary>
-      <p class="text-muted-ink border-t px-4 pt-4 pb-2 text-sm">Other services can refer to these, as <code>{'${'}{name}.{all[0]![0]}}</code>. They are not put into the container, and a variable of the same name above wins.</p>
-      <ul class="grid gap-1 px-4">
+      <p class="text-muted-ink border-t px-2 pt-3 pb-2 text-[13px]">Other services can refer to these, as <code>{'${'}{name}.{all[0]![0]}}</code>. They are not put into the container, and a variable of the same name above wins.</p>
+      <ul class="grid gap-1 px-2">
         {#each all as [k, v] (k)}
-          <li class="group hover:bg-tile -mx-2 grid min-h-14 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 rounded-lg px-2 py-1 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto]">
+          <li class="group hover:bg-tile -mx-2 grid min-h-11 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 rounded-md px-2 py-1 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto]">
             <div class="min-w-0">
               <code class="block truncate text-[13px]">{k}</code>
               <p class="text-muted-ink truncate text-xs">{GIVEN[k] ?? ''}</p>

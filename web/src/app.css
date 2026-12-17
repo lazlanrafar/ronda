@@ -267,7 +267,7 @@
     display: flex;
     gap: 0.5rem;
     border: 1px solid color-mix(in srgb, var(--c-bad) 35%, transparent);
-    border-radius: var(--radius-lg, 0.5rem);
+    border-radius: 0.375rem;
     background: color-mix(in srgb, var(--c-bad) 8%, var(--c-card));
     padding: 0.5rem 0.75rem;
     color: var(--c-bad);

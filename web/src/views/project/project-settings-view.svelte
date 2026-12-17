@@ -50,14 +50,14 @@
 {#snippet danger()}
   {@const services = [...project.apps.map((a) => ({ id: a.id, name: a.name, icon: 'coolify' as const, note: 'App' })), ...project.externals.map((e) => ({ id: e.id, name: e.name, icon: EXTERNALS[e.icon].icon, note: `${EXTERNALS[e.icon].label}, outside of Temuku` }))]}
   <div class="grid gap-3">
-    <h3 class="font-semibold">Manage services</h3>
+    <h3 class="font-medium">Manage services</h3>
     <p class="caution"><Icon name="alert" /><span>A removed app stops, and its domains, variables, files and history are gone. Volumes stay on the server.</span></p>
     {#if services.length}
-      <ul class="divide-y rounded-lg border">
+      <ul class="divide-y rounded-md border">
         {#each services as s (s.id)}
-          <li class="flex min-h-12 items-center gap-3 px-3">
+          <li class="flex min-h-11 items-center gap-3 px-3">
             <span class="text-muted-ink"><Icon name={s.icon} /></span>
-            <span class="min-w-0 flex-1"><span class="block truncate text-sm font-medium">{s.name}</span><span class="text-muted-ink block truncate text-xs">{s.note}</span></span>
+            <span class="min-w-0 flex-1"><span class="block truncate font-medium">{s.name}</span><span class="text-muted-ink block truncate text-xs">{s.note}</span></span>
             <Button size="sm" variant="danger" href="{serviceHref(project.id, s.id)}?tab=settings">Remove</Button>
           </li>
         {/each}
@@ -65,7 +65,7 @@
     {:else}<p class="text-muted-ink text-[13px]">No services.</p>{/if}
   </div>
   <div class="grid gap-3">
-    <h3 class="font-semibold">Delete project</h3>
+    <h3 class="font-medium">Delete project</h3>
     <p class="caution"><Icon name="alert" /><span>The canvas, its shared variables and the cards of external services are gone. Those services run on.</span></p>
     <div><Button variant="danger" disabled={project.apps.length > 0} onclick={() => (deleting = true)}>Delete project</Button></div>
     {#if project.apps.length}<p class="text-muted-ink text-xs">Remove its apps first.</p>{/if}

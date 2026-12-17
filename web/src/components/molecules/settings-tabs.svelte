@@ -16,7 +16,7 @@
       {@const on = s.id === open.id}
       <button
         type="button"
-        class="flex min-h-10 shrink-0 items-center gap-3 rounded-lg px-3 text-sm whitespace-nowrap {on ? 'bg-muted text-ink' : 'text-muted-ink hover:text-ink hover:bg-muted'}"
+        class="side-link shrink-0 whitespace-nowrap {on ? '' : 'text-muted-ink hover:text-ink'}"
         aria-current={on ? 'page' : undefined}
         onclick={() => setQuery('section', i ? s.id : null, false)}><span class={on ? 'text-primary' : ''}><Icon name={s.icon} /></span>{s.title}</button
       >
@@ -24,7 +24,7 @@
   </nav>
   {#key open.id}
     <section class="min-w-0" aria-labelledby="{id}-title">
-      <h2 id="{id}-title" class="text-lg/8 font-semibold {open.id === 'danger' ? 'text-bad' : ''}">{open.title}</h2>
+      <h2 id="{id}-title" class="text-lg/8 {open.id === 'danger' ? 'text-bad' : ''}">{open.title}</h2>
       {#if open.note}<p class="text-muted-ink max-w-2xl text-[13px]">{open.note}</p>{/if}
       <div class="mt-5 grid max-w-2xl gap-6">{@render open.body()}</div>
     </section>

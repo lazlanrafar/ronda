@@ -76,7 +76,7 @@
   <!-- Older ones that went well have nothing to read. -->
   {@const told = d.warnings.length > 0 || d.status === 'failed' || (serves && !!d.message)}
   <li class="min-w-0 rounded-xl! border p-1 text-sm {live ? 'border-ok/30 bg-ok/5' : running ? 'border-s2/40 bg-s2/5' : d.status === 'failed' ? 'border-bad/30' : 'bg-card'}">
-    <div class="flex items-center gap-4 rounded-lg px-4 py-3 {live ? 'bg-ok/5' : 'bg-tile'}">
+    <div class="flex items-center gap-4 rounded-md px-4 py-3 {live ? 'bg-ok/5' : 'bg-tile'}">
       <span class="w-24 shrink-0"><span class="whitespace-nowrap rounded-md px-2 py-1 text-xs/4 font-semibold tracking-wide uppercase {running ? 'bg-s2/15 text-s2' : { '': 'bg-muted text-muted-ink', ok: 'bg-ok/15 text-ok', warn: 'bg-warn/15 text-warn', bad: 'bg-bad/15 text-bad' }[tone]}">{d.status === 'running' && isVersion(d) ? 'Deploying' : d.status === 'superseded' && !serves ? 'Replaced' : text}</span></span>
       <div class="min-w-0 flex-1">
         <h3 class="truncate font-medium" title={isVersion(d) ? `${app.image}:${d.tag}` : undefined}>{#if isVersion(d)}<span class="max-sm:hidden">{app.image}:</span>{d.tag}{:else}{KINDS[d.kind]}{/if}</h3>
@@ -96,7 +96,7 @@
     </div>
     {#if running || told}
       <details class="group/strip" open={running}>
-        <summary class="flex min-h-10 cursor-pointer list-none items-center gap-3 rounded-lg px-4 py-2 [&::-webkit-details-marker]:hidden {live ? 'text-ok' : d.status === 'failed' ? 'text-bad' : running ? 'text-s2' : 'text-muted-ink'}">
+        <summary class="flex min-h-10 cursor-pointer list-none items-center gap-3 rounded-md px-4 py-2 [&::-webkit-details-marker]:hidden {live ? 'text-ok' : d.status === 'failed' ? 'text-bad' : running ? 'text-s2' : 'text-muted-ink'}">
           <span class="w-24 shrink-0 text-right max-sm:hidden"><Icon name={d.status === 'failed' ? 'alert' : running ? 'deploy' : 'check'} /></span>
           <span class="min-w-0 flex-1 truncate">{running ? (d.status === 'queued' ? 'Waiting for the one before' : `${progress.find((s) => s.state === 'now')?.label ?? 'Starting'}`) : d.status === 'failed' ? 'Deployment failed' : d.status === 'superseded' ? 'Replaced by a newer one' : 'Deployment successful'}{#if d.warnings.length}<span class="text-warn">, {d.warnings.length} {d.warnings.length === 1 ? 'warning' : 'warnings'}</span>{/if}</span>
           <span class="text-muted-ink transition-transform group-open/strip:rotate-180"><Icon name="down" /></span>
@@ -142,7 +142,7 @@
 
 {#if history.length}
   <details class="group/history mt-6" open>
-    <summary class="mb-3 flex min-h-10 cursor-pointer list-none items-center gap-2 text-sm font-medium tracking-wide uppercase [&::-webkit-details-marker]:hidden">
+    <summary class="small-caps mb-2 flex min-h-10 cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
       <span class="-rotate-90 transition-transform group-open/history:rotate-0"><Icon name="down" /></span>History
     </summary>
     <ul class="grid gap-3">{#each history as d (d.id)}{@render card(d)}{/each}</ul>
