@@ -19,6 +19,7 @@
   import Button from '../atoms/button.svelte'
   import Icon from '../atoms/icon.svelte'
   import SelectServer from '../molecules/select-server.svelte'
+  import UserMenu from '../molecules/user-menu.svelte'
   import AppSidebar from './app-sidebar.svelte'
 
   type Props = {
@@ -67,7 +68,7 @@
 
 <aside class="bg-sidebar safe-top fixed inset-y-0 left-0 z-20 hidden flex-col border-r transition-[width] duration-200 lg:flex {folded ? 'w-12' : 'w-64'}">
   <div class="grid h-14 shrink-0 items-center px-1.5 {folded ? 'justify-center' : ''}"><SelectServer {current} small={folded} /></div>
-  <AppSidebar {current} {logout} {folded} />
+  <AppSidebar {current} {folded} />
 </aside>
 <!-- Small screens get the same navigation in a drawer. A modal dialog traps the focus and closes on Escape. -->
 <dialog bind:this={drawer} class="drawer bg-sidebar text-ink safe-top m-0 h-dvh max-h-none w-72 max-w-[85vw] border-r" aria-label="Menu" onclick={(e) => e.target === drawer && drawer.close()}>
@@ -76,7 +77,7 @@
       <div class="min-w-0 flex-1"><SelectServer {current} /></div>
       <Button variant="icon" aria-label="Close menu" onclick={() => drawer?.close()}><Icon name="close" /></Button>
     </div>
-    <AppSidebar {current} {logout} />
+    <AppSidebar {current} />
   </div>
 </dialog>
 {#if second}
@@ -97,7 +98,7 @@
         </p>
       </div>
       <div class="flex justify-center">{@render search()}</div>
-      <div class="flex items-center justify-end gap-1">{@render tools()}</div>
+      <div class="flex items-center justify-end gap-1">{@render tools()}<UserMenu {logout} /></div>
     </div>
   </header>
   <!-- below-bar: where content that sticks or is jumped to stays clear of the top bar, with the space of pt-7. -->

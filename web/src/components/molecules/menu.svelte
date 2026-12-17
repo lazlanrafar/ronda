@@ -149,8 +149,8 @@
     >
       {@render top?.()}
       <div bind:this={list} {id} role="menu" aria-label={label} tabindex="-1" class="flex min-h-0 flex-col outline-none">
-        <div role="none" class="min-h-0 overflow-y-auto overscroll-contain p-1.5">{@render children()}</div>
-        {#if bottom}<div role="none" class="border-t p-1.5">{@render bottom()}</div>{/if}
+        <div role="none" class="min-h-0 overflow-y-auto overscroll-contain p-1">{@render children()}</div>
+        {#if bottom}<div role="none" class="border-t p-1">{@render bottom()}</div>{/if}
       </div>
     </div>
   {/if}

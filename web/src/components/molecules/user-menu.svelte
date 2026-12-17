@@ -4,8 +4,7 @@
   import Icon, { type IconName } from '../atoms/icon.svelte'
   import Menu from './menu.svelte'
 
-  /** small: only the letter, for a narrow rail. */
-  let { logout, small = false }: { logout: () => void; small?: boolean } = $props()
+  let { logout }: { logout: () => void } = $props()
 </script>
 
 {#snippet choice(href: string, label: string, icon: IconName)}
@@ -14,24 +13,16 @@
 
 {#if store.me?.user}
   {@const { username, role } = store.me.user}
-  <!-- Beside the side bar, or above the card where there is no room. -->
-  <Menu
-    hover
-    label="Account menu of {username}"
-    variant="row"
-    panelClass="bottom-full mb-1.5 lg:right-auto lg:bottom-0 lg:left-full lg:mb-0 lg:ml-3 lg:w-56 {small ? 'right-0 w-56' : 'inset-x-0'}"
-  >
+  <!-- At the right end of the top bar: a round letter, the menu opens below it. -->
+  <Menu label="Account menu of {username}" variant="icon" panelClass="top-full right-0 mt-1.5 w-56">
     {#snippet button()}
-      <span class="flex items-center {small ? 'size-10 justify-center' : 'gap-2.5 p-2'}">
-        <span class="bg-primary text-on-primary grid size-8 shrink-0 place-items-center rounded-md text-sm font-medium uppercase">{username[0]}</span>
-        {#if !small}
-          <span class="min-w-0 flex-1">
-            <span class="block truncate text-sm font-medium" title={username}>{username}</span>
-            <span class="text-muted-ink block text-xs">{role === 'admin' ? 'Admin' : 'Viewer'}</span>
-          </span>
-          <span class="text-muted-ink"><Icon name="updown" /></span>
-        {/if}
-      </span>
+      <span class="bg-primary text-on-primary grid size-7 place-items-center rounded-full text-xs font-medium uppercase">{username[0]}</span>
+    {/snippet}
+    {#snippet top()}
+      <p class="border-b px-3 py-2">
+        <span class="block truncate text-sm font-medium" title={username}>{username}</span>
+        <span class="text-muted-ink block text-xs">{role === 'admin' ? 'Admin' : 'Viewer'}</span>
+      </p>
     {/snippet}
     {@render choice('/account', 'Your account', 'user')}
     {#if store.agents}{@render choice('/agents', 'AI agents', 'agent')}{/if}
@@ -42,7 +33,6 @@
     {/if}
     {#snippet bottom()}
       <button type="button" role="menuitem" tabindex="-1" class="menu-item" onclick={logout}><Icon name="logout" />Log out</button>
-      <p class="text-muted-ink px-2 pt-1.5 pb-1 text-xs">Temuku {store.me?.version}</p>
     {/snippet}
   </Menu>
 {/if}

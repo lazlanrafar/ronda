@@ -4,10 +4,9 @@
   import { isAdmin, store } from '../../store.svelte'
   import type { ServerSummary } from '../../types'
   import Icon, { type IconName } from '../atoms/icon.svelte'
-  import UserMenu from '../molecules/user-menu.svelte'
 
   /** folded: icons only. */
-  let { current, logout, folded = false }: { current: ServerSummary | undefined; logout: () => void; folded?: boolean } = $props()
+  let { current, folded = false }: { current: ServerSummary | undefined; folded?: boolean } = $props()
 
   const path = $derived(route.current.path)
   const project = $derived(projectRoute(path))
@@ -45,4 +44,4 @@
     {/if}
   {/if}
 </nav>
-<div class="pb-[max(0.5rem,env(safe-area-inset-bottom))] {folded ? 'grid justify-center pt-2' : 'p-2'}"><UserMenu {logout} small={folded} /></div>
+{#if !folded && store.me?.version}<p class="text-muted-ink px-4 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] text-xs">Temuku {store.me.version}</p>{/if}

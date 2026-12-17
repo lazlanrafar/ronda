@@ -323,7 +323,7 @@
     @apply hover:bg-muted aria-expanded:bg-muted relative grid size-10 shrink-0 place-items-center rounded-lg lg:size-8;
   }
   .menu-item {
-    @apply flex min-h-10 w-full items-center gap-2.5 rounded-md px-2 text-left text-sm;
+    @apply flex min-h-10 w-full items-center gap-2 rounded-md px-2 text-left text-sm lg:min-h-8;
     &:hover,
     &:focus-visible {
       background: var(--c-muted);
