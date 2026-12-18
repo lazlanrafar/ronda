@@ -15,7 +15,8 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Default)]
 pub struct Vars {
     pub env: BTreeMap<String, String>,
-    /// HOST, PORT and DOMAIN of an app. An env value of the same name wins.
+    /// HOST, PORT and DOMAIN of an app, and what a database that Temuku runs offers, which references its own env.
+    /// An env value of the same name wins.
     pub offers: BTreeMap<String, String>,
 }
 
@@ -164,7 +165,7 @@ impl<'a> Walk<'a> {
         // In a service of another project, `${db.KEY}` and `${shared.KEY}` mean those of that project.
         let project = service.split_once('.').map(|(project, _)| project);
         let (mut text, mut below) = (String::new(), 0);
-        if let Some(raw) = vars.env.get(key) {
+        if let Some(raw) = vars.env.get(key).or_else(|| vars.offers.get(key)) {
             self.path.push((service, key));
             for (_, token) in tokens(raw) {
                 match token {
@@ -190,8 +191,6 @@ impl<'a> Walk<'a> {
                 }
             }
             self.path.pop();
-        } else if let Some(offered) = vars.offers.get(key) {
-            text += offered;
         } else {
             return broken("names a variable that does not exist");
         }

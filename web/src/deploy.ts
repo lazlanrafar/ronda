@@ -68,7 +68,7 @@ export const DEFAULTS: AppSettings = {
 }
 
 export function settingsOf(c: AppConfig): AppSettings {
-  const { env_keys: _, file_paths: __, pending: ___, token: ____, tag: _____, refs: ______, changes: _______, ...settings } = c
+  const { env_keys: _, file_paths: __, pending: ___, token: ____, tag: _____, refs: ______, changes: _______, address: ________, ...settings } = c
   return settings
 }
 

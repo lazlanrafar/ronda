@@ -6,7 +6,7 @@ use crate::{
     db,
     connections,
     deploy::{self, actor, Activity, Deploy, DeployApp, Row, Asker, CI},
-    deployer, monitor, projects, App, Shared, VERSION,
+    deployer, managed, monitor, projects, App, Shared, VERSION,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -257,6 +257,9 @@ pub async fn update(
 /// The one way to other settings, for the web app and for proposals. Returns whether the app has another name now.
 /// The caller works out afterwards what waits.
 pub fn change_settings(app: &App, conn: &Connection, user: User, row: &Row, mut body: Map<String, Value>) -> Result<bool, ApiError> {
+    if row.managed.is_some() {
+        managed::check_change(&body)?;
+    }
     let by = actor(conn, user)?;
     let name = text(&mut body, "name")?.unwrap_or_else(|| row.name.clone());
     let image = text(&mut body, "image")?.unwrap_or_else(|| row.image.clone());
@@ -343,6 +346,10 @@ pub fn change_secrets(
     set: BTreeMap<String, String>,
     remove: &[String],
 ) -> Result<(), ApiError> {
+    // Somebody who sets them could also choose the password, which the hub alone may know.
+    if row.managed.is_some() {
+        return Err(managed::refused("The variables and files of a database that Temuku runs are made by Temuku. Regenerate its password in its Connection section."));
+    }
     let mut secrets = projects::secrets(app, conn, projects::Owner::Service(row.id))?;
     let values = if kind == "env" { &mut secrets.env } else { &mut secrets.files };
     if let Some(what) = projects::edit(kind, values, set, remove) {
@@ -357,6 +364,9 @@ pub fn change_secrets(
 #[derive(Deserialize)]
 pub struct Typed {
     name: String,
+    /// Deletes the volumes too, only for a database that Temuku runs.
+    #[serde(default)]
+    data: bool,
 }
 
 /// Waits for the deployer. Without one the app stays: it would go on running with nobody who knows about it.
@@ -376,9 +386,16 @@ pub async fn delete(
             if body.name != row.name {
                 return Err(ApiError::bad("wrong_name", "Type the name of the app to delete it."));
             }
+            if body.data && row.managed.is_none() {
+                return Err(ApiError::bad("invalid_body", "Only the data of a database that Temuku runs can be deleted here. Volumes of an app stay on the server."));
+            }
+            // An older deployer could not read the order at all.
+            if body.data && deploy::outdated(&tx, row.server_id)? {
+                return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old to delete data. Update it with its install command first."));
+            }
             projects::check_unused(&tx, row.project_id, row.id, &row.name)?;
             let by = actor(&tx, user)?;
-            deploy::note(&tx, row.server_id, Some(&row.title()), &by, "delete asked", app.now())?;
+            deploy::note(&tx, row.server_id, Some(&row.title()), &by, if body.data { "delete with its data asked" } else { "delete asked" }, app.now())?;
             let touched = "SELECT 1 FROM deploys WHERE app_id = ? AND started_at IS NOT NULL";
             if !tx.prepare_cached(touched)?.exists([row.id])? {
                 // Nothing of it ever reached the server.
@@ -392,6 +409,7 @@ pub async fn delete(
                 return Err(deployer::offline());
             }
             let job = deploy::ask_action(app, &tx, &row, "remove", &Asker::of(&tx, user)?)?;
+            tx.execute("UPDATE deploys SET with_data = ? WHERE id = ?", params![body.data, job])?;
             tx.commit()?;
             deploy::publish(app, &conn, row.id)?;
             deployer::wake(app, row.server_id);
@@ -409,6 +427,51 @@ pub async fn delete(
             return Ok((StatusCode::ACCEPTED, Json(Some(deploy))));
         }
     }
+}
+
+#[derive(Serialize)]
+pub struct Regenerated {
+    deploy: Option<Deploy>,
+    /// `PROJECT/NAME` of the apps that wait for the new password now.
+    users: Vec<String>,
+}
+
+/// A new password for a database that Temuku runs, kept in the vault. It is deployed at once (Postgres sets it after the
+/// start, Redis reads it from its new config file), so the apps that use it only wait to be applied.
+pub async fn regenerate(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Regenerated>, ApiError> {
+    app.blocking(move |app| {
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let row = deploy::find(&tx, user, &id)?;
+        let kind = row.managed.clone().ok_or_else(|| ApiError::bad("not_managed", "Only a database that Temuku runs has a password that Temuku makes."))?;
+        let secrets = projects::secrets(app, &tx, projects::Owner::Service(row.id))?;
+        deploy::set_secrets(app, &tx, row.id, &row.config, &managed::with_password(&kind, secrets, &managed::password()))?;
+        let by = actor(&tx, user)?;
+        deploy::note(&tx, row.server_id, Some(&row.title()), &by, "password regenerated", app.now())?;
+        deploy::tell(&tx, row.server_id, Some(&row.title()), &by, "password regenerated", "env", app.now())?;
+        let different = projects::refresh(app, &tx, row.project_id)?;
+        let users = different.iter().filter(|other| **other != row.id).map(|other| deploy::find(&tx, user, &other.to_string()).map(|r| r.title())).collect::<Result<_, _>>()?;
+        let job = match (row.current_id, row.tag.as_deref()) {
+            (Some(_), Some(tag)) => {
+                let loaded = projects::load(app, &tx, row.project_id)?;
+                let (job, _) = deploy::ask_deploy(app, &tx, &row, &loaded, tag, &Asker::of(&tx, user)?, false)?;
+                deploy::note(&tx, row.server_id, Some(&row.title()), &by, &format!("deploy of {tag} asked"), app.now())?;
+                Some(job)
+            }
+            // Never deployed: the first deploy brings it.
+            _ => None,
+        };
+        tx.commit()?;
+        for other in different.iter().filter(|other| **other != row.id) {
+            deploy::publish(app, &conn, *other)?;
+        }
+        let deploy = match job {
+            Some(job) => Some(queued(app, &conn, &row, job)?),
+            None => deploy::publish(app, &conn, row.id).map(|()| None)?,
+        };
+        Ok(Json(Regenerated { deploy, users }))
+    })
+    .await
 }
 
 // ---- deploys

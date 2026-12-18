@@ -10,7 +10,7 @@
   import Icon from '../../components/atoms/icon.svelte'
   import ServiceVariables from '../../components/organisms/service/service-variables.svelte'
   import { PROJECT_SETTINGS, serverHref, serviceHref } from '../../nav'
-  import { EXTERNALS, offers } from '../../projects'
+  import { appIcon, EXTERNALS, offers } from '../../projects'
   import { go } from '../../router.svelte'
   import { loadProjects, store } from '../../store.svelte'
   import type { Project } from '../../types'
@@ -65,7 +65,7 @@
   </Form>
 {/snippet}
 {#snippet danger()}
-  {@const services = [...project.apps.map((a) => ({ id: a.id, name: a.name, icon: 'coolify' as const, note: 'App' })), ...project.externals.map((e) => ({ id: e.id, name: e.name, icon: EXTERNALS[e.icon].icon, note: `${EXTERNALS[e.icon].label}, outside of Temuku` }))]}
+  {@const services = [...project.apps.map((a) => ({ id: a.id, name: a.name, icon: appIcon(a), note: a.managed ? `${EXTERNALS[a.managed].label}, run by Temuku` : 'App' })), ...project.externals.map((e) => ({ id: e.id, name: e.name, icon: EXTERNALS[e.icon].icon, note: `${EXTERNALS[e.icon].label}, outside of Temuku` }))]}
   <div class="grid gap-3">
     <h3 class="font-medium">Manage services</h3>
     <p class="caution"><Icon name="alert" /><span>A removed app stops, and its domains, variables, files and history are gone. Volumes stay on the server.</span></p>

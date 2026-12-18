@@ -136,7 +136,7 @@
 {#if error}<p role="alert" class="alert mb-3">{error}</p>{/if}
 <ul class="grid gap-3" aria-label="Now">
   {#each now as d (d.id)}{@render card(d)}{:else}
-    <li class="text-muted-ink py-4 text-[13px]">{loaded ? 'Nothing was deployed yet. Set the tag in the settings, then deploy the changes.' : 'Loading deploys.'}</li>
+    <li class="text-muted-ink py-4 text-[13px]">{loaded ? (app.managed ? 'Nothing was deployed yet. Apply the changes to start it.' : 'Nothing was deployed yet. Set the tag in the settings, then deploy the changes.') : 'Loading deploys.'}</li>
   {/each}
 </ul>
 

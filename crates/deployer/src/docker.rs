@@ -223,8 +223,30 @@ pub struct Create {
     pub env: Vec<String>,
     pub labels: BTreeMap<String, String>,
     pub stop_timeout: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<Healthcheck>,
     pub host_config: HostConfig,
     pub networking_config: Networking,
+}
+
+/// Run by Docker inside the container without a shell. Every second while it starts, then every 30 seconds.
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Healthcheck {
+    pub test: Vec<String>,
+    pub interval: u64,
+    pub timeout: u64,
+    pub retries: u32,
+    pub start_period: u64,
+    pub start_interval: u64,
+}
+
+impl Healthcheck {
+    pub fn of(args: &[String], start_secs: u32) -> Option<Self> {
+        let s = |secs: u64| secs * 1_000_000_000;
+        let test = ["CMD".to_string()].into_iter().chain(args.iter().cloned()).collect();
+        (!args.is_empty()).then(|| Self { test, interval: s(30), timeout: s(5), retries: 3, start_period: s(start_secs.into()), start_interval: s(1) })
+    }
 }
 
 #[derive(Serialize)]
@@ -408,6 +430,8 @@ pub struct Listed {
     pub status: String,
     #[serde(rename = "ImageID", default)]
     pub image_id: String,
+    #[serde(default)]
+    pub network_settings: Option<NetworkSettings>,
 }
 
 impl Listed {
@@ -419,6 +443,11 @@ impl Listed {
     }
     pub fn name(&self) -> &str {
         self.names.iter().flatten().next().map_or("", |n| n.trim_start_matches('/'))
+    }
+    /// On that network, while Docker knows one.
+    pub fn address(&self, network: &str) -> Option<String> {
+        let ip = &self.network_settings.as_ref()?.networks.as_ref()?.get(network)?.ip;
+        (!ip.is_empty()).then(|| ip.clone())
     }
 }
 
@@ -484,6 +513,46 @@ pub fn remove(name: &str) -> Result<()> {
     }
 }
 
+/// Runs a command in a running container without a shell and waits at most `limit` for its exit code. Its output stays
+/// in the container: it could hold a secret.
+pub fn exec(name: &str, cmd: &[String], limit: Duration) -> Result<i64> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct New<'a> {
+        cmd: &'a [String],
+        attach_stdout: bool,
+        attach_stderr: bool,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Made {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Seen {
+        running: bool,
+        exit_code: Option<i64>,
+    }
+    let made: Made = json(open("POST", &format!("/containers/{name}/exec"), "", Some(bytes(&New { cmd, attach_stdout: false, attach_stderr: false })?), QUICK)?)?;
+    // An id of Docker, not of the hub, but it goes into a path.
+    if !made.id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(Error::Unreachable("an exec id that cannot be used".into()));
+    }
+    send("POST", &format!("/exec/{}/start", made.id), Some(br#"{"Detach":true}"#.to_vec()), QUICK)?;
+    let until = Instant::now() + limit;
+    loop {
+        let seen: Seen = get(&format!("/exec/{}/json", made.id))?;
+        if !seen.running {
+            return Ok(seen.exit_code.unwrap_or(-1));
+        }
+        if Instant::now() >= until {
+            return Err(Error::Stopped(format!("it did not end within {} seconds", limit.as_secs())));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 // ---- volumes
 
 /// Makes sure the volume exists and is one that we made: another one could hide a folder of the server.
@@ -508,6 +577,39 @@ pub fn volume(name: &str, app: &str) -> Result<()> {
     } else {
         Err(Error::Refused { status: 409, message: format!("the volume {name} exists and was not made by Temuku") })
     }
+}
+
+/// Deletes the volumes of an app that we made, with all their data. Only asked for a database that Temuku runs.
+pub fn remove_volumes(app: &str) -> Result<usize> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Listed {
+        volumes: Option<Vec<Found>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Found {
+        name: String,
+        driver: String,
+        labels: Option<BTreeMap<String, String>>,
+        options: Option<BTreeMap<String, String>>,
+    }
+    // {"label":["temuku.app=APP"]}; the name passed `check`.
+    let found: Listed = get(&format!("/volumes?filters=%7B%22label%22%3A%5B%22temuku.app%3D{app}%22%5D%7D"))?;
+    let wanted = BTreeMap::from([(APP.to_string(), app.to_string()), (MANAGED.to_string(), "true".to_string())]);
+    // As `volume` checks it: one with other labels or options could hide a folder of the server.
+    let ours = found.volumes.unwrap_or_default().into_iter().filter(|v| {
+        v.name.strip_prefix(&format!("temuku-{app}-")).is_some_and(check::name) && v.labels.as_ref() == Some(&wanted) && v.driver == "local" && v.options.as_ref().is_none_or(|o| o.is_empty())
+    });
+    let mut removed = 0;
+    for v in ours {
+        match send("DELETE", &format!("/volumes/{}", v.name), None, Duration::from_secs(60)) {
+            Err(e) if e.missing() => {}
+            other => other.map(drop)?,
+        }
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 // ---- logs

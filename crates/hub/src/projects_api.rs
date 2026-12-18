@@ -4,7 +4,7 @@ use crate::{
     auth::User,
     deploy::{self, Deploy, DeployApp},
     deploy_api::{quietly, text, EnvChange},
-    monitor,
+    managed, monitor,
     projects::{self, External, Owner, Project, Summary, View},
     App, Shared,
 };
@@ -232,13 +232,17 @@ pub async fn create_app(
 
 /// The one way to a new app, for the web app and for proposals. The caller works out afterwards what waits.
 pub fn add_app(app: &App, conn: &Connection, user: User, project: &Project, mut body: Map<String, Value>) -> Result<i64, ApiError> {
-    let (name, image) = (text(&mut body, "name")?.unwrap_or_default(), text(&mut body, "image")?.unwrap_or_default());
-    let tag = text(&mut body, "tag")?;
     let mut place = |key: &str| match body.remove(key) {
         None => Ok(0),
         Some(n) => n.as_i64().ok_or_else(|| ApiError::bad("invalid_place", "Use whole numbers from -20000 to 20000 for x and y.")),
     };
     let (x, y) = (place("x")?, place("y")?);
+    let name = text(&mut body, "name")?.unwrap_or_default();
+    if let Some(choice) = text(&mut body, "managed")? {
+        return add_managed(app, conn, user, project, &name, &choice, (x, y), body);
+    }
+    let image = text(&mut body, "image")?.unwrap_or_default();
+    let tag = text(&mut body, "tag")?;
     let config = deploy::Config::default().with(body, &[])?;
     let id = projects::add_service(conn, project.id, &name, x, y)?;
     deploy::create(conn, project, id, &name, &image, tag.as_deref(), &config)?;
@@ -247,6 +251,25 @@ pub fn add_app(app: &App, conn: &Connection, user: User, project: &Project, mut 
     let names: Vec<&str> = settings.iter().map(|c| c.what.as_str()).collect();
     let set = if names.is_empty() { String::new() } else { format!(", set: {}", names.join(", ")) };
     deploy::note(conn, project.server_id, Some(&title), &deploy::actor(conn, user)?, &format!("app added with the image {image}{set}"), app.now())?;
+    Ok(id)
+}
+
+/// A database that Temuku runs: everything but its name and place comes from `managed::make`, its password too.
+#[allow(clippy::too_many_arguments)]
+fn add_managed(app: &App, conn: &Connection, user: User, project: &Project, name: &str, choice: &str, (x, y): (i64, i64), body: Map<String, Value>) -> Result<i64, ApiError> {
+    if let Some(key) = body.keys().next() {
+        return Err(managed::refused(&format!("{} is set by Temuku for a database it runs. Send only name, managed, x and y.", deploy::plain(key))));
+    }
+    let made = managed::make(choice)?;
+    if deploy::outdated(conn, project.server_id)? {
+        return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old to run a database. Update it with its install command first."));
+    }
+    let id = projects::add_service(conn, project.id, name, x, y)?;
+    deploy::create(conn, project, id, name, made.image, Some(made.tag), &made.config)?;
+    conn.execute("UPDATE deploy_apps SET managed = ? WHERE id = ?", rusqlite::params![made.kind, id])?;
+    deploy::set_secrets(app, conn, id, &made.config, &made.secrets)?;
+    let title = format!("{}/{name}", project.name);
+    deploy::note(conn, project.server_id, Some(&title), &deploy::actor(conn, user)?, &format!("database added with the image {}:{}", made.image, made.tag), app.now())?;
     Ok(id)
 }
 

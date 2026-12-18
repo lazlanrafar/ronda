@@ -158,7 +158,7 @@ impl Deployer {
         }
         let result = match action {
             Action::Deploy(spec) => return self.deploy(&folder, &mut state, job, app, &spec),
-            Action::Remove => self.remove(&folder, &mut state, job, app),
+            Action::Remove { data } => self.remove(&folder, &mut state, job, app, data),
             other => self.control(&state, job, app, other),
         };
         self.finish(&folder, &mut state, result.unwrap_or_else(|why| failed(job, &why)));
@@ -284,6 +284,17 @@ impl Deployer {
         self.healthy(&name, spec).inspect_err(|_| keep_log(folder, &name)).map_err(|why| {
             format!("{why} The end of its log is in {} on the server.", folder.path.join("failed.log").display())
         })?;
+        if !spec.after_start.is_empty() {
+            let why = match docker::exec(&name, &spec.after_start, Duration::from_secs(spec.health_secs.into())) {
+                Ok(0) => None,
+                Ok(code) => Some(format!("ended with exit code {code}")),
+                Err(e) => Some(format!("could not run. {e}")),
+            };
+            if let Some(why) = why {
+                keep_log(folder, &name);
+                return Err(format!("The command after the start {why}, so the new version does not serve. The log of the container is in {} on the server.", folder.path.join("failed.log").display()));
+            }
+        }
 
         let one = lock(&self.switch);
         self.domains_free(app, spec)?;
@@ -573,6 +584,7 @@ impl Deployer {
         let mut create = self.create(app, &version.job.to_string(), version, host, true);
         create.cmd = spec.command.clone();
         create.env = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        create.healthcheck = docker::Healthcheck::of(&spec.health_cmd, spec.health_secs);
         create
     }
 
@@ -586,6 +598,7 @@ impl Deployer {
             env: vec![],
             labels: labels.map(|(k, v)| (k.to_string(), v.to_string())).into(),
             stop_timeout: version.stop_secs,
+            healthcheck: None,
             host_config,
             networking_config: Networking { endpoints_config: BTreeMap::from([(self.cfg.network.clone(), Endpoint { aliases })]) },
         }
@@ -710,7 +723,7 @@ impl Deployer {
     }
 
     /// Without its domains first, so that nobody is sent to a container that stops. Volumes stay.
-    fn remove(&self, folder: &Folder, state: &mut State, job: i64, app: &str) -> Result<JobResult, String> {
+    fn remove(&self, folder: &Folder, state: &mut State, job: i64, app: &str, data: bool) -> Result<JobResult, String> {
         route::write(&self.cfg, app, None).map_err(|e| format!("The route file cannot be removed ({e})."))?;
         if let Some((c, domain)) = state.current.as_ref().and_then(|c| Some((c, c.domains.first()?))) {
             let until = Instant::now() + route::CONFIRM;
@@ -735,7 +748,12 @@ impl Deployer {
         }
         // What Docker did not remove yet is tried again by the next cleanup.
         *state = State { images: left, ..State::default() };
-        Ok(JobResult { job, ok: true, message: format!("{app} was removed. Its volumes are still on the server."), digest: None, warnings: vec![] })
+        let message = match data {
+            // Its containers are gone, so a volume that Docker keeps is used by somebody else: asking again finishes it.
+            true => docker::remove_volumes(app).map(|n| format!("{app} was removed with its data ({n} volumes).")).map_err(|e| format!("{app} was removed, but its data was not deleted. {e}. Delete it again."))?,
+            false => format!("{app} was removed. Its volumes are still on the server."),
+        };
+        Ok(JobResult { job, ok: true, message, digest: None, warnings: vec![] })
     }
 
     pub fn hello(&self) -> FromDeployer {
@@ -754,23 +772,25 @@ impl Deployer {
     pub fn apps(&self) -> Vec<AppState> {
         let containers = docker::ours();
         let status = |app: &str, job: i64| {
-            let Ok(all) = &containers else { return (AppStatus::Unknown, None) };
-            match all.iter().find(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&job.to_string())) {
-                Some(c) if c.state == "restarting" || c.status.contains("(unhealthy)") => (AppStatus::Failing, None),
-                Some(c) if c.state == "running" => (AppStatus::Running, None),
+            let Ok(all) = &containers else { return (AppStatus::Unknown, None, None) };
+            let found = all.iter().find(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&job.to_string()));
+            let address = found.filter(|c| c.state == "running").and_then(|c| c.address(&self.cfg.network));
+            match found {
+                Some(c) if c.state == "restarting" || c.status.contains("(unhealthy)") => (AppStatus::Failing, None, address),
+                Some(c) if c.state == "running" => (AppStatus::Running, None, address),
                 // "Exited (1) 5 minutes ago", also after Docker gave up restarting it.
-                Some(c) => (AppStatus::Stopped, c.status.strip_prefix("Exited (").and_then(|s| s.split_once(')')?.0.parse().ok())),
-                None => (AppStatus::Stopped, None),
+                Some(c) => (AppStatus::Stopped, c.status.strip_prefix("Exited (").and_then(|s| s.split_once(')')?.0.parse().ok()), None),
+                None => (AppStatus::Stopped, None, None),
             }
         };
         let known = state::apps(&self.cfg.state).into_iter().filter_map(|app| {
             let loaded = state::load(&self.cfg.state.join("apps").join(&app));
             match loaded {
                 Ok(s) => s.current.map(|c| {
-                    let (status, exit_code) = status(&app, c.job);
-                    AppState { status, exit_code, job: Some(c.job), app }
+                    let (status, exit_code, address) = status(&app, c.job);
+                    AppState { status, exit_code, job: Some(c.job), app, address }
                 }),
-                Err(_) => Some(AppState { app, status: AppStatus::Unknown, job: None, exit_code: None }),
+                Err(_) => Some(AppState { app, status: AppStatus::Unknown, job: None, exit_code: None, address: None }),
             }
         });
         known.collect()
@@ -947,7 +967,7 @@ fn allowed(cfg: &Config, app: &str, s: &Spec) -> Result<(), String> {
     if let Some(p) = s.blocked_paths.iter().find(|p| check::hides_proof(p) && !s.domains.is_empty()) {
         return Err(format!("The path {p} cannot be closed, because Temuku asks below it whether a new version serves. Take it out of the closed paths, then deploy again."));
     }
-    if !check::command(&s.pre_deploy) || !check::command(&s.command) || !check::restart(s.restart) {
+    if ![&s.pre_deploy, &s.command, &s.health_cmd, &s.after_start].iter().all(|c| check::command(c)) || !check::restart(s.restart) {
         return no("A command or the restart policy");
     }
     if !check::cron(&s.cron) {
@@ -1024,6 +1044,8 @@ mod tests {
             ("memory_mb", json!(1)),
             ("milli_cpus", json!(0)),
             ("command", json!(["web\0--evil"])),
+            ("health_cmd", json!([""])),
+            ("after_start", json!(vec!["a"; 51])),
             ("pre_deploy", json!([""])),
             ("pre_deploy", json!(vec!["a"; 51])),
             ("restart", json!({ "policy": "on_failure", "retries": 0 })),
@@ -1154,11 +1176,50 @@ mod tests {
     }
 
     #[test]
+    fn a_database_gets_its_health_check_and_its_command_after_the_start() {
+        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let more = [("health_cmd", json!(["pg_isready", "-h", "127.0.0.1"])), ("after_start", json!(["psql", "-f", "/etc/temuku/password.sql"]))];
+        let r = second_with(&fake, &more);
+        assert!(r.ok, "{r:?}");
+        let all = fake.containers.lock().unwrap();
+        let check = &all.iter().find(|c| c["Id"] == "id-2").unwrap()["Body"]["Healthcheck"];
+        assert_eq!((&check["Test"], &check["StartInterval"]), (&json!(["CMD", "pg_isready", "-h", "127.0.0.1"]), &json!(1_000_000_000)));
+        drop(all);
+
+        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let r = second_with(&fake, &[("after_start", json!(["false"]))]);
+        assert!(!r.ok && r.message.starts_with("The command after the start ended with exit code 1") && r.message.ends_with("v1 is still the active version."), "{r:?}");
+        assert!(runs(&fake, 1) && fake.find(2).is_none());
+        assert!(fake.containers.lock().unwrap()[0]["Body"].get("Healthcheck").is_none(), "an app without one keeps that of its image");
+    }
+
+    #[test]
+    fn only_a_removal_with_data_deletes_volumes_and_only_ours() {
+        for data in [false, true] {
+            let asked = Arc::new(Mutex::new(vec![]));
+            let seen = asked.clone();
+            let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], move |a| {
+                seen.lock().unwrap().push(a.to_string());
+                None
+            });
+            assert!(second(&fake, &[]).ok);
+            fake.deployer.work(3, "shop", Action::Remove { data });
+            let r = state::load(&fake.deployer.cfg.state.join("apps/shop")).unwrap().last.unwrap();
+            let deleted: Vec<String> = asked.lock().unwrap().iter().filter(|a| a.starts_with("DELETE /volumes/")).cloned().collect();
+            assert!(r.ok, "{r:?}");
+            match data {
+                true => assert_eq!((deleted, r.message.as_str()), (vec!["DELETE /volumes/temuku-shop-data".to_string()], "shop was removed with its data (1 volumes).")),
+                false => assert!(deleted.is_empty() && r.message.contains("volumes are still on the server"), "{deleted:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_stopped_app_says_how_it_ended() {
         let fake = Fake::start(vec![container(1, "temuku-shop-1", "exited", "Exited (1) 5 seconds ago")], |_| None);
         let version = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Never, cron: vec![] };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
-        assert_eq!(fake.deployer.apps(), [AppState { app: "shop".into(), status: AppStatus::Stopped, job: Some(1), exit_code: Some(1) }]);
+        assert_eq!(fake.deployer.apps(), [AppState { app: "shop".into(), status: AppStatus::Stopped, job: Some(1), exit_code: Some(1), address: None }]);
     }
 
     #[test]

@@ -4,9 +4,10 @@
   import { arrange } from '../../../canvas'
   import { allowed, changes, DEFAULTS, fromDraft, toDraft } from '../../../deploy'
   import { serviceHref } from '../../../nav'
-  import { EXTERNALS, fromAddress, splitImage, type Service } from '../../../projects'
+  import { DATABASES, EXTERNALS, fromAddress, splitImage, type Database, type Service } from '../../../projects'
   import Button from '../../atoms/button.svelte'
   import Input from '../../atoms/input.svelte'
+  import Segmented from '../../atoms/segmented.svelte'
   import { go } from '../../../router.svelte'
   import type { DeployApp, DeployOverview, External, ExternalIcon, NewApp, Project } from '../../../types'
   import ServiceAddressFields from './service-address-fields.svelte'
@@ -23,11 +24,13 @@
   const id = $props.id()
   const server = $derived(project.server_id)
   const base = $derived(`/projects/${encodeURIComponent(project.id)}`)
-  const choices: { key: 'app' | ExternalIcon; label: string; note: string; icon: IconName }[] = [
+  type Kind = 'app' | 'database' | ExternalIcon
+  const choices: { key: Kind; label: string; note: string; icon: IconName }[] = [
     { key: 'app', label: 'Container image', note: 'An app that Temuku deploys', icon: 'image' },
+    { key: 'database', label: 'Database', note: 'PostgreSQL or Redis, run by Temuku', icon: 'volume' },
     ...(Object.entries(EXTERNALS) as [ExternalIcon, (typeof EXTERNALS)[ExternalIcon]][]).map(([key, e]) => ({ key, label: e.label, note: 'Runs already, connect it', icon: e.icon })),
   ]
-  let kind = $state<'app' | ExternalIcon | null>(null)
+  let kind = $state<Kind | null>(null)
   let find = $state('')
   const shown = $derived(choices.filter((c) => `${c.label} ${c.note} database docker`.toLowerCase().includes(find.trim().toLowerCase())))
 
@@ -48,11 +51,20 @@
   const source = $derived(splitImage(image))
   const refused = $derived(!!images && source.image.includes('/') && !allowed(source.image, images))
   const taken = $derived(name === 'shared' || services.some((s) => s.name === name))
+  let database = $state<Database>('postgres')
+  const db = $derived(DATABASES[database])
+  const DB_LABELS = Object.fromEntries(Object.entries(DATABASES).map(([k, d]) => [k, d.label])) as Record<Database, string>
+  /** The name follows the choice until somebody types another. */
+  function pickDatabase(next: Database) {
+    if (!name || name === db.kind) name = services.some((s) => s.name === DATABASES[next].kind) ? '' : DATABASES[next].kind
+    database = next
+  }
 
-  async function choose(key: 'app' | ExternalIcon, e: Event) {
+  async function choose(key: Kind, e: Event) {
     const root = (e.currentTarget as HTMLElement).closest('dialog')
     kind = key
-    if (key !== 'app' && key !== 'other' && !services.some((s) => s.name === key)) name = key
+    if (key === 'database') pickDatabase(database)
+    else if (key !== 'app' && key !== 'other' && !services.some((s) => s.name === key)) name = key
     await tick()
     root?.querySelector<HTMLElement>('form:not([method]) input')?.focus()
   }
@@ -66,6 +78,10 @@
       const app = await api<DeployApp>('POST', `${base}/apps`, body)
       put(app)
       go(`${serviceHref(project.id, app.id)}?tab=variables`)
+    } else if (kind === 'database') {
+      const app = await api<DeployApp>('POST', `${base}/apps`, { name, managed: database, ...place() })
+      put(app)
+      go(serviceHref(project.id, app.id))
     } else {
       const made = await api<External>('POST', `${base}/externals`, { name, icon: kind, container: container.trim() || null, ...place() })
       putExternal(made)
@@ -78,7 +94,7 @@
   }
 </script>
 
-<Modal title={kind === null ? 'Add a service' : kind === 'app' ? 'Container image' : `Connect ${EXTERNALS[kind].label}`} {onclose}>
+<Modal title={kind === null ? 'Add a service' : kind === 'app' ? 'Container image' : kind === 'database' ? 'Database' : `Connect ${EXTERNALS[kind].label}`} {onclose}>
   {#if kind === null}
     <SearchInput class="mb-3" bind:value={find} placeholder="What would you like to add?" aria-label="Find a kind of service" />
     <ul class="grid gap-0.5">
@@ -95,7 +111,14 @@
       {/each}
     </ul>
   {:else}
-    <Form run={create} action={kind === 'app' ? 'Add app' : 'Connect'} disabled={!name || taken || (kind === 'app' ? !source.image : !!address.trim() && !fromAddress(kind, address))}>
+    <Form run={create} action={kind === 'app' ? 'Add app' : kind === 'database' ? 'Add database' : 'Connect'} disabled={!name || taken || (kind === 'app' ? !source.image : kind !== 'database' && !!address.trim() && !fromAddress(kind, address))}>
+      {#if kind === 'database'}
+        <div class="grid gap-1">
+          <Segmented label="Database" options={DB_LABELS} value={database} onpick={pickDatabase} />
+          <span class="text-muted-ink text-xs">{db.note} This choice cannot be changed later.</span>
+          {#if images && !allowed(db.image, images)}<span class="text-warn text-xs break-words">This server does not allow {db.image} yet. Add it to TEMUKU_IMAGES on the Deploy page of the server, or its deploys fail.</span>{/if}
+        </div>
+      {/if}
       {#if kind === 'app'}
         <label class="grid gap-1">
           <span>Image</span>
@@ -106,13 +129,15 @@
       {/if}
       <label class="grid gap-1">
         <span>Name</span>
-        <Input bind:value={name} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="a-z, 0-9 and dashes inside" maxlength={40} placeholder={kind === 'app' ? 'shop' : kind} autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <Input bind:value={name} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="a-z, 0-9 and dashes inside" maxlength={40} placeholder={kind === 'app' ? 'shop' : kind === 'database' ? db.kind : kind} autocomplete="off" autocapitalize="off" spellcheck="false" />
         {#if taken}<span class="text-bad text-xs">This project has a service with this name already.</span>
         {:else}<span class="text-muted-ink text-xs">Others use its variables as <code>{'${'}{name || 'name'}.KEY}</code>.</span>{/if}
       </label>
       {#if kind === 'app'}
         <ServiceAppFields bind:draft part="basic" />
         <p class="text-muted-ink text-xs">Nothing runs yet. Add its variables next, then deploy.</p>
+      {:else if kind === 'database'}
+        <p class="text-muted-ink text-xs">Temuku makes its password and settings. Nothing runs yet: apply the changes to start it.</p>
       {:else}
         {#if EXTERNALS[kind].address}<ServiceAddressFields icon={kind} bind:value={address} />{/if}
         <ServiceContainerField server={project.server_id} bind:value={container} />

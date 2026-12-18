@@ -29,8 +29,11 @@ pub enum Action {
     Restart,
     Stop,
     Start,
-    /// Containers, route and files. Volumes stay: only somebody on the server can delete data.
-    Remove,
+    /// Containers, route and files. Volumes stay unless `data`: that is only asked for a database that Temuku runs.
+    Remove {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        data: bool,
+    },
 }
 
 /// Everything one version of an app needs. A rollback is a deploy of an earlier one.
@@ -70,12 +73,18 @@ pub struct Spec {
     pub restart: Restart,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cron: Vec<CronJob>,
+    /// Docker's own health check of the container, run without a shell, like `pg_isready`. Arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub health_cmd: Vec<String>,
+    /// Runs in the new container once it is healthy, before it serves, like setting a password. Arguments, no shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_start: Vec<String>,
 }
 
 impl Spec {
     /// Whether it needs a deployer of 0.6.1 or later.
     pub fn uses_new_fields(&self) -> bool {
-        !self.pre_deploy.is_empty() || !self.command.is_empty() || !self.restart.is_always() || !self.cron.is_empty()
+        !self.pre_deploy.is_empty() || !self.command.is_empty() || !self.restart.is_always() || !self.cron.is_empty() || !self.health_cmd.is_empty() || !self.after_start.is_empty()
     }
 }
 
@@ -255,6 +264,9 @@ pub struct AppState {
     /// How its container ended, when it is stopped. Older deployers do not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
+    /// Its address on the shared network while it runs, so that the owner can reach a database through SSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,6 +466,16 @@ mod tests {
             assert_eq!(serde_json::to_value(&spec).unwrap()[key], value);
         }
         assert!(serde_json::from_value::<Restart>(json!({ "policy": "on_failure", "retries": 3, "privileged": true })).is_err());
+        for (key, value) in [("health_cmd", json!(["pg_isready"])), ("after_start", json!(["psql", "-f", "/x.sql"]))] {
+            let mut json: serde_json::Value = serde_json::from_str(old).unwrap();
+            json[key] = value;
+            assert!(serde_json::from_value::<Spec>(json).unwrap().uses_new_fields(), "{key}");
+        }
+        // A removal that keeps the data is what every deployer reads.
+        assert_eq!(serde_json::to_value(Action::Remove { data: false }).unwrap(), json!({ "do": "remove" }));
+        assert_eq!(serde_json::from_value::<Action>(json!({ "do": "remove" })).unwrap(), Action::Remove { data: false });
+        assert_eq!(serde_json::from_value::<Action>(json!({ "do": "remove", "data": true })).unwrap(), Action::Remove { data: true });
+        assert!(serde_json::from_value::<Action>(json!({ "do": "remove", "volumes": true })).is_err());
     }
 
     #[test]

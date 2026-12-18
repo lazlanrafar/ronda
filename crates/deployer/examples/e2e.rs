@@ -225,7 +225,7 @@ fn deployer() -> Child {
         .envs([
             ("TEMUKU_HUB", "http://127.0.0.1:8090"),
             ("TEMUKU_TOKEN", "tmr_test"),
-            ("TEMUKU_IMAGES", "localhost:5000/acme/*,localhost:5001/acme/*"),
+            ("TEMUKU_IMAGES", "localhost:5000/acme/*,localhost:5001/acme/*,localhost:5000/library/*"),
             ("TEMUKU_ROUTES", ROUTES),
             ("TEMUKU_NETWORK", "coolify"),
             ("TEMUKU_CERT_RESOLVER", "letsencrypt"),
@@ -435,7 +435,7 @@ fn main() {
 
     let t = Test { hub: Hub::start(), job: AtomicI64::new(100), child: Mutex::new(deployer()) };
     let (_, hello) = t.hub.wait("hello", 0, 20, |m| if let FromDeployer::Hello { images, .. } = m { Some(images.clone()) } else { None });
-    assert_eq!(hello, ["localhost:5000/acme/*", "localhost:5001/acme/*"]);
+    assert_eq!(hello, ["localhost:5000/acme/*", "localhost:5001/acme/*", "localhost:5000/library/*"]);
     let neighbour = visit("label.test");
 
     title("first deploy");
@@ -803,6 +803,73 @@ fn main() {
         assert!((40.0..100.0).contains(&rate) && notes > 0);
         (1..=4).for_each(|stream| t.hub.send(json!({ "type": "stop_logs", "stream": stream })));
         t.good("chatty", json!({ "do": "remove" }));
+    }
+
+    if want("postgres") {
+        title("Postgres and Redis that Temuku runs keep their data and take a new password");
+        for image in ["postgres:18-alpine", "redis:8-alpine"] {
+            sh(&format!("docker tag {image} localhost:5000/library/{image} && docker push -q localhost:5000/library/{image}"));
+        }
+        // What the hub makes in crates/hub/src/managed.rs.
+        let postgres = |password: &str| {
+            json!({ "image": "localhost:5000/library/postgres", "tag": "18-alpine", "digest": null, "port": 5432, "domains": [], "blocked_paths": [],
+                "env": { "POSTGRES_USER": "postgres", "POSTGRES_DB": "postgres", "POSTGRES_PASSWORD": password },
+                "files": [{ "path": "/etc/temuku/password.sql", "content": "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\n\\getenv password POSTGRES_PASSWORD\nALTER ROLE postgres PASSWORD :'password';\n" }],
+                "volumes": [{ "name": "data", "path": "/var/lib/postgresql" }], "health_path": null, "health_secs": 120, "single": true, "drain_secs": 0, "stop_secs": 60, "memory_mb": 512, "milli_cpus": null,
+                "health_cmd": ["pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"],
+                "after_start": ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres", "-f", "/etc/temuku/password.sql"] })
+        };
+        let redis = |password: &str| {
+            json!({ "image": "localhost:5000/library/redis", "tag": "8-alpine", "digest": null, "port": 6379, "domains": [], "blocked_paths": [],
+                "env": { "REDISCLI_AUTH": password }, "files": [{ "path": "/etc/temuku/redis.conf", "content": format!("appendonly yes\nrequirepass {password}\n") }],
+                "volumes": [{ "name": "data", "path": "/data" }], "health_path": null, "health_secs": 60, "single": true, "drain_secs": 0, "stop_secs": 30, "memory_mb": 256, "milli_cpus": null,
+                "command": ["redis-server", "/etc/temuku/redis.conf"], "health_cmd": ["redis-cli", "ping"] })
+        };
+        // Like an app on the shared network: by the host name, over TCP, with the password.
+        let ask_pg = |password: &str| {
+            Command::new("sh").args(["-c", &format!("docker run --rm --network coolify -e PGPASSWORD={password} localhost:5000/library/postgres:18-alpine psql -h db -U postgres -tAc 'select x from t'")]).output().unwrap()
+        };
+        let pg_says = |password: &str| String::from_utf8_lossy(&ask_pg(password).stdout).trim().to_string();
+        let redis_says = |password: &str| {
+            let out = Command::new("sh").args(["-c", &format!("docker run --rm --network coolify -e REDISCLI_AUTH={password} localhost:5000/library/redis:8-alpine redis-cli -h cache get k")]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        t.good("db", postgres("s3cret-first"));
+        assert_eq!(sh("docker inspect -f '{{.State.Health.Status}}' temuku-db-live"), "healthy");
+        sh("docker exec temuku-db-live psql -U postgres -qc 'create table t (x int); insert into t values (42)'");
+        assert_eq!(pg_says("s3cret-first"), "42");
+        t.good("cache", redis("s3cret-redis"));
+        sh("docker exec temuku-cache-live redis-cli set k kept");
+        assert_eq!(redis_says("s3cret-redis"), "kept");
+        let shown = sh("docker inspect -f '{{json .Args}} {{json .Config.Cmd}} {{json .Config.Healthcheck}}' temuku-cache-live temuku-db-live");
+        assert!(!shown.contains("s3cret"), "a password in the arguments: {shown}");
+
+        t.good("db", json!({ "do": "restart" }));
+        t.good("cache", json!({ "do": "restart" }));
+        until("Postgres after a restart", 60, || pg_says("s3cret-first") == "42");
+        until("Redis after a restart, from its AOF", 30, || redis_says("s3cret-redis") == "kept");
+        let from = t.hub.mark();
+        t.kill();
+        t.revive();
+        t.hub.wait("hello", from, 20, |m| matches!(m, FromDeployer::Hello { .. }).then_some(()));
+        assert_eq!((pg_says("s3cret-first"), redis_says("s3cret-redis")), ("42".to_string(), "kept".to_string()), "the deployer restarted");
+
+        // A new password: a new container on the same volume, which takes it after its start.
+        let r = t.good("db", postgres("s3cret-second"));
+        println!("     says: {}", r.message);
+        assert_eq!(pg_says("s3cret-second"), "42");
+        assert!(!ask_pg("s3cret-first").status.success(), "the old password still works");
+        t.good("cache", redis("s3cret-redis2"));
+        assert_eq!(redis_says("s3cret-redis2"), "kept");
+        let logs = sh("docker logs temuku-db-live 2>&1");
+        assert!(!logs.contains("s3cret"), "a password in the log of Postgres");
+        println!("     {}", sh("docker exec temuku-db-live postgres --version"));
+
+        t.good("db", json!({ "do": "remove" }));
+        t.good("cache", json!({ "do": "remove", "data": true }));
+        assert_eq!(sh("docker volume ls -q --filter name=temuku-db-data; docker volume ls -q --filter name=temuku-cache-data"), "temuku-db-data", "only the data that was asked for is gone");
+        sh("docker volume rm temuku-db-data");
     }
 
     for mut h in hogs {

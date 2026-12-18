@@ -428,6 +428,13 @@ ALTER TABLE deploy_apps ADD COLUMN cron_alert INTEGER;
 ","
 -- The other projects of the server may use its services as ${project.service.KEY}.
 ALTER TABLE projects ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
+","
+-- postgres or redis for a database that Temuku runs: the hub makes its image, settings, env and files.
+ALTER TABLE deploy_apps ADD COLUMN managed TEXT;
+-- Its address on the shared Docker network while it runs, for an SSH tunnel from the owner's machine.
+ALTER TABLE deploy_apps ADD COLUMN address TEXT;
+-- A removal that deletes the volumes too.
+ALTER TABLE deploys ADD COLUMN with_data INTEGER NOT NULL DEFAULT 0;
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

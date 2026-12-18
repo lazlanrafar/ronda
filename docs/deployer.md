@@ -55,7 +55,9 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 - Volumes are named `temuku-APP-NAME`, created with the local driver and no options. One of that name that we did not make is refused, because it could hide a host folder.
 - Files are written by the deployer and mounted read only. No other host path can be mounted.
 - Never sent: ports, privileged, devices, host namespaces, `VolumesFrom`, security options, runtimes, sysctls, entrypoints.
-- `pre_deploy`, `command`, `restart` and `cron` are left out of the spec when not used, because a deployer before 0.6.1 refuses fields it does not know. The hub refuses a deploy or rollback that uses them with 409 `deployer_outdated` while that server's deployer is older, and fails one that waited when an older deployer connects. Commands: at most 50 arguments of at most 4096 bytes, no NUL, the program first.
+- `health_cmd`: Docker's own health check of the container, as arguments without a shell (`CMD` form): every second for up to `health_secs` while it starts, then every 30 s, 5 s each, unhealthy after 3 failures. The check of step 3 then waits for it, like for the health check of an image.
+- `after_start`: a command that runs with `docker exec` in the new container once it is healthy, before the switch, at most `health_secs`. Any other exit code than 0 fails the deploy like a failed check, and the old version comes back. Its output stays in the container (it could hold a secret), the log of the container goes to `failed.log`. The hub uses both only for a database that Temuku runs, see [projects.md](projects.md).
+- `pre_deploy`, `command`, `restart`, `cron`, `health_cmd` and `after_start` are left out of the spec when not used, because a deployer before 0.6.1 refuses fields it does not know. The hub refuses a deploy or rollback that uses them with 409 `deployer_outdated` while that server's deployer is older, and fails one that waited when an older deployer connects. Commands: at most 50 arguments of at most 4096 bytes, no NUL, the program first.
 
 ## Scheduled jobs
 
@@ -70,7 +72,7 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 
 ## Docker cleanup and the view of the server
 
-What the deployer made and no longer needs: images in its own record past the ones kept for the current and the 4 previous versions (Docker refused them, or the app was removed), and containers of versions that failed. It never asks Docker for "unused" images, so images and containers of Coolify or other tools are never part of it, and it never removes a volume.
+What the deployer made and no longer needs: images in its own record past the ones kept for the current and the 4 previous versions (Docker refused them, or the app was removed), and containers of versions that failed. It never asks Docker for "unused" images, so images and containers of Coolify or other tools are never part of it, and it never removes a volume. Only a removal with `data`, which the hub asks for a database that Temuku runs, deletes the volumes of that app: those named `temuku-APP-*` with our two labels, the local driver and no options, as when they were made.
 
 - Removed per app under its lock, after a job of the app that runs, exactly as step 6 and the sweep after a job do: images by `repo@digest`, so Docker refuses one that a container uses, also a stopped one of somebody else; an image that any app keeps or deploys is left; containers only when label and name fit. An app in the middle of a deploy is skipped.
 - The count leaves out images that any container uses and digests that any app keeps; the size is that of the images as Docker lists them, so layers shared with other images stay ("up to"). Two lists of Docker, asked only when the page asks.
@@ -100,6 +102,8 @@ The same answer carries what the page shows of the server, read only: the allowe
 - `run` with a job id that is finished returns the stored result. One that runs goes on.
 - `run_cron` asks for a run of a scheduled job now; the deployer answers with `cron` messages like for every run. A deployer only sends `cron` when it has jobs, which only a hub that knows them gives it.
 - `docker` with `{ask, registries, clean}` is answered with `docker` and the same `ask`, on a thread of the deployer, at most 4 at once. An older hub never asks, so it never gets the answer, which it could not read. The hub keeps at most 4 questions open per deployer and drops an answer that nobody waits for.
+- `apps` and `hello` carry for each app the address of its running container on the shared network (`address`, left out when there is none). The hub keeps only a valid IP address.
+- `remove` with `data: true` also deletes the volumes. A deployer before 0.6.1 refuses the field, so the removal fails and nothing is deleted.
 - Logs: at most 4 streams, 500 lines back, 64 KB a second, the rest is dropped and counted. They never hold up a job. A stream shows the newest container of the app, also one that is not healthy yet, and ends with it.
 
 ## Hub
@@ -120,7 +124,7 @@ Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to the
 | `PUT /api/deploy/apps/{id}/env` (admin) | `{set: {KEY: value}, remove: [KEY]}` | `DeployApp`, names only |
 | `GET /api/deploy/apps/{id}/env` (admin, browser) | | `{env: {KEY: value}}`. Noted as "values of the variables shown" |
 | `PUT /api/deploy/apps/{id}/files` (admin) | `{set: [{path, content}], remove: [path]}` | `DeployApp` |
-| `DELETE /api/deploy/apps/{id}` (admin) | `{name}`, typed again | 204 once the deployer removed it. Volumes stay |
+| `DELETE /api/deploy/apps/{id}` (admin) | `{name, data?}`, the name typed again | 204 once the deployer removed it. Volumes stay, unless `data: true` for a database that Temuku runs (400 for an app) |
 | `GET /api/deploy/apps/{id}/deploys?before=` | | `Deploy[]`, newest first |
 | `POST /api/deploy/apps/{id}/deploys` (admin) | `{tag}` or `{rollback_to: id}` | 202 `Deploy`. A rollback that works makes the saved config that of its version: image, tag, settings, env and files. One that fails leaves it as it was |
 | `POST /api/deploy/apps/{id}/action` (admin) | `{action: "restart" \| "stop" \| "start"}` | 202 `Deploy` with that kind |

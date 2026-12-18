@@ -112,6 +112,19 @@ fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, asked: &str, body: &[u8
         ("GET", ["info"]) => return (200, json!({ "DockerRootDir": "/tmp" })),
         ("GET", ["volumes", v]) => return (200, json!({ "Name": v, "Driver": "local", "Labels": { docker::APP: "shop", docker::MANAGED: "true" }, "Options": null })),
         ("GET", ["containers", "json"]) => return (200, json!(all)),
+        // One of ours, one that only carries our labels with options, and one of another app.
+        ("GET", ["volumes"]) => {
+            let ours = json!({ docker::APP: "shop", docker::MANAGED: "true" });
+            return (200, json!({ "Volumes": [
+                { "Name": "temuku-shop-data", "Driver": "local", "Labels": ours, "Options": null },
+                { "Name": "temuku-shop-host", "Driver": "local", "Labels": ours, "Options": { "device": "/etc" } },
+                { "Name": "temuku-shop-x-data", "Driver": "local", "Labels": { docker::APP: "shop-x", docker::MANAGED: "true" }, "Options": null },
+            ] }));
+        }
+        ("DELETE", ["volumes", _]) => return (204, Value::Null),
+        // An exec of `false` ends with 1, like the program of that name.
+        ("POST", ["exec", _, "start"]) => return (200, json!({})),
+        ("GET", ["exec", id, "json"]) => return (200, json!({ "Running": false, "ExitCode": i64::from(id.ends_with('1')) })),
         ("POST", ["containers", "create"]) => {
             let body = serde_json::from_slice::<Value>(body).unwrap();
             let labels = &body["Labels"];
@@ -138,6 +151,10 @@ fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, asked: &str, body: &[u8
         ("POST", ["stop"]) => all[i]["State"] = json!("exited"),
         ("POST", ["rename"]) => all[i]["Names"] = json!([name]),
         ("POST", ["update"]) => {}
+        ("POST", ["exec"]) => {
+            let cmd = serde_json::from_slice::<Value>(body).unwrap()["Cmd"].clone();
+            return (201, json!({ "Id": format!("exec{}", i64::from(cmd[0] == "false")) }));
+        }
         ("POST", ["wait"]) if all[i]["Cmd"][0] == "sleep" => return (0, Value::Null),
         // A command `false` fails, like the program of that name.
         ("POST", ["wait"]) => {

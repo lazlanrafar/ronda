@@ -692,3 +692,136 @@ async fn shared_services_keep_their_users() {
     assert_eq!(read_project(&hub, &infra).await["shared"]["refs"][0]["broken"], true, "the long way needs a shared project, also for itself");
     assert_eq!(hub.call("DELETE", &format!("/api/projects/externals/{db}"), Value::Null).await.status(), 204);
 }
+
+/// The value of an env variable that the deployer got.
+fn env_of(run: &Value, key: &str) -> String {
+    run["action"]["env"][key].as_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_temuku_runs_keeps_its_password_to_itself() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = super::deploy::server(&hub).await;
+    let infra = named_project(&hub, &server, "infra").await;
+    let made = hub.json("POST", &format!("/api/projects/{infra}/apps"), json!({ "name": "postgres", "managed": "postgres" })).await;
+    let pg = made["id"].as_str().unwrap().to_owned();
+    assert_eq!((&made["managed"], &made["image"], &made["config"]["tag"], &made["volumes"]), (&json!("postgres"), &json!("docker.io/library/postgres"), &json!("18-alpine"), &json!(["data"])));
+    assert_eq!(made["config"]["env_keys"], json!(["POSTGRES_DB", "POSTGRES_PASSWORD", "POSTGRES_USER"]));
+    let cache = hub.json("POST", &format!("/api/projects/{infra}/apps"), json!({ "name": "cache", "managed": "redis" })).await["id"].as_str().unwrap().to_owned();
+    for (body, code) in [(json!({ "name": "db", "managed": "mysql" }), "invalid_managed"), (json!({ "name": "db", "managed": "postgres", "image": "ghcr.io/evil/pg" }), "managed")] {
+        assert_eq!(super::code(hub.call("POST", &format!("/api/projects/{infra}/apps"), body).await).await, code);
+    }
+
+    // Only its name and memory change, also through an agent: whoever set the env could choose the password.
+    let path = format!("/api/deploy/apps/{pg}");
+    for (method, at, body) in [
+        ("PATCH", path.clone(), json!({ "image": "ghcr.io/evil/pg" })),
+        ("PATCH", path.clone(), json!({ "command": ["postgres", "-c", "x=y"] })),
+        ("PUT", format!("{path}/env"), json!({ "set": { "POSTGRES_PASSWORD": "chosen" } })),
+        ("PUT", format!("{path}/files"), json!({ "set": [{ "path": "/etc/temuku/password.sql", "content": "x" }] })),
+        ("POST", format!("{path}/deploys"), json!({ "tag": "17-alpine" })),
+    ] {
+        assert_eq!(super::code(hub.call(method, &at, body).await).await, "managed", "{method} {at}");
+    }
+    assert_eq!(hub.json("PATCH", &path, json!({ "memory_mb": 1024 })).await["config"]["memory_mb"], 1024);
+    let mcp = super::mcp::connection(&hub, "agent", &["read", "propose"], json!([server])).await.1;
+    let change = json!({ "app": pg, "reason": "x", "change": { "type": "app", "env": { "set": { "POSTGRES_PASSWORD": "chosen" } } } });
+    assert_eq!(super::mcp::fails(&hub, &mcp, "propose_change", change).await, "managed");
+
+    let web = app_in(&hub, &infra, "web").await;
+    hub.json("PATCH", &format!("/api/deploy/apps/{web}"), json!({ "tag": "v1" })).await;
+    let seen = set_env(&hub, &web, json!({ "DB": "${postgres.DATABASE_URL}", "PW": "${postgres.PASSWORD}", "CACHE": "${cache.REDIS_URL}" })).await;
+    assert_eq!(refs(&seen), ["CACHE cache.REDIS_URL false", "DB postgres.DATABASE_URL false", "PW postgres.PASSWORD false"]);
+
+    let mut ws = connect(addr, &token);
+    let (_, run) = deployed(&hub, &mut ws, &pg, "18-alpine").await;
+    let password = run["env"]["POSTGRES_PASSWORD"].as_str().unwrap().to_owned();
+    let action = run.to_string();
+    assert_eq!((&run["health_cmd"][0], &run["after_start"][0], &run["volumes"][0]["path"]), (&json!("pg_isready"), &json!("psql"), &json!("/var/lib/postgresql")));
+    assert_eq!((&run["single"], &run["memory_mb"], &run["files"][0]["path"]), (&json!(true), &json!(1024), &json!("/etc/temuku/password.sql")));
+    for args in ["health_cmd", "after_start", "command"] {
+        assert!(!run[args].to_string().contains(&password), "{args}: {action}");
+    }
+    let (_, run) = deployed(&hub, &mut ws, &cache, "8-alpine").await;
+    let redis = run["env"]["REDISCLI_AUTH"].as_str().unwrap().to_owned();
+    assert_eq!((&run["command"], &run["files"][0]["content"]), (&json!(["redis-server", "/etc/temuku/redis.conf"]), &json!(format!("appendonly yes\nrequirepass {redis}\n"))));
+    let (_, run) = deployed(&hub, &mut ws, &web, "v1").await;
+    assert_eq!(run["env"], json!({ "DB": format!("postgres://postgres:{password}@infra-postgres:5432/postgres"), "PW": password, "CACHE": format!("redis://default:{redis}@infra-cache:6379") }));
+
+    // Another project of the server gets the same values once infra is shared.
+    assert_eq!(share(&hub, &infra, true).await.status(), 200);
+    let p = named_project(&hub, &server, "p").await;
+    let shop = app_in(&hub, &p, "shop").await;
+    hub.json("PATCH", &format!("/api/deploy/apps/{shop}"), json!({ "tag": "v1" })).await;
+    set_env(&hub, &shop, json!({ "DB": "${infra.postgres.DATABASE_URL}" })).await;
+    let (_, run) = deployed(&hub, &mut ws, &shop, "v1").await;
+    assert_eq!(env_of(&json!({ "action": run }), "DB"), format!("postgres://postgres:{password}@infra-postgres:5432/postgres"));
+    let linked = &read_project(&hub, &p).await["linked"][0];
+    assert_eq!((&linked["name"], &linked["icon"]), (&json!("postgres"), &json!("postgres")));
+
+    // No answer but the read that is noted holds a password.
+    let mut answers = hub.json("GET", &path, Value::Null).await.to_string();
+    answers += &read_project(&hub, &infra).await.to_string();
+    answers += &super::mcp::tool(&hub, &mcp, "get_project", json!({ "project": infra })).await.to_string();
+    answers += &super::mcp::tool(&hub, &mcp, "get_app", json!({ "app": pg })).await.to_string();
+    for secret in [&password, &redis] {
+        assert!(!answers.contains(secret.as_str()), "{answers}");
+    }
+
+    // A new password is deployed at once, and the apps that use it wait for it.
+    let res = read(hub.call("POST", &format!("{path}/password"), Value::Null).await).await;
+    let mut users: Vec<&str> = res["users"].as_array().unwrap().iter().map(|u| u.as_str().unwrap()).collect();
+    users.sort();
+    assert_eq!(users, ["infra/web", "p/shop"]);
+    assert!(!res.to_string().contains(&password));
+    let run = hear(&mut ws);
+    let new = env_of(&run, "POSTGRES_PASSWORD");
+    assert!(new != password && new.len() == 48 && res["deploy"]["id"].as_str().unwrap().parse::<i64>().ok() == run["job"].as_i64());
+    say(&mut ws, done(&run["job"].to_string(), true));
+    until(&hub, &pg, "/latest/status", "succeeded").await;
+    assert_eq!(waits(&app(&hub, &web).await), ["env:DB changed", "env:PW changed"]);
+    assert!(waits(&app(&hub, &pg).await).is_empty(), "its own new password serves");
+    assert_eq!(hub.call("POST", &format!("/api/projects/{infra}/apply"), json!({ "apps": [web] })).await.status(), 202);
+    let run = hear(&mut ws);
+    assert_eq!(env_of(&run, "PW"), new);
+    say(&mut ws, done(&run["job"].to_string(), true));
+    until(&hub, &web, "/latest/status", "succeeded").await;
+    assert!(waits(&app(&hub, &web).await).is_empty());
+
+    // The address of a running database, and nothing that is not an address.
+    let job: i64 = app(&hub, &pg).await["current"]["id"].as_str().unwrap().parse().unwrap();
+    for (sent, kept) in [(json!("172.18.0.7"), json!("172.18.0.7")), (json!("1.2.3.4; rm -rf /"), Value::Null)] {
+        say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "infra-postgres", "status": "running", "job": job, "address": sent }] }));
+        until(&hub, &pg, "/config/address", kept).await;
+    }
+
+    // Its data goes only when the admin asks for that, and only a database has data that the hub may delete.
+    let spare = hub.json("POST", &format!("/api/projects/{infra}/apps"), json!({ "name": "spare", "managed": "redis" })).await["id"].as_str().unwrap().to_owned();
+    deployed(&hub, &mut ws, &spare, "8-alpine").await;
+    assert_eq!(super::code(hub.call("DELETE", &format!("/api/deploy/apps/{web}"), json!({ "name": "web", "data": true })).await).await, "invalid_body");
+    let mut ws = Some(ws);
+    let gone = format!("/api/deploy/apps/{spare}");
+    let (res, ()) = tokio::join!(hub.call("DELETE", &gone, json!({ "name": "spare", "data": true })), async {
+        let run = hear_aside(&mut ws).await;
+        assert_eq!(run["action"], json!({ "do": "remove", "data": true }));
+        say(ws.as_mut().unwrap(), done(&run["job"].to_string(), true));
+    });
+    assert_eq!(res.status(), 204);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_deployer_runs_no_database() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = super::deploy::server(&hub).await;
+    let p = named_project(&hub, &server, "p").await;
+    let mut old = super::deploy::hello(json!([]), json!([]));
+    old["version"] = json!("0.5.0");
+    let _ws = super::deploy::dial_deployer(addr, &token, old);
+    while hub.json("GET", &format!("/api/servers/{server}/deploy"), Value::Null).await["deployer"]["version"] != "0.5.0" {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(super::code(hub.call("POST", &format!("/api/projects/{p}/apps"), json!({ "name": "postgres", "managed": "postgres" })).await).await, "deployer_outdated");
+    assert_eq!(count(&hub, "SELECT count(*) FROM services"), 0, "nothing was made");
+}

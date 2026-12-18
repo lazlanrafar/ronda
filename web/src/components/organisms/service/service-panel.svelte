@@ -6,6 +6,7 @@
   import { isAdmin } from '../../../store.svelte'
   import type { Deploy, DeployApp, External, Project } from '../../../types'
   import ServiceAddressFields from './service-address-fields.svelte'
+  import ServiceConnection from './service-connection.svelte'
   import ServiceDeploys from './service-deploys.svelte'
   import ServiceFiles from './service-files.svelte'
   import ServiceLogs from './service-logs.svelte'
@@ -35,15 +36,15 @@
     stop: ['Stop', 'Visitors see an error until somebody starts it again. Volumes stay.'],
     start: ['Start', 'It starts again with the version, variables and settings that ran last.'],
   } satisfies Record<string, [string, string]>
-  const TABS = { deploys: 'Deployments', variables: 'Variables', metrics: 'Metrics', logs: 'Logs', settings: 'Settings' }
+  const TABS = { deploys: 'Deployments', connection: 'Connection', variables: 'Variables', metrics: 'Metrics', logs: 'Logs', settings: 'Settings' }
   type Tab = keyof typeof TABS
 
   const app = $derived(service.app)
   const external = $derived(service.external)
   const config = $derived(app?.config)
-  const tabs = $derived(
-    Object.fromEntries(Object.entries(TABS).filter(([key]) => (external ? ['variables', 'metrics', 'settings'].includes(key) : true) && (isAdmin() || key === 'deploys' || key === 'metrics'))) as Record<Tab, string>,
-  )
+  // A managed database has no variables or files of its own: the hub makes them.
+  const kept = $derived(external ? ['variables', 'metrics', 'settings'] : app?.managed ? ['deploys', 'connection', 'metrics', 'logs', 'settings'] : Object.keys(TABS).filter((k) => k !== 'connection'))
+  const tabs = $derived(Object.fromEntries(Object.entries(TABS).filter(([key]) => kept.includes(key) && (isAdmin() || key === 'deploys' || key === 'metrics'))) as Record<Tab, string>)
   const wanted = $derived(route.current.query.get('tab') as Tab)
   const tab = $derived(wanted in tabs ? wanted : (Object.keys(tabs)[0] as Tab))
   // What was opened stays in the page, so that a look at another tab does not lose what was typed.
@@ -120,6 +121,7 @@
     {#if known?.env_keys.length}{@render fill(known)}{/if}
     {#if app && config}<div class="border-t pt-6"><ServiceFiles {app} {config} {put} /></div>{/if}
   {/snippet}
+  {#snippet connection()}{#if app?.managed && config}<ServiceConnection {app} {config} {project} {put} />{/if}{/snippet}
   {#snippet metrics()}
     <div class="justify-self-start"><RangePicker /></div>
     <ServiceMetrics {service} server={project.server_id} />
@@ -130,6 +132,7 @@
     {:else if external}<ServiceExternalSettings {external} server={project.server_id} {putExternal} {load} />{/if}
   {/snippet}
   {@render pane('deploys', deploys)}
+  {@render pane('connection', connection)}
   {@render pane('variables', variables)}
   {@render pane('settings', settings)}
   <!-- These two keep asking the hub, so they end with their tab. -->

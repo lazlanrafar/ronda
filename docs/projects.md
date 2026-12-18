@@ -6,6 +6,7 @@ A project is one canvas of services on one server. Services use each other's var
 
 - **Project**: belongs to one server, has a name (`check::name`, at most 20 characters, unique per server), shared variables and services. A project that `is_shared`, for example `infrastructure` with Postgres and Redis, lends its services to the other projects of its server.
 - **App**: what deployer.md calls an app, now inside a project. `name` is unique in the project. The deployer knows it as `PROJECT-NAME` (`slug`), which is also its host name for the other containers. It has at most 40 characters and is unique per server: `a-b` with `c` and `a` with `b-c` would be the same, so the second one gets `name_taken`. The slug never changes, also when the project or the app gets another name, and stays taken until the app is deleted.
+- **Database that Temuku runs** (`managed`): Postgres or Redis that Temuku creates and deploys as an app, see below.
 - **External service**: a database or another service that runs already, for example in Coolify. It has a name, an icon and variables. Temuku never starts, stops or changes it.
 - Names share one space per project. `shared` is reserved. A server has at most 50 projects, a project at most 50 services.
 - The history and the messages name an app or an external service as `PROJECT/NAME`.
@@ -19,11 +20,31 @@ An env value of an app, an external service or the shared variables may hold `${
 - `SERVICE` is the name of a service in the same project.
 - `${PROJECT.SERVICE.KEY}` is `${SERVICE.KEY}` of a project that is shared, on the same server; `SERVICE` may be `shared`. Names hold no dot, so two parts and three parts are never unclear. What the value of the shared project references is read in that project: there `${db.KEY}` is its own `db`. A project that is not shared, does not exist or is on another server lends nothing, also not to itself: the reference is broken.
 - Every app also offers `HOST` (its slug), `PORT` and `DOMAIN` (its first domain that has no `*`). They can be referenced, they are not put into the container, and an env value of the same name wins.
+- A database that Temuku runs also offers, for Postgres, `USER`, `PASSWORD`, `DATABASE` and `DATABASE_URL` (`postgres://USER:PASSWORD@HOST:5432/DATABASE`), for Redis `PASSWORD` and `REDIS_URL` (`redis://default:PASSWORD@HOST:6379`). They are references to its own env, so they are resolved, hidden and followed like any value. Another project gets the same values through `${PROJECT.SERVICE.KEY}`: for now every user gets the superuser.
 - References are followed, at most 10 deep. What an inserted value holds was resolved where it is stored, so text that comes out of it is never read as a reference again.
 - Saving a reference to something that does not exist is allowed and shown as broken. A deploy with a broken reference or a circle is refused: 409 `broken_reference`, with the key and the reference, never a value. The reference can be one further down the chain.
 - Renaming a service rewrites the references to it, in the same transaction. That includes the configs of earlier deploys, so that a rollback and `discard` find the service. Deleting one that others use, an app too, answers 409 `in_use` with their names; `shared` can be one of them.
 - In a shared project, renaming a service or the project itself rewrites the references of the other projects of the server too, with the configs of their earlier deploys. Deleting a service that another project uses answers `in_use` with `PROJECT/NAME` of the users, and so does turning `is_shared` off or deleting the project while one is used.
 - The hub resolves them when it makes the deploy. The deployer gets plain values, as before. The deploy keeps the values of that moment, so a rollback does not change when Postgres gets a new password.
+
+## Databases that Temuku runs
+
+Postgres and Redis as an app whose image, settings, env and files the hub makes (`deploy_apps.managed`), so deploys, rollbacks, start, stop, restart, logs, what waits and Apply work as for every app. People change only its name and memory: other settings get 409 `managed`, and so do its env and files (whoever set them could choose the password) and a deploy of another tag, through the browser, MCP and proposals alike.
+
+| Choice | Image and tag | Container |
+|---|---|---|
+| `postgres` | `docker.io/library/postgres:18-alpine` | volume `data` at `/var/lib/postgresql`, port 5432, 512 MB, `pg_isready -h 127.0.0.1` as health check |
+| `pgvector` | `docker.io/pgvector/pgvector:pg18`, the same with extensions | as `postgres` |
+| `redis` | `docker.io/library/redis:8-alpine` | volume `data` at `/data`, port 6379, 256 MB, `redis-server /etc/temuku/redis.conf` with `appendonly yes`, `redis-cli ping` as health check |
+
+The choice is fixed. Always `single`, restart `always`, no domain and no published port: other containers reach it by its slug on the shared network.
+
+- **Images.** The list on the server stays the only rule (rule 3 of deployer.md): the hub adds nothing to it. The page names the entry that is missing, for example `docker.io/library/postgres` (or `docker.io/library/*`), and the Deploy page of the server shows the command that sets the list.
+- **Password.** 192 random bits as hex, made by the hub and kept in the vault as an env value: `POSTGRES_PASSWORD`, or for Redis `REDISCLI_AUTH` and the line `requirepass` of its config file, which is mounted like every file. It is never an argument, so `ps` and `docker inspect` of the command do not show it. No answer of the hub holds it but `GET .../env`, the noted read of an admin in the browser that the Copy button of the page uses; the page never shows it.
+- **New password.** `POST /api/deploy/apps/{id}/password` stores a new one and deploys the database at once. Postgres takes it after every start: `after_start` runs `psql -f /etc/temuku/password.sql`, which reads it with `\getenv` from the env of the container and runs `ALTER ROLE postgres PASSWORD` with logging of the statement turned off. So the database always has the password of the deploy that serves, also after a rollback. Redis reads its new config file. The apps that use it wait with the new value until they are applied; the answer names them.
+- **Version.** The page shows the tag and the digest that serves. Update deploys the same tag again, which brings the newest image of that major version or answers that it already runs. Whether a newer image exists is not known before that: it would take a question to the registry.
+- **From the owner's machine.** The port stays closed. The deployer reports the address of the container on the shared network, which the server itself reaches, and the page gives `ssh -N -L 15432:ADDRESS:5432 you@SERVER`; TablePlus, DBeaver or psql then use `127.0.0.1:15432`. Nothing is published on the server, not even on 127.0.0.1. The address changes with a new container.
+- **Delete.** As for an app; the volume stays unless `data: true` is sent.
 
 ## Changes wait until they are applied
 
@@ -45,7 +66,8 @@ Who sees the server sees its projects. Everything that changes something is for 
 | `PUT /api/projects/{id}/shared` | `{set: {KEY: value}, remove: [KEY]}` | `Project` |
 | `GET /api/projects/{id}/shared/env` | | `{env: {KEY: value}}`, noted like the env of an app |
 | `PATCH /api/projects/{id}/layout` | `{services: [{id, x, y}]}` | 204. Whole numbers from -20000 to 20000. Not a change that waits |
-| `POST /api/projects/{id}/apps` | `NewApp & {tag?, x?, y?}` | `DeployApp` |
+| `POST /api/projects/{id}/apps` | `NewApp & {tag?, x?, y?}`, or `{name, managed: 'postgres' \| 'pgvector' \| 'redis', x?, y?}` | `DeployApp`; 409 `deployer_outdated` for a database on a deployer before 0.6.1 |
+| `POST /api/deploy/apps/{id}/password` | | `{deploy: Deploy \| null, users: string[]}`: a new password for a database, deployed at once; `users` are `PROJECT/NAME` of the apps that wait for it now |
 | `POST /api/projects/{id}/externals` | `{name, icon, container?, x?, y?}` | `External` |
 | `PATCH /api/projects/externals/{id}` | `{name?, icon?, container?}` | `External` |
 | `PUT /api/projects/externals/{id}/env` | `{set, remove}` | `External` |
@@ -72,9 +94,9 @@ type Linked = { id: string; name: string; icon: External['icon'] | 'app'; projec
 type External = { id: string; project_id: string; name: string; icon: 'postgres' | 'redis' | 'mysql' | 'mongodb' | 'other'
   container: string | null; status: 'running' | 'down' | 'unknown'; x: number; y: number
   env_keys: string[]; refs: Ref[] }                        // both empty for a viewer
-// added to DeployApp: project_id: string; slug: string; x: number; y: number; volumes: string[]; uses: string[]
+// added to DeployApp: project_id: string; slug: string; x: number; y: number; volumes: string[]; uses: string[]; managed: 'postgres' | 'redis' | null
 //   `uses`: ids of the services it references, also for a viewer, because the lines show no secret. A line stays when only the variable is missing
-// added to AppConfig: tag: string | null; refs: Ref[]; changes: Change[]
+// added to AppConfig: tag: string | null; refs: Ref[]; changes: Change[]; address: string | null   // of its running container on the shared network
 ```
 
 ## Web
@@ -92,7 +114,7 @@ The arrangement follows Railway; name, logo, icons and texts are our own.
 
 - **Frame**: a top bar without a line (logo, names with menus, live state, bell, theme), a side bar without a line, and the page in one framed panel. Inside a project the side bar is a narrow rail with icons and labels for screen readers.
 - **Canvas**: dots, cards of 288 px, a volume as a strip under its card, dashed lines with corners and an arrow from the user to the used service. A used service of a shared project gets a card of its own, "postgres, from infrastructure", that opens that project and does not move. Move by dragging the ground, zoom with the buttons, the wheel with Ctrl, or two fingers. Cards move by dragging and, for the keyboard, with Alt and the arrow keys. A list view has the same content for small screens and screen readers.
-- **Panel**: slides over the canvas from the right, the whole page on small screens. Tabs: Deployments, Variables, Metrics, Logs, Settings. For an external service: Variables, Metrics, Settings.
+- **Panel**: slides over the canvas from the right, the whole page on small screens. Tabs: Deployments, Variables, Metrics, Logs, Settings. For an external service: Variables, Metrics, Settings. For a database that Temuku runs: Deployments, Connection (user, password to copy, references, a new password, the SSH tunnel, version and update), Metrics, Logs, Settings (name, memory, delete).
 - **Variables**: a name, a value or a reference. Typing `${` or using the button opens the list of everything that can be referenced. An editor for the whole .env text. Values show as dots, references as text.
 - **Bar for waiting changes**: "Apply 2 changes", with the details and Deploy.
 - **Settings** of a service, a project, a server and the hub share one layout: sections on a line with icons, a filter on top, and a list of the sections on the right.

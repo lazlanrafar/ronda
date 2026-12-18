@@ -215,6 +215,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/deploy/apps/{app}/deploys", post(deploy_api::deploy))
         .route("/api/deploy/apps/{app}/action", post(deploy_api::action))
         .route("/api/deploy/apps/{app}/token", post(deploy_api::set_token).delete(deploy_api::delete_token))
+        .route("/api/deploy/apps/{app}/password", post(deploy_api::regenerate))
         .route("/api/deploy/apps/{app}/logs", get(deployer::logs))
         .route("/api/deploy/apps/{app}/cron", get(cron::runs))
         .route("/api/deploy/apps/{app}/cron/{name}/run", post(cron::run))

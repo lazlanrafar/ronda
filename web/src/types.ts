@@ -106,7 +106,9 @@ export type DeployApp = {
   x: number; y: number
   volumes: string[]
   uses: string[] // ids of the services it references
+  managed: Managed | null // a database that Temuku runs: the hub makes its image, settings, env and files
 }
+export type Managed = 'postgres' | 'redis'
 export type AppConfig = {
   tag: string | null // the version the next deploy brings
   refs: Ref[]; changes: Change[]
@@ -117,6 +119,7 @@ export type AppConfig = {
   cron: CronJob[]
   pending: boolean // changed since the current deploy
   token: { expires_at: number; last_used: number | null } | null
+  address: string | null // on the Docker network of the server while it runs; a new container gets a new one
 }
 export type Restart = { policy: 'always' } | { policy: 'never' } | { policy: 'on_failure'; retries: number }
 /** schedule: five cron fields in UTC. The container is ended after limit_secs. */
@@ -125,7 +128,7 @@ export type CronJob = { name: string; schedule: string; command: string[]; limit
 export type CronRuns = { name: string; next: number[]; runs: CronRun[] }
 export type CronRun = { started: number; secs: number; outcome: 'running' | 'ok' | 'failed' | 'time_limit' | 'skipped'; exit_code: number | null; log: string }
 /** What the settings form changes. Env, files and the token have their own routes. */
-export type AppSettings = Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token' | 'tag' | 'refs' | 'changes'>
+export type AppSettings = Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token' | 'tag' | 'refs' | 'changes' | 'address'>
 export type NewApp = { name: string; image: string; tag?: string; x?: number; y?: number } & Partial<AppSettings>
 export type Deploy = {
   id: string; kind: 'deploy' | 'rollback' | 'restart' | 'stop' | 'start' | 'remove'; tag: string; digest: string | null

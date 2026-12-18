@@ -1176,6 +1176,7 @@ const ADMINS: &[(&str, &str)] = &[
     ("POST", "/api/deploy/apps/{app}/action"),
     ("POST", "/api/deploy/apps/{app}/token"),
     ("DELETE", "/api/deploy/apps/{app}/token"),
+    ("POST", "/api/deploy/apps/{app}/password"),
     ("GET", "/api/deploy/apps/{app}/logs"),
     ("GET", "/api/deploy/apps/{app}/cron"),
     ("POST", "/api/deploy/apps/{app}/cron/{name}/run"),

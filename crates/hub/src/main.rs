@@ -11,6 +11,7 @@ mod deploy_api;
 mod deployer;
 mod disk;
 mod live;
+mod managed;
 mod mcp;
 mod monitor;
 mod notify;

@@ -42,7 +42,7 @@ test('.env: repeated names and references', () => {
 const deploy = (id: string, created_at: number, over: Partial<Deploy> = {}): Deploy => ({
   id, kind: 'deploy', tag: id, digest: null, status: 'succeeded', step: null, message: '', warnings: [], by: 'x', created_at, started_at: created_at, finished_at: created_at + 9, can_roll_back: true, ...over,
 })
-const app = (current: Deploy | null, latest: Deploy | null): DeployApp => ({ id: 'a', server_id: 's', name: 'shop', image: 'i', domains: [], status: 'running', exit_code: null, current, latest, config: null, project_id: 'p', slug: 'p-shop', x: 0, y: 0, volumes: [], uses: [] })
+const app = (current: Deploy | null, latest: Deploy | null): DeployApp => ({ id: 'a', server_id: 's', name: 'shop', image: 'i', domains: [], status: 'running', exit_code: null, current, latest, config: null, project_id: 'p', slug: 'p-shop', managed: null, x: 0, y: 0, volumes: [], uses: [] })
 
 test('steps only while a version is going out', () => {
   expect(steps(deploy('1', 1, { status: 'running', step: 'checking' })).map((s) => s.state)).toEqual(['done', 'done', 'now', 'next'])
@@ -56,7 +56,7 @@ test('an event updates the list and adds what is new', () => {
   expect(merge(list, app(deploy('1', 10), deploy('3', 30, { status: 'failed' }))).map((d) => d.id + d.status)).toEqual(['3failed', '2succeeded'])
   expect(merge(list, app(null, deploy('4', 40))).map((d) => d.id)).toEqual(['4', '3', '2'])
   expect(merge([], app(null, deploy('4', 40))).map((d) => d.id)).toEqual(['4'])
-  const config = { ...DEFAULTS, env_keys: [], file_paths: [], pending: true, token: null, tag: null, refs: [], changes: [] }
+  const config = { ...DEFAULTS, env_keys: [], file_paths: [], pending: true, token: null, tag: null, refs: [], changes: [], address: null }
   expect(withEvent({ ...app(null, null), config }, app(null, null)).config).toBe(config)
 })
 

@@ -5,7 +5,7 @@
 // GitHub Actions: POST /api/ci/deploy with "Authorization: Bearer tmd_mock" deploys api.
 import { DEFAULTS } from './src/deploy'
 import { refsIn } from './src/projects'
-import type { AppConfig, AppSettings, Change, Deploy, DeployApp, DeployOverview, External, ExternalIcon, Project, ProjectSummary, Proposal, Ref } from './src/types'
+import type { AppConfig, AppSettings, Change, Deploy, DeployApp, DeployOverview, External, ExternalIcon, Managed, Project, ProjectSummary, Proposal, Ref } from './src/types'
 
 const now = () => Math.floor(Date.now() / 1000)
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms))
@@ -27,7 +27,16 @@ type App = Config & {
   status: DeployApp['status']; current: Deploy | null; latest: Deploy | null; deploys: Deploy[]; token: AppConfig['token']
   /** What the current deploy was made of, with its env filled in. */
   served: (Config & { filled: Env }) | null
+  managed?: Managed
 }
+/** As the hub makes them. */
+const MANAGED_IMAGES: Record<string, [Managed, string, string]> = {
+  postgres: ['postgres', 'docker.io/library/postgres', '18-alpine'],
+  pgvector: ['postgres', 'docker.io/pgvector/pgvector', 'pg18'],
+  redis: ['redis', 'docker.io/library/redis', '8-alpine'],
+}
+const password = () => crypto.randomUUID().replaceAll('-', '')
+const managedEnv = (kind: Managed): Env => (kind === 'postgres' ? { POSTGRES_USER: 'postgres', POSTGRES_PASSWORD: password(), POSTGRES_DB: 'postgres' } : { REDISCLI_AUTH: password() })
 type Ext = Omit<External, 'env_keys' | 'refs' | 'uses' | 'status'> & { env: Env }
 type Proj = { id: string; server_id: string; name: string; shared: Env }
 
@@ -136,7 +145,10 @@ function shown(a: App, full: boolean): DeployApp {
   const { id, server_id, project_id, name, slug, image, status, current, latest, x, y } = a
   return {
     id, server_id, project_id, name, slug, image, status, exit_code: null, current, latest, x, y, domains: a.settings.domains, volumes: a.settings.volumes.map((v) => v.name), uses: usesOf(refs),
-    config: full ? { ...a.settings, tag: a.tag, env_keys: Object.keys(a.env).sort(), file_paths: Object.keys(a.files).sort(), token: a.token, refs, changes, pending: changes.length > 0 } : null,
+    managed: a.managed ?? null,
+    config: full
+      ? { ...a.settings, tag: a.tag, env_keys: Object.keys(a.env).sort(), file_paths: Object.keys(a.files).sort(), token: a.token, refs, changes, pending: changes.length > 0, address: status === 'running' ? `172.18.0.${apps.indexOf(a) + 2}` : null }
+      : null,
   }
 }
 const shownExternal = ({ env, ...e }: Ext, full: boolean): External => ({ ...e, status: e.container ? (e.container === 'gone' ? 'down' : 'running') : 'unknown', uses: usesOf(refsOf(e.project_id, env)), env_keys: full ? Object.keys(env).sort() : [], refs: full ? refsOf(e.project_id, env) : [] })
@@ -316,6 +328,12 @@ export function deployMock(hooks: Hooks) {
     } else if (sub === 'apps') {
       const { name, image, tag = null, x = 0, y = 0, ...settings } = body
       if (name === 'shared' || serviceOf(p.id, name)) return fail(409, 'name_taken', `This project has a service with the name ${name} already.`)
+      if (body.managed) {
+        const [kind, image, tag] = MANAGED_IMAGES[body.managed]!
+        const a = app(p.id, name, [x, y], 'new', tag, { volumes: [{ name: 'data', path: kind === 'postgres' ? '/var/lib/postgresql' : '/data' }] }, managedEnv(kind), [], { image, managed: kind })
+        a.id = `app_${++last}`
+        return changed(a), Response.json(shown(a, true))
+      }
       const allowed = deployers.get(p.server_id)!.images
       if (!allowed.some((i) => i === image || (i.endsWith('*') && image.startsWith(i.slice(0, -1))))) return fail(400, 'invalid_image', 'This server does not take that image. Add it to TEMUKU_IMAGES on the server.')
       const a = app(p.id, name, [x, y], 'new', tag, settings, {}, [], { image })
@@ -400,6 +418,12 @@ export function deployMock(hooks: Hooks) {
     if (sub === 'action') {
       if (a.latest?.status === 'queued') return fail(409, 'deploy_waiting', 'A deploy of this app waits. Let it finish first.')
       return Response.json(add(a, body.action, a.current!.tag, hooks.user()), { status: 202 })
+    }
+    if (sub === 'password') {
+      a.env = managedEnv(a.managed!)
+      const deploy = a.current ? add(a, 'deploy', a.tag!, hooks.user()) : null
+      changed(a)
+      return Response.json({ deploy, users: usersOf(a.project_id, a.name) })
     }
     if (sub === 'token') {
       a.token = req.method === 'DELETE' ? null : { expires_at: now() + body.days * 86400, last_used: null }

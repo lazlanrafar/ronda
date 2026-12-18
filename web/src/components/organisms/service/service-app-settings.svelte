@@ -56,9 +56,10 @@
 
   let deleting = $state(false)
   let confirm = $state('')
+  let data = $state(false)
   async function remove() {
     // 204 when it is gone, or the deploy that still removes it.
-    await api<Deploy | undefined>('DELETE', `/deploy/apps/${encodeURIComponent(app.id)}`, { name: confirm })
+    await api<Deploy | undefined>('DELETE', `/deploy/apps/${encodeURIComponent(app.id)}`, { name: confirm, ...(data && { data: true }) })
     await load()
     go(projectHref(app.project_id))
   }
@@ -71,13 +72,16 @@
   </Form>
 {/snippet}
 
+{#snippet name()}
+  <label class="grid gap-1">
+    <span>Name</span>
+    <Input bind:value={draft.name} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="a-z, 0-9 and dashes inside" maxlength={40} autocomplete="off" autocapitalize="off" spellcheck="false" />
+    <span class="text-muted-ink text-xs">References to it are changed too. On the server it stays <code>{app.slug}</code>.</span>
+  </label>
+{/snippet}
 {#snippet source()}
   {#snippet fields()}
-    <label class="grid gap-1">
-      <span>Name</span>
-      <Input bind:value={draft.name} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="a-z, 0-9 and dashes inside" maxlength={40} autocomplete="off" autocapitalize="off" spellcheck="false" />
-      <span class="text-muted-ink text-xs">References to it are changed too. On the server it stays <code>{app.slug}</code>.</span>
-    </label>
+    {@render name()}
     <div class="grid gap-4 sm:grid-cols-[2fr_1fr]">
       <label class="grid content-start gap-1">
         <span>Image</span>
@@ -129,25 +133,56 @@
   {#if config.cron.length}<ServiceCronRuns {app} />{/if}
 {/snippet}
 {#snippet token()}<ServiceToken {app} token={config.token} {load} />{/snippet}
+<!-- The hub makes everything else of a managed database. -->
+{#snippet managedName()}
+  {#snippet fields()}{@render name()}{/snippet}
+  {@render part(['name'], 'Saved.', fields)}
+{/snippet}
+{#snippet memory()}
+  {#snippet fields()}
+    <label class="grid gap-1 sm:max-w-xs">
+      <span>Memory limit (MB)</span>
+      <Input type="number" min="1" step="1" placeholder="No limit" bind:value={draft.memory_mb} />
+    </label>
+  {/snippet}
+  {@render part(['memory_mb'], 'Saved. Used from the next deploy.', fields)}
+{/snippet}
 {#snippet danger()}<div><Button variant="danger" onclick={() => (deleting = true)}>Delete service</Button></div>{/snippet}
 
-<SettingsSections
-  sections={[
-    { id: 'source', title: 'Source', icon: 'image', note: 'What the next deploy runs.', find: 'name image tag version', body: source },
-    { id: 'network', title: 'Networking', icon: 'network', note: 'How visitors and other services reach it.', find: 'domain port path certificate host', body: network },
-    { id: 'scale', title: 'Scale', icon: 'cpu', note: 'The most it may use. Empty means no limit.', find: 'memory ram cpu limit', body: scale },
-    { id: 'deploy', title: 'Deploy', icon: 'deploy', note: 'How a new version takes over.', find: 'health check seconds drain stop single version pre-deploy migration start command restart', body: deploys },
-    { id: 'schedule', title: 'Schedule', icon: 'process', note: 'Commands that run on a schedule, like cron. Times are in UTC.', find: 'cron job scheduled task timer backup', body: schedule },
-    { id: 'volumes', title: 'Volumes', icon: 'volume', note: 'Folders that survive a deploy. Temuku never deletes one.', find: 'folder data storage', body: volumes },
-    { id: 'actions', title: 'GitHub Actions', icon: 'lock', note: 'A token that can deploy this one service and read how its deploys went. Nothing else.', find: 'token ci', body: token },
-    { id: 'danger', title: 'Danger', icon: 'alert', note: 'The service stops, and its domains, variables, files and history are gone. Volumes stay on the server.', find: 'delete remove', body: danger },
-  ]}
-/>
+{#if app.managed}
+  <SettingsSections
+    filterable={false}
+    sections={[
+      { id: 'source', title: 'Name', icon: 'image', body: managedName },
+      { id: 'scale', title: 'Scale', icon: 'cpu', note: 'The most it may use. Empty means no limit.', body: memory },
+      { id: 'danger', title: 'Danger', icon: 'alert', note: 'The service stops, and its settings and history are gone. Its data stays on the server unless you delete it too.', body: danger },
+    ]}
+  />
+{:else}
+  <SettingsSections
+    sections={[
+      { id: 'source', title: 'Source', icon: 'image', note: 'What the next deploy runs.', find: 'name image tag version', body: source },
+      { id: 'network', title: 'Networking', icon: 'network', note: 'How visitors and other services reach it.', find: 'domain port path certificate host', body: network },
+      { id: 'scale', title: 'Scale', icon: 'cpu', note: 'The most it may use. Empty means no limit.', find: 'memory ram cpu limit', body: scale },
+      { id: 'deploy', title: 'Deploy', icon: 'deploy', note: 'How a new version takes over.', find: 'health check seconds drain stop single version pre-deploy migration start command restart', body: deploys },
+      { id: 'schedule', title: 'Schedule', icon: 'process', note: 'Commands that run on a schedule, like cron. Times are in UTC.', find: 'cron job scheduled task timer backup', body: schedule },
+      { id: 'volumes', title: 'Volumes', icon: 'volume', note: 'Folders that survive a deploy. Temuku never deletes one.', find: 'folder data storage', body: volumes },
+      { id: 'actions', title: 'GitHub Actions', icon: 'lock', note: 'A token that can deploy this one service and read how its deploys went. Nothing else.', find: 'token ci', body: token },
+      { id: 'danger', title: 'Danger', icon: 'alert', note: 'The service stops, and its domains, variables, files and history are gone. Volumes stay on the server.', find: 'delete remove', body: danger },
+    ]}
+  />
+{/if}
 
 {#if deleting}
-  <Modal title="Delete {app.name}" onclose={() => ((deleting = false), (confirm = ''))}>
+  <Modal title="Delete {app.name}" onclose={() => ((deleting = false), (confirm = ''), (data = false))}>
     <Form run={remove} action="Delete service" danger disabled={confirm !== app.name}>
-      <p>The service stops, and its domains, variables, files and history are gone. Volumes stay, only somebody on the server can delete them.</p>
+      {#if app.managed}
+        <p>The service stops, and its settings and history are gone. Apps that use it lose their connection.</p>
+        <label class="flex min-h-10 items-center gap-2"><input type="checkbox" class="accent-primary size-4" bind:checked={data} /> Also delete the data</label>
+        <p class="text-xs {data ? 'text-bad' : 'text-muted-ink'}">{data ? 'Its volume and all the data in it are deleted for good. Nobody can bring them back.' : 'The data stays in its volume on the server.'}</p>
+      {:else}
+        <p>The service stops, and its domains, variables, files and history are gone. Volumes stay, only somebody on the server can delete them.</p>
+      {/if}
       <label class="grid gap-1">
         <span>Type <strong class="break-all">{app.name}</strong> to confirm</span>
         <Input bind:value={confirm} autocomplete="off" autocapitalize="off" spellcheck="false" />

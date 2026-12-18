@@ -415,9 +415,9 @@ pub struct Linked {
 pub fn names(conn: &Connection, project: i64) -> rusqlite::Result<Names> {
     let mut names = Names { all: HashMap::new(), linked: HashMap::new() };
     let mut rows = conn.prepare_cached(
-        "SELECT s.name, s.id, s.env_keys, a.slug, a.config, NULL, NULL, NULL FROM services s LEFT JOIN deploy_apps a ON a.id = s.id WHERE s.project_id = ?1
+        "SELECT s.name, s.id, s.env_keys, a.slug, a.config, NULL, NULL, NULL, a.managed FROM services s LEFT JOIN deploy_apps a ON a.id = s.id WHERE s.project_id = ?1
          UNION ALL
-         SELECT s.name, s.id, s.env_keys, a.slug, a.config, p.id, p.name, coalesce(e.icon, 'app')
+         SELECT s.name, s.id, s.env_keys, a.slug, a.config, p.id, p.name, coalesce(e.icon, a.managed, 'app'), a.managed
            FROM projects o JOIN projects p ON p.server_id = o.server_id AND p.shared JOIN services s ON s.project_id = p.id
            LEFT JOIN deploy_apps a ON a.id = s.id LEFT JOIN externals e ON e.id = s.id WHERE o.id = ?1",
     )?;
@@ -426,7 +426,7 @@ pub fn names(conn: &Connection, project: i64) -> rusqlite::Result<Names> {
         let (name, id): (String, i64) = (r.get(0)?, r.get(1)?);
         let mut keys: HashSet<String> = deploy::parsed(r, 2)?;
         if let Some(slug) = r.get::<_, Option<String>>(3)? {
-            keys.extend(deploy::parsed::<Config>(r, 4)?.offers(&slug).into_keys());
+            keys.extend(deploy::parsed::<Config>(r, 4)?.offers(&slug, &name, r.get::<_, Option<String>>(8)?.as_deref()).into_keys());
         }
         let Some(other) = r.get::<_, Option<i64>>(5)? else {
             names.all.insert(name, (id, keys));
@@ -513,12 +513,13 @@ pub fn load(app: &App, conn: &Connection, project: i64) -> Result<Loaded, ApiErr
 
 /// Puts the variables of a project into a scope, those of another one as `project.service`. Returns the projects they name.
 fn add(app: &App, conn: &Connection, loaded: &mut Loaded, project: i64, other: Option<&str>) -> Result<Vec<String>, ApiError> {
-    let services: Vec<(i64, String, Option<String>, Option<Config>)> = conn
-        .prepare_cached("SELECT s.id, s.name, a.slug, a.config FROM services s LEFT JOIN deploy_apps a ON a.id = s.id WHERE s.project_id = ?")?
+    type Service = (i64, String, Option<String>, Option<Config>, Option<String>);
+    let services: Vec<Service> = conn
+        .prepare_cached("SELECT s.id, s.name, a.slug, a.config, a.managed FROM services s LEFT JOIN deploy_apps a ON a.id = s.id WHERE s.project_id = ?")?
         .query_map([project], |r| {
             let slug: Option<String> = r.get(2)?;
             let config = slug.is_some().then(|| deploy::parsed(r, 3)).transpose()?;
-            Ok((r.get(0)?, r.get(1)?, slug, config))
+            Ok((r.get(0)?, r.get(1)?, slug, config, r.get(4)?))
         })?
         .collect::<Result<_, _>>()?;
     let mut named = Vec::new();
@@ -528,9 +529,11 @@ fn add(app: &App, conn: &Connection, loaded: &mut Loaded, project: i64, other: O
     };
     put(SHARED, Vars { env: secrets(app, conn, Owner::Shared(project))?.env, ..Default::default() });
     let mut files = Vec::new();
-    for (id, name, slug, config) in services {
+    // shortcut: a project that uses a shared database gets the values of its superuser; TEMUKU-045 gives each one its own
+    // database and role here, where `other` tells that a project of the server asks.
+    for (id, name, slug, config, managed) in services {
         let secrets = secrets(app, conn, Owner::Service(id))?;
-        let offers = slug.zip(config).map(|(slug, config)| config.offers(&slug)).unwrap_or_default();
+        let offers = slug.zip(config).map(|(slug, config)| config.offers(&slug, &name, managed.as_deref())).unwrap_or_default();
         put(&name, Vars { env: secrets.env, offers });
         files.push((id, secrets.files));
     }

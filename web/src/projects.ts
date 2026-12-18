@@ -1,6 +1,6 @@
 import type { IconName } from './components/atoms/icon.svelte'
 import { APP_STATUS, isBusy } from './deploy'
-import type { AppConfig, Change, DeployApp, External, ExternalIcon, Linked, Project, ProjectSummary, Ref, ServerSummary } from './types'
+import type { AppConfig, Change, DeployApp, External, ExternalIcon, Linked, Managed, Project, ProjectSummary, Ref, ServerSummary } from './types'
 
 export const EXTERNALS: Record<ExternalIcon, { label: string; icon: IconName; address?: { key: string; example: string } }> = {
   postgres: { label: 'PostgreSQL', icon: 'volume', address: { key: 'DATABASE_URL', example: 'postgres://shop:password@postgres-1:5432/shop' } },
@@ -8,6 +8,31 @@ export const EXTERNALS: Record<ExternalIcon, { label: string; icon: IconName; ad
   mysql: { label: 'MySQL', icon: 'volume', address: { key: 'MYSQL_URL', example: 'mysql://shop:password@mysql-1:3306/shop' } },
   mongodb: { label: 'MongoDB', icon: 'volume', address: { key: 'MONGO_URL', example: 'mongodb://shop:password@mongo-1:27017/shop' } },
   other: { label: 'Other service', icon: 'network' },
+}
+
+/** A database that Temuku runs; its label and icon are those of EXTERNALS. password: the variable of the app that holds it. Mirrors the hub. */
+export const MANAGED: Record<Managed, { port: number; user: string; database?: string; password: string; keys: string[] }> = {
+  postgres: { port: 5432, user: 'postgres', database: 'postgres', password: 'POSTGRES_PASSWORD', keys: ['HOST', 'PORT', 'USER', 'PASSWORD', 'DATABASE', 'DATABASE_URL'] },
+  redis: { port: 6379, user: 'default', password: 'REDISCLI_AUTH', keys: ['HOST', 'PORT', 'PASSWORD', 'REDIS_URL'] },
+}
+/** What the Add dialog offers. The image is fixed once the service exists. */
+export const DATABASES = {
+  postgres: { label: 'PostgreSQL', note: 'PostgreSQL 18.', kind: 'postgres', image: 'docker.io/library/postgres' },
+  pgvector: { label: 'PostgreSQL with extensions', note: 'PostgreSQL 18 with pgvector, for embeddings and vector search.', kind: 'postgres', image: 'docker.io/pgvector/pgvector' },
+  redis: { label: 'Redis', note: 'Redis 8.', kind: 'redis', image: 'docker.io/library/redis' },
+} satisfies Record<string, { label: string; note: string; kind: Managed; image: string }>
+export type Database = keyof typeof DATABASES
+
+export const appIcon = (app: Pick<DeployApp, 'managed'>): IconName => (app.managed ? EXTERNALS[app.managed].icon : 'coolify')
+
+/**
+ * Reaches the database from another machine through SSH, without opening a port. Null for an address that is not one.
+ * The local port is the usual one plus 10000, so that a database on the machine itself does not get in the way.
+ */
+export function tunnel(kind: Managed, address: string, server: string): string | null {
+  if (!/^[0-9a-f.:]+$/i.test(address)) return null
+  const port = MANAGED[kind].port
+  return `ssh -N -L ${port + 10000}:${address.includes(':') ? `[${address}]` : address}:${port} you@${/^[A-Za-z0-9.-]+$/.test(server) ? server : 'SERVER'}`
 }
 
 /** An app or an external service, the way the canvas and the panel need it. */
@@ -23,7 +48,7 @@ export function findProjects(projects: ProjectSummary[], servers: Pick<ServerSum
 }
 
 export const services = (p: Project): Service[] => [
-  ...p.apps.map((app) => ({ id: app.id, name: app.name, x: app.x, y: app.y, icon: 'coolify' as const, volumes: app.volumes, uses: app.uses, app })),
+  ...p.apps.map((app) => ({ id: app.id, name: app.name, x: app.x, y: app.y, icon: appIcon(app), volumes: app.volumes, uses: app.uses, app })),
   ...p.externals.map((external) => ({
     id: external.id, name: external.name, x: external.x, y: external.y, icon: EXTERNALS[external.icon].icon, volumes: [], external,
     uses: external.uses ?? [],
@@ -60,7 +85,7 @@ export function offers(p: Project, self: string): Offer[] {
   return [
     ...p.externals.flatMap((e) => of(e.name, EXTERNALS[e.icon].icon, e.env_keys)),
     ...of('shared', 'project', p.shared?.keys ?? []),
-    ...p.apps.flatMap((a) => of(a.name, 'coolify', [...new Set([...(a.config?.env_keys ?? []), 'HOST', 'PORT', 'DOMAIN'])])),
+    ...p.apps.flatMap((a) => of(a.name, appIcon(a), a.managed ? MANAGED[a.managed].keys : [...new Set([...(a.config?.env_keys ?? []), 'HOST', 'PORT', 'DOMAIN'])])),
   ].sort((a, b) => Number(a.service === self) - Number(b.service === self))
 }
 

@@ -4,7 +4,7 @@ use crate::{
     alerts::clip,
     api::ApiError,
     auth::User,
-    deployer, live, monitor, notify,
+    deployer, live, managed, monitor, notify,
     projects::{self, Change, Loaded, Names, Owner, Project, Ref, Secrets},
     redact::Hidden,
     references::{self, Used},
@@ -89,13 +89,15 @@ impl Config {
         Ok(new)
     }
 
-    /// What other services can reference without an env value.
-    pub fn offers(&self, slug: &str) -> BTreeMap<String, String> {
+    /// What other services can reference without an env value. `name` is the service in its own project.
+    pub fn offers(&self, slug: &str, name: &str, managed: Option<&str>) -> BTreeMap<String, String> {
         let domain = self.domains.iter().find(|d| !d.starts_with('*')).cloned();
-        [("HOST", Some(slug.to_owned())), ("PORT", self.port.map(|p| p.to_string())), ("DOMAIN", domain)]
+        let mut all: BTreeMap<String, String> = [("HOST", Some(slug.to_owned())), ("PORT", self.port.map(|p| p.to_string())), ("DOMAIN", domain)]
             .into_iter()
             .filter_map(|(key, value)| Some((key.to_owned(), value?)))
-            .collect()
+            .collect();
+        all.extend(managed.map(|kind| managed::offers(kind, name, slug)).unwrap_or_default());
+        all
     }
 
     pub fn fields(&self) -> Map<String, Value> {
@@ -174,6 +176,9 @@ pub struct Row {
     pub agent_failures: i64,
     pub revision: i64,
     exit_code: Option<i64>,
+    /// `postgres` or `redis` for a database that Temuku runs.
+    pub managed: Option<String>,
+    address: Option<String>,
 }
 
 impl Row {
@@ -188,7 +193,7 @@ impl Row {
 }
 
 const APPS: &str = "SELECT a.id, s.project_id, a.server_id, p.name, s.name, a.slug, a.image, a.tag, a.config, s.env_keys, s.refs, a.file_paths, a.changes,
-    a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision, a.exit_code
+    a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision, a.exit_code, a.managed, a.address
     FROM deploy_apps a JOIN services s ON s.id = a.id JOIN projects p ON p.id = s.project_id";
 
 pub fn parsed<T: DeserializeOwned>(r: &rusqlite::Row, column: usize) -> rusqlite::Result<T> {
@@ -220,6 +225,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         agent_failures: r.get(19)?,
         revision: r.get(20)?,
         exit_code: r.get(21)?,
+        managed: r.get(22)?,
+        address: r.get(23)?,
     })
 }
 
@@ -283,6 +290,7 @@ pub struct DeployApp {
     status: String,
     /// How its container ended, while it is stopped.
     exit_code: Option<i64>,
+    managed: Option<String>,
     current: Option<Deploy>,
     latest: Option<Deploy>,
     config: Option<AppConfig>,
@@ -299,6 +307,8 @@ struct AppConfig {
     pending: bool,
     changes: Vec<Change>,
     token: Option<Token>,
+    /// On the shared network while it runs, for an SSH tunnel to a database.
+    address: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -325,6 +335,7 @@ pub fn view(conn: &Connection, app: Row, admin: bool, names: &Names) -> Result<D
         domains: app.config.domains.clone(),
         status: app.status,
         exit_code: app.exit_code,
+        managed: app.managed,
         current,
         latest,
         config: admin.then(|| AppConfig {
@@ -336,6 +347,7 @@ pub fn view(conn: &Connection, app: Row, admin: bool, names: &Names) -> Result<D
             tag: app.tag,
             refs: names.refs(&app.refs),
             token: app.token_expires_at.map(|expires_at| Token { expires_at, last_used: app.token_last_used }),
+            address: app.address,
         }),
     })
 }
@@ -399,13 +411,14 @@ pub fn need_deployer(conn: &Connection, server: i64) -> Result<(), ApiError> {
     }
 }
 
-/// The first version of the deployer that takes a pre-deploy command, a start command, a restart policy and scheduled jobs.
+/// The first version of the deployer that takes a pre-deploy command, a start command, a restart policy, scheduled jobs and
+/// the health check and command after the start of a database.
 const NEW_FIELDS_SINCE: &str = "0.6.1";
 
 /// An older deployer would refuse the whole spec. Unknown until the deployer said hello, and asked again before it runs.
 fn fits(conn: &Connection, server: i64, spec: &Spec) -> Result<(), ApiError> {
     match spec.uses_new_fields() && outdated(conn, server)? {
-        true => Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for a pre-deploy command, a start command, a restart policy or scheduled jobs. Update it with its install command, or take those settings out.")),
+        true => Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for a pre-deploy command, a start command, a restart policy, scheduled jobs or a database that Temuku runs. Update it with its install command, or take those settings out.")),
         false => Ok(()),
     }
 }
@@ -708,6 +721,7 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
         env.insert(key, value);
     }
     let config = row.config.clone();
+    let (health_cmd, after_start) = managed::extras(row.managed.as_deref());
     let files = loaded.files.get(&row.id).cloned().unwrap_or_default();
     let source = Source {
         image: row.image.clone(),
@@ -737,6 +751,8 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
         command: config.command,
         restart: config.restart,
         cron: config.cron,
+        health_cmd,
+        after_start,
     };
     // References can make it larger than what was saved.
     if monitor::to_json(&spec)?.len() > MAX_SPEC {
@@ -773,6 +789,10 @@ pub fn hidden(app: &App, conn: &Connection, id: i64) -> Result<Hidden, ApiError>
 /// One that waits then belongs to the highest of those who asked for it, so that nobody below can replace or drop it.
 pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag: &str, asker: &Asker, again: bool) -> Result<(i64, bool), ApiError> {
     check_tag(tag)?;
+    // The same tag brings the newest image of its major version, another tag could bring a major that the data does not fit.
+    if row.managed.is_some() && row.tag.as_deref() != Some(tag) {
+        return Err(managed::refused("A database that Temuku runs keeps its tag. Deploy the same tag to get the newest image of its version."));
+    }
     let new = build(row, loaded, tag)?;
     if again {
         let open: Vec<i64> = conn
@@ -859,14 +879,14 @@ pub fn next_jobs(app: &App, server: i64, again: bool) -> Result<Vec<String>, Api
     ids.extend(&started);
     let (mut messages, mut broken) = (Vec::new(), Vec::new());
     for id in ids {
-        let (name, kind, app_id): (String, String, i64) = conn
-            .prepare_cached("SELECT a.slug, d.kind, a.id FROM deploys d JOIN deploy_apps a ON a.id = d.app_id WHERE d.id = ?")?
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let (name, kind, app_id, data): (String, String, i64, bool) = conn
+            .prepare_cached("SELECT a.slug, d.kind, a.id, d.with_data FROM deploys d JOIN deploy_apps a ON a.id = d.app_id WHERE d.id = ?")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         let action = match kind.as_str() {
             "restart" => Ok(Action::Restart),
             "stop" => Ok(Action::Stop),
             "start" => Ok(Action::Start),
-            "remove" => Ok(Action::Remove),
+            "remove" => Ok(Action::Remove { data }),
             _ => stored(app, &conn, id)
                 .and_then(|s| s.ok_or_else(|| ApiError::internal("stored deploy", "gone")))
                 .and_then(|s| fits(&conn, server, &s.spec).map(|()| Action::Deploy(Box::new(s.spec)))),
@@ -1074,8 +1094,10 @@ pub fn states(app: &App, server: i64, states: &[AppState], all: bool) -> Result<
         };
         let current = current.or(row.current_id);
         let exit_code = state.and_then(|s| s.exit_code).filter(|_| status == "stopped");
-        if row.status != status || row.current_id != current || row.exit_code != exit_code {
-            conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ?, exit_code = ? WHERE id = ?")?.execute(params![status, current, exit_code, row.id])?;
+        // Shown in a command for the owner's shell, so only an address passes.
+        let address = state.and_then(|s| s.address.clone()).filter(|a| a.parse::<std::net::IpAddr>().is_ok());
+        if row.status != status || row.current_id != current || row.exit_code != exit_code || row.address != address {
+            conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ?, exit_code = ?, address = ? WHERE id = ?")?.execute(params![status, current, exit_code, address, row.id])?;
             if row.current_id != current {
                 // Only what the page shows as waiting depends on it.
                 let _ = projects::refresh(app, &conn, row.project_id);

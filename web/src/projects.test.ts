@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { countChanges, findProjects, fromAddress, insert, isLocal, look, offers, refsIn, splitImage, typing, waiting, type Service } from './projects'
+import { appIcon, countChanges, findProjects, fromAddress, insert, isLocal, look, offers, refsIn, splitImage, tunnel, typing, waiting, type Service } from './projects'
 import type { Project, ProjectSummary } from './types'
 
 test('finds references, but not plain or other shell ones', () => {
@@ -45,6 +45,27 @@ test('offers every variable of the project, the own ones last', () => {
     externals: [{ name: 'pg', icon: 'postgres', env_keys: ['DATABASE_URL'] }],
   } as unknown as Project
   expect(offers(p, 'api').map((o) => o.text)).toEqual(['${pg.DATABASE_URL}', '${shared.LOG_LEVEL}', '${web.HOST}', '${web.PORT}', '${web.DOMAIN}', '${api.PORT}', '${api.KEY}', '${api.HOST}', '${api.DOMAIN}'])
+})
+
+test('a managed database offers its fixed variables, not its env', () => {
+  const p = {
+    shared: null,
+    apps: [{ name: 'db', managed: 'postgres', config: { env_keys: ['POSTGRES_PASSWORD'] } }, { name: 'cache', managed: 'redis', config: null }],
+    externals: [],
+  } as unknown as Project
+  expect(offers(p, 'web').map((o) => o.text)).toEqual([
+    '${db.HOST}', '${db.PORT}', '${db.USER}', '${db.PASSWORD}', '${db.DATABASE}', '${db.DATABASE_URL}',
+    '${cache.HOST}', '${cache.PORT}', '${cache.PASSWORD}', '${cache.REDIS_URL}',
+  ])
+  expect(appIcon({ managed: 'redis' })).not.toBe(appIcon({ managed: null }))
+})
+
+test('the SSH tunnel takes only an address and a plain server name', () => {
+  expect(tunnel('postgres', '172.18.0.7', 'web-1')).toBe('ssh -N -L 15432:172.18.0.7:5432 you@web-1')
+  expect(tunnel('redis', '172.18.0.7', 'my server')).toBe('ssh -N -L 16379:172.18.0.7:6379 you@SERVER')
+  expect(tunnel('redis', 'fd00::7', 'a.example.com')).toBe('ssh -N -L 16379:[fd00::7]:6379 you@a.example.com')
+  expect(tunnel('postgres', '1.2.3.4; rm -rf /', 'x')).toBeNull()
+  expect(tunnel('postgres', '', 'x')).toBeNull()
 })
 
 test('what is being deployed no longer waits', () => {
