@@ -53,7 +53,7 @@ pub async fn app(hub: &Hub, id: &str) -> Value {
 }
 
 pub fn hello(results: Value, apps: Value) -> Value {
-    json!({ "type": "hello", "protocol": DEPLOY_PROTOCOL, "version": "0.6.0", "images": ["ghcr.io/acme/*"], "apps": apps, "results": results, "running": [] })
+    json!({ "type": "hello", "protocol": DEPLOY_PROTOCOL, "version": crate::VERSION, "images": ["ghcr.io/acme/*"], "apps": apps, "results": results, "running": [] })
 }
 
 pub fn dial_deployer(addr: std::net::SocketAddr, token: &str, hello: Value) -> Agent {
@@ -1260,7 +1260,7 @@ async fn docker_answers_hold_no_login_and_wait_for_a_new_deployer() {
     drop(ws);
 
     let mut ws = Some(connect(addr, &token));
-    connected("0.6.0").await;
+    connected(crate::VERSION).await;
     let answer = |ask: &Value| {
         json!({ "type": "docker", "ask": ask, "unused": { "images": 2, "containers": 1, "bytes": 4000 }, "entrypoints": ["web", "a`b"],
                 "cert_resolver": "letsencrypt", "wildcard_resolver": "{{x}}", "weekly_cleanup": true,

@@ -179,7 +179,7 @@ async fn with_postgres(hub: &Hub, version: &str) -> (String, String, Option<Agen
     let db = hub.json("POST", &format!("/api/projects/{p}/apps"), json!({ "name": "db", "managed": "postgres" })).await["id"].as_str().unwrap().to_owned();
     let mut raw = super::deploy::connect(addr, &token);
     super::projects::deployed(hub, &mut raw, &db, "18-alpine").await;
-    if version != "0.6.0" {
+    if version != crate::VERSION {
         let mut old = super::deploy::hello(json!([]), json!([]));
         old["version"] = json!(version);
         raw = super::deploy::dial_deployer(addr, &token, old);
@@ -263,7 +263,7 @@ async fn backs_up_daily_alerts_and_deletes_only_its_own_old_days() {
     let gh = Arc::new(std::sync::Mutex::new(Gh::default()));
     Arc::get_mut(&mut hub.app).unwrap().github = fake_github(gh.clone());
     hub.telegram();
-    let (db, server, mut ws) = with_postgres(&hub, "0.6.0").await;
+    let (db, server, mut ws) = with_postgres(&hub, crate::VERSION).await;
     let made = "INSERT INTO tenants (app_id, project_id, name, done) VALUES (?, NULL, ?, ?)";
     hub.app.conn().execute(made, params![db, "shop", 1]).unwrap();
     hub.app.conn().execute(made, params![db, "later", 0]).unwrap();
@@ -650,7 +650,7 @@ async fn failing_days_never_push_out_the_good_ones() {
     let mut hub = hub().await;
     let gh = Arc::new(std::sync::Mutex::new(Gh::default()));
     Arc::get_mut(&mut hub.app).unwrap().github = fake_github(gh.clone());
-    let (db, _, mut ws) = with_postgres(&hub, "0.6.0").await;
+    let (db, _, mut ws) = with_postgres(&hub, crate::VERSION).await;
     let prefix = format!("backup/{}/p-db-{db}/", key8(&hub).await);
     // Fourteen days that worked, then thirteen that failed: each has its release, which is made before the upload.
     for day in 1..=27 {
