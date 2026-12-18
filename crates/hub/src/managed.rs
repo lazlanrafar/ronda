@@ -10,7 +10,8 @@ pub const REDIS: &str = "redis";
 
 /// Read by psql in the container after every start, so the database always has the password of the deploy, also after a
 /// rollback. It holds no secret: psql takes the value from the env of the container, and the statement is never logged.
-const PASSWORD_SQL: &str = "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\n\\getenv password POSTGRES_PASSWORD\nALTER ROLE postgres PASSWORD :'password';\n";
+/// Only built-ins, like the SQL of the deployer's tenant.rs.
+const PASSWORD_SQL: &str = "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\nSET search_path = pg_catalog, pg_temp;\n\\getenv password POSTGRES_PASSWORD\nALTER ROLE postgres PASSWORD :'password';\n";
 const SQL_PATH: &str = "/etc/temuku/password.sql";
 const REDIS_CONF: &str = "/etc/temuku/redis.conf";
 
@@ -118,7 +119,11 @@ mod tests {
             let args = serde_json::to_string(&(made.config.fields(), health, after)).unwrap();
             assert!(!args.contains(&password), "{choice}: {args}");
             if made.kind == POSTGRES {
-                assert!(!made.secrets.files[SQL_PATH].contains(&password));
+                let sql = &made.secrets.files[SQL_PATH];
+                assert!(!sql.contains(&password));
+                for off in ["log_statement = 'none'", "log_min_error_statement = 'panic'", "log_min_duration_statement = -1", "search_path = pg_catalog, pg_temp"] {
+                    assert!(sql.contains(&format!("SET {off};\n")), "{off}: {sql}");
+                }
             }
         }
         assert_ne!(password(), password());

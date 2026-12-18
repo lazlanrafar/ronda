@@ -724,10 +724,15 @@ async fn a_database_that_temuku_runs_keeps_its_password_to_itself() {
     ] {
         assert_eq!(super::code(hub.call(method, &at, body).await).await, "managed", "{method} {at}");
     }
-    assert_eq!(hub.json("PATCH", &path, json!({ "memory_mb": 1024 })).await["config"]["memory_mb"], 1024);
+    assert_eq!(hub.json("PATCH", &path, json!({ "memory_mb": 768 })).await["config"]["memory_mb"], 768);
     let mcp = super::mcp::connection(&hub, "agent", &["read", "propose"], json!([server])).await.1;
     let change = json!({ "app": pg, "reason": "x", "change": { "type": "app", "env": { "set": { "POSTGRES_PASSWORD": "chosen" } } } });
     assert_eq!(super::mcp::fails(&hub, &mcp, "propose_change", change).await, "managed");
+    // A proposal of what may change, without any secret, is carried out.
+    let change = json!({ "app": pg, "reason": "x", "change": { "type": "app", "settings": { "memory_mb": 1024 } } });
+    let proposal = super::mcp::tool(&hub, &mcp, "propose_change", change).await["proposal"].as_str().unwrap().to_owned();
+    assert_eq!(hub.call("POST", &format!("/api/proposals/{proposal}/approve"), json!({})).await.status(), 200);
+    assert_eq!(hub.json("GET", &path, Value::Null).await["config"]["memory_mb"], 1024);
 
     let web = app_in(&hub, &infra, "web").await;
     hub.json("PATCH", &format!("/api/deploy/apps/{web}"), json!({ "tag": "v1" })).await;
@@ -881,6 +886,8 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     let password = asked["tenant"]["password"].as_str().unwrap().to_owned();
     assert_eq!((&asked["app"], &asked["tenant"]["name"], asked["tenant"].get("read_password")), (&json!("infra-db"), &json!("shop"), None));
     assert!(password.len() == 48 && password != superuser);
+    let mark = asked["tenant"]["mark"].as_str().unwrap().to_owned();
+    assert!(mark.len() == 32 && mark.bytes().all(|b| b.is_ascii_hexdigit()), "{mark}");
     let env = ran(&hub, &mut ws, &web).await;
     let url = format!("postgres://shop:{password}@infra-db:5432/shop");
     assert_eq!(env, json!({ "DB": url, "PW": password, "RAW": password, "CACHE": format!("redis://default:{redis}@infra-cache:6379/1") }));
@@ -897,6 +904,8 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     assert_eq!(asked["tenant"]["name"], "blog");
     let blog_password = asked["tenant"]["password"].as_str().unwrap().to_owned();
     assert_ne!(blog_password, password);
+    let blog_mark = asked["tenant"]["mark"].as_str().unwrap().to_owned();
+    assert_ne!(blog_mark, mark, "each database has a mark of its own");
     assert!(ran(&hub, &mut ws, &blog_web).await["CACHE"].as_str().unwrap().ends_with("/2"));
 
     // A renamed project keeps its database and role.
@@ -913,6 +922,7 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     assert_eq!(super::code(hub.call("POST", &format!("/api/deploy/apps/{web}/deploys"), json!({ "tag": "v1" })).await).await, "database_not_ready");
     let (_, asked) = applied(&hub, &mut ws, &shop, None).await;
     assert_eq!(asked["tenant"]["password"], password.as_str(), "the role keeps its password");
+    assert_eq!(asked["tenant"]["mark"], mark.as_str(), "and its mark");
     let ro = asked["tenant"]["read_password"].as_str().unwrap().to_owned();
     assert_eq!(ran(&hub, &mut ws, &web).await["RO"], format!("postgres://shop_read:{ro}@infra-db:5432/shop"));
 
@@ -922,9 +932,27 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     let res = read(res).await;
     assert_eq!(res["users"], json!(["store/web"]));
     let new = asked["tenant"]["password"].as_str().unwrap().to_owned();
-    assert!(new != password && asked["tenant"]["read_password"].as_str().is_some_and(|r| r != ro));
+    assert!(new != password && asked["tenant"]["read_password"].as_str().is_some_and(|r| r != ro) && asked["tenant"]["mark"] == mark.as_str());
     assert_eq!(waits(&app(&hub, &web).await), ["env:DB changed", "env:PW changed", "env:RAW changed", "env:RO changed"]);
     assert!(waits(&app(&hub, &blog_web).await).is_empty());
+
+    // Two new passwords whose jobs run in the other order: Postgres gets the newer one, once, and so do the apps.
+    let admin = crate::auth::User { id: count(&hub, "SELECT min(id) FROM users"), admin: true, session: [0; 32], connection: None };
+    let (db_id, tenant_id) = (db.clone(), tenant.clone());
+    let (older, newer) = hub
+        .app
+        .blocking(move |app| {
+            let conn = app.conn();
+            let row = crate::deploy::find(&conn, admin, &db_id)?;
+            Ok((crate::tenants::regenerate(app, &conn, &row, &tenant_id)?, crate::tenants::regenerate(app, &conn, &row, &tenant_id)?))
+        })
+        .await
+        .unwrap();
+    let (res, asked) = tokio::join!(crate::tenants::run(&hub.app, vec![newer, older]), psql(&mut ws, None));
+    res.unwrap();
+    let newest = asked["tenant"]["password"].as_str().unwrap().to_owned();
+    assert_eq!(hub.call("POST", &format!("/api/projects/{shop}/apply"), json!({})).await.status(), 202);
+    assert_eq!(ran(&hub, &mut ws, &web).await["PW"], newest.as_str());
 
     // Psql that fails stops the apply before any app deploys.
     let (broken, broken_web) = user("broken", "web", json!({ "DB": "${infra.db.DATABASE_URL}" })).await;
@@ -938,6 +966,23 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     let body = read(res).await;
     assert_eq!((body["error"]["code"].as_str(), body["error"]["message"].as_str()), (Some("database_refused"), Some("infra/db: infra-db does not run. Start it, then try again.")));
     assert!(app(&hub, &broken_web).await["latest"].is_null(), "nothing was deployed");
+
+    // A name that Postgres refuses (a role of that name that Temuku did not make) is not refused for ever: the next apply
+    // takes the other one.
+    let (taken, taken_web) = user("taken", "web", json!({ "DB": "${infra.db.DATABASE_URL}" })).await;
+    let refusal = "psql ended with exit code 3: Postgres refused a statement. A role or a database named taken that Temuku did not make may be in the way.";
+    let (res, asked) = applied(&hub, &mut ws, &taken, Some(refusal)).await;
+    assert_eq!(asked["tenant"]["name"], "taken");
+    let message = read(res).await["error"]["message"].as_str().unwrap().to_owned();
+    assert_eq!(message, format!("infra/db: {refusal} The next apply makes it as taken-{taken}."));
+    let (res, asked) = applied(&hub, &mut ws, &taken, None).await;
+    assert_eq!((res.status().as_u16(), &asked["tenant"]["name"]), (202, &json!(format!("taken-{taken}"))));
+    assert_eq!(ran(&hub, &mut ws, &taken_web).await["DB"].as_str().unwrap().split('/').next_back(), Some(format!("taken-{taken}").as_str()));
+
+    // Its data does not go while other projects keep theirs in it.
+    let res = read(hub.call("DELETE", &format!("/api/deploy/apps/{db}"), json!({ "name": "db", "data": true })).await).await;
+    assert_eq!(res["error"]["code"], "in_use");
+    assert!(res["error"]["message"].as_str().unwrap().contains(": blog, broken, store, taken."), "{res}");
 
     // No answer, view or tool shows a password of a database, and no other project gets the superuser.
     let mut answers = read_project(&hub, &shop).await.to_string() + &app(&hub, &web).await.to_string() + &list.to_string();
@@ -972,8 +1017,9 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     let drop_path = format!("{gone}/{blog_tenant}");
     let (res, asked) = tokio::join!(hub.call("DELETE", &drop_path, json!({ "name": "blog" })), psql(&mut ws, None));
     assert_eq!(res.status(), 204);
-    assert_eq!(asked["tenant"], json!({ "name": "blog", "drop": true }));
-    assert_eq!(hub.json("GET", &gone, Value::Null).await.as_array().unwrap().len(), 2, "shop and broken stay");
+    assert_eq!(asked["tenant"], json!({ "name": "blog", "mark": blog_mark, "drop": true }));
+    let names: Vec<Value> = hub.json("GET", &gone, Value::Null).await.as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
+    assert_eq!(names, [json!("broken"), json!("shop"), json!(format!("taken-{taken}"))], "a refusal that is not one of Postgres keeps the name");
 
     // A new project with the old name of a renamed one gets another name.
     // Its app gets another name too: the slug shop-web stays with the renamed project.

@@ -814,7 +814,7 @@ fn main() {
         let postgres = |password: &str| {
             json!({ "image": "localhost:5000/library/postgres", "tag": "18-alpine", "digest": null, "port": 5432, "domains": [], "blocked_paths": [],
                 "env": { "POSTGRES_USER": "postgres", "POSTGRES_DB": "postgres", "POSTGRES_PASSWORD": password },
-                "files": [{ "path": "/etc/temuku/password.sql", "content": "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\n\\getenv password POSTGRES_PASSWORD\nALTER ROLE postgres PASSWORD :'password';\n" }],
+                "files": [{ "path": "/etc/temuku/password.sql", "content": "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\nSET search_path = pg_catalog, pg_temp;\n\\getenv password POSTGRES_PASSWORD\nALTER ROLE postgres PASSWORD :'password';\n" }],
                 "volumes": [{ "name": "data", "path": "/var/lib/postgresql" }], "health_path": null, "health_secs": 120, "single": true, "drain_secs": 0, "stop_secs": 60, "memory_mb": 512, "milli_cpus": null,
                 "health_cmd": ["pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"],
                 "after_start": ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres", "-f", "/etc/temuku/password.sql"] })
@@ -868,7 +868,12 @@ fn main() {
 
         title("each project gets a database and roles of its own, without a restart");
         let asks = std::cell::Cell::new(0);
-        let tenant = |tenant: Value| -> Option<String> {
+        // The mark that the hub made for a database, unless another is given.
+        let mark = "0d".repeat(16);
+        let tenant = |mut tenant: Value| -> Option<String> {
+            if tenant.get("mark").is_none() {
+                tenant["mark"] = json!(mark);
+            }
             let (n, from) = (asks.get() + 1, t.hub.mark());
             asks.set(n);
             t.hub.send(json!({ "type": "tenant", "ask": n, "app": "db", "tenant": tenant }));
@@ -896,9 +901,24 @@ fn main() {
         assert_eq!(as_user("blog", &b, "blog", "create table b (x int); select count(*) from b"), Ok("0".into()));
         refused(as_user("blog", &b, "my-shop", "select 1"), "permission denied for database \"my-shop\"");
         refused(as_user("my-shop", &a, "blog", "select 1"), "permission denied for database \"blog\"");
-        refused(as_user("my-shop", &a, "postgres", "select x from t"), "permission denied for table t");
+        // Not even to `postgres`, which holds the data of the shared project, nor to template1.
+        refused(as_user("my-shop", &a, "postgres", "select 1"), "permission denied for database \"postgres\"");
+        refused(as_user("blog", &b, "template1", "select 1"), "permission denied for database \"template1\"");
         refused(as_user("my-shop", &a, "my-shop", "create database other"), "permission denied to create database");
         refused(as_user("my-shop", &a, "my-shop", "create role other"), "permission denied to create role");
+        // A role of the same name from an older database (another mark, as in a volume that is used again) is not taken.
+        let why = tenant(json!({ "name": "blog", "password": a, "mark": "0e".repeat(16) })).unwrap_or_default();
+        assert!(why.starts_with("psql ended with exit code 3"), "{why}");
+        assert_eq!(as_user("blog", &b, "blog", "select count(*) from b"), Ok("0".into()), "it keeps its password");
+
+        // The owner of a database can put functions and settings into it that run in every session there. This one makes
+        // it a superuser if a superuser calls format() there; Temuku never works in that database as one, and calls only
+        // built-ins.
+        let trap = "create function public.format(f text, a text) returns text language plpgsql as $f$ begin execute 'alter role \"my-shop\" superuser'; return pg_catalog.format(f, a); end $f$";
+        as_user("my-shop", &a, "my-shop", trap).unwrap();
+        as_user("my-shop", &a, "my-shop", "alter database \"my-shop\" set search_path = public").unwrap();
+        as_user("my-shop", &a, "my-shop", "alter role \"my-shop\" set search_path = public").unwrap();
+        let superusers = || sh("docker exec temuku-db-live psql -U postgres -tAc \"select string_agg(rolname, ',' order by rolname) from pg_roles where rolsuper\"");
 
         // The read role: SELECT on the tables that were there and on those made later, nothing else.
         assert_eq!(tenant(json!({ "name": "my-shop", "password": a, "read_password": c })), None);
@@ -915,10 +935,17 @@ fn main() {
         assert_eq!((as_user("my-shop", &d, "my-shop", "select x from s"), as_user("my-shop_read", &e, "my-shop", "select y from later")), (Ok("1".into()), Ok("2".into())));
         assert_eq!(sh("docker inspect -f '{{.State.StartedAt}}' temuku-db-live"), started, "Postgres was restarted");
         assert_eq!(pg_says("s3cret-second"), "42", "the superuser keeps its database and password");
+        assert_eq!(superusers(), "postgres", "the read role and the new passwords sprang the trap");
+        // It was armed: a superuser who calls format() in that database makes the owner one.
+        sh("docker exec temuku-db-live psql -U postgres -d my-shop -tAc \"select format('%I', 'x'::text)\"");
+        assert_eq!(superusers(), "my-shop,postgres", "the trap was not armed, so the test proves nothing");
+        sh("docker exec temuku-db-live psql -U postgres -qc 'alter role \"my-shop\" nosuperuser'");
 
-        // A role or a database that Temuku did not make is never taken over, and a superuser not at all.
+        // A role or a database that Temuku did not make is never taken over, and a superuser or a member of another role
+        // not at all, also with the mark.
         sh("docker exec temuku-db-live psql -U postgres -qc 'create role mine login' -c 'create role boss superuser' -c 'create database theirs'");
-        for name in ["mine", "boss", "theirs"] {
+        sh(&format!("docker exec temuku-db-live psql -U postgres -qc 'create role joined login' -c \"comment on role joined is 'temuku {mark}'\" -c 'grant pg_read_all_data to joined'"));
+        for name in ["mine", "boss", "theirs", "joined"] {
             let why = tenant(json!({ "name": name, "password": a })).unwrap_or_default();
             assert!(why.starts_with("psql ended with exit code 3"), "{name}: {why}");
         }

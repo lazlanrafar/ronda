@@ -46,21 +46,28 @@ fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Every statement can run again: what exists stays, the passwords and the rights are set again.
+/// Only built-ins, also where a role set another search_path for itself or its database: a function of the same name in
+/// `public` never runs instead (CVE-2018-1058). Built-ins are qualified all the same.
+const SAFE_PATH: &str = "SET search_path = pg_catalog, pg_temp;\n";
+
+/// Every statement can run again: what exists stays, the passwords, the attributes and the rights are set again.
 pub fn sql(t: &Tenant) -> String {
     let read = format!("{}_read", t.name);
-    let (role, reader, name, read_name) = (ident(&t.name), ident(&read), literal(&t.name), literal(&read));
+    let (role, reader, name, read_name, mark) = (ident(&t.name), ident(&read), literal(&t.name), literal(&read), literal(&format!("temuku {}", t.mark)));
     // Statements with a password are never logged, also not when they fail.
-    let mut sql = String::from("SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\n");
-    // A role of these names that Temuku did not make (it marks its own), or one with more rights than a project needs, is
-    // never taken over, and neither is a database of this name that its role does not own.
+    let mut sql = String::from("SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\n") + SAFE_PATH;
+    // A role of these names that does not carry the mark of this database (a hand-made one, or one of an older database of
+    // the same name in a reused volume), one with more rights than a project needs or a member of another role is never
+    // taken over, and neither is a database of this name that its role does not own. Only a superuser sets the comment of
+    // a role; the database is ours through its owner, so its own comment, which its owner can change, is not asked.
     sql += &format!(
         "DO $$ BEGIN
-  IF EXISTS (SELECT FROM pg_roles WHERE rolname IN ({name}, {read_name}) AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls
-      OR shobj_description(oid, 'pg_authid') IS DISTINCT FROM 'temuku')) THEN
-    RAISE EXCEPTION 'temuku: a role of this name was not made by Temuku';
+  IF EXISTS (SELECT FROM pg_catalog.pg_roles r WHERE r.rolname IN ({name}, {read_name}) AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
+      OR r.rolbypassrls OR pg_catalog.shobj_description(r.oid, 'pg_authid') IS DISTINCT FROM {mark}
+      OR EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid))) THEN
+    RAISE EXCEPTION 'temuku: a role of this name was not made by Temuku for this database';
   END IF;
-  IF EXISTS (SELECT FROM pg_database WHERE datname = {name} AND datdba IS DISTINCT FROM (SELECT oid FROM pg_roles WHERE rolname = {name})) THEN
+  IF EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = {name} AND datdba IS DISTINCT FROM (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = {name})) THEN
     RAISE EXCEPTION 'temuku: a database of this name was not made by Temuku';
   END IF;
 END $$;
@@ -70,25 +77,32 @@ END $$;
         sql += &format!("DROP DATABASE IF EXISTS {role} WITH (FORCE);\nDROP ROLE IF EXISTS {reader};\nDROP ROLE IF EXISTS {role};\n");
         return sql;
     }
-    // A role without rights but to log in, owner of its own database only. Nobody else may connect to that database.
-    let make = |role: &str, name: &str| {
-        format!("SELECT 'CREATE ROLE {role} LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = {name}) \\gexec\nCOMMENT ON ROLE {role} IS 'temuku';\n")
+    // A role without rights but to log in, owner of its own database only. Nobody else may connect to that database, and
+    // no project to `postgres`, which holds the data of the shared project, or to `template1`; a superuser still may.
+    let make = |role: &str, name: &str, password: &str| {
+        format!(
+            "SELECT 'CREATE ROLE {role}' WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = {name}) \\gexec
+COMMENT ON ROLE {role} IS {mark};
+ALTER ROLE {role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'{password}';
+"
+        )
     };
     sql += "\\getenv password TEMUKU_PASSWORD\n";
-    sql += &make(&role, &name);
-    sql += &format!("ALTER ROLE {role} WITH LOGIN PASSWORD :'password';\n");
-    sql += &format!("SELECT 'CREATE DATABASE {role} OWNER {role}' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = {name}) \\gexec\n");
-    sql += &format!("REVOKE ALL ON DATABASE {role} FROM PUBLIC;\n");
+    sql += &make(&role, &name, "password");
+    sql += &format!("SELECT 'CREATE DATABASE {role} OWNER {role}' WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = {name}) \\gexec\n");
+    sql += &format!("COMMENT ON DATABASE {role} IS {mark};\nREVOKE ALL ON DATABASE {role} FROM PUBLIC;\nREVOKE CONNECT, TEMPORARY ON DATABASE postgres, template1 FROM PUBLIC;\n");
     if t.read_password.is_some() {
-        // SELECT on every table of its schemas, also on those that its owner makes later, and nothing else.
         sql += "\\getenv read_password TEMUKU_READ_PASSWORD\n";
-        sql += &make(&reader, &read_name);
-        sql += &format!("ALTER ROLE {reader} WITH LOGIN PASSWORD :'read_password';\nGRANT CONNECT ON DATABASE {role} TO {reader};\n\\connect {role}\n");
+        sql += &make(&reader, &read_name, "read_password");
+        // In the database of the project only as its owner, never as the superuser: its owner can put functions and
+        // settings there that run in every session. The image trusts every role on the socket.
+        sql += &format!("GRANT CONNECT ON DATABASE {role} TO {reader};\n\\connect {role} {role}\n{SAFE_PATH}");
+        // SELECT on every table of its schemas, also on those that its owner makes later, and nothing else.
         sql += &format!(
             "DO $$ DECLARE s text; BEGIN
-  FOR s IN SELECT nspname FROM pg_namespace WHERE nspname = 'public' OR nspowner = (SELECT oid FROM pg_roles WHERE rolname = {name}) LOOP
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO {reader}', s);
-    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO {reader}', s);
+  FOR s IN SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname = 'public' OR nspowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = {name}) LOOP
+    EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO {reader}', s);
+    EXECUTE pg_catalog.format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO {reader}', s);
   END LOOP;
 END $$;
 ALTER DEFAULT PRIVILEGES FOR ROLE {role} GRANT USAGE ON SCHEMAS TO {reader};
@@ -110,7 +124,7 @@ mod tests {
 
     fn tenant(read: bool, drop: bool) -> Tenant {
         let secret = |c: &str| c.repeat(48);
-        Tenant { name: "shop-2".into(), password: if drop { String::new() } else { secret("a") }, read_password: (read && !drop).then(|| secret("b")), drop }
+        Tenant { name: "shop-2".into(), password: if drop { String::new() } else { secret("a") }, read_password: (read && !drop).then(|| secret("b")), mark: "0c".repeat(16), drop }
     }
 
     fn serving(fake: &Fake) {
@@ -123,12 +137,23 @@ mod tests {
         for t in [tenant(false, false), tenant(true, false), tenant(false, true)] {
             let sql = sql(&t);
             assert!(!sql.contains(&"a".repeat(48)) && !sql.contains(&"b".repeat(48)), "{sql}");
-            assert!(sql.starts_with("SET log_statement = 'none';") && sql.contains("rolsuper OR rolcreaterole"), "{sql}");
+            assert!(sql.starts_with("SET log_statement = 'none';") && sql.contains("r.rolsuper OR r.rolcreaterole"), "{sql}");
             assert!(!sql.contains(" shop-2") && !sql.contains("(shop-2"), "a name without quotes: {sql}");
         }
         let read = sql(&tenant(true, false));
-        assert!(read.contains("ALTER ROLE \"shop-2_read\" WITH LOGIN PASSWORD :'read_password';") && read.contains("ALTER DEFAULT PRIVILEGES FOR ROLE \"shop-2\" GRANT SELECT ON TABLES TO \"shop-2_read\";"));
-        assert!(read.contains("REVOKE ALL ON DATABASE \"shop-2\" FROM PUBLIC;") && read.contains("\\connect \"shop-2\""));
+        let attributes = "WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD";
+        assert!(read.contains(&format!("ALTER ROLE \"shop-2_read\" {attributes} :'read_password';")) && read.contains(&format!("ALTER ROLE \"shop-2\" {attributes} :'password';")));
+        assert!(read.contains("ALTER DEFAULT PRIVILEGES FOR ROLE \"shop-2\" GRANT SELECT ON TABLES TO \"shop-2_read\";"));
+        assert!(read.contains("REVOKE ALL ON DATABASE \"shop-2\" FROM PUBLIC;") && read.contains("REVOKE CONNECT, TEMPORARY ON DATABASE postgres, template1 FROM PUBLIC;"));
+        let mark = format!("'temuku {}'", "0c".repeat(16));
+        assert!(read.contains(&format!("IS DISTINCT FROM {mark}")) && read.contains(&format!("COMMENT ON ROLE \"shop-2_read\" IS {mark};")) && read.contains("m.member = r.oid"));
+        // In the database of the project only as its owner, and only built-ins, also where its owner chose another path.
+        let (before, inside) = read.split_once("\\connect \"shop-2\" \"shop-2\"\nSET search_path = pg_catalog, pg_temp;\n").expect("connects as the owner");
+        assert!(before.starts_with("SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\nSET search_path = pg_catalog, pg_temp;\n"));
+        assert!(!inside.contains("\\connect") && inside.contains("pg_catalog.format(") && !inside.replace("pg_catalog.format(", "").contains("format("));
+        for name in ["pg_roles", "pg_database", "pg_namespace", "pg_auth_members", "shobj_description"] {
+            assert!(!read.contains(&format!(" {name}")), "{name} without its schema: {read}");
+        }
         assert!(!sql(&tenant(false, false)).contains("_read\" WITH"), "no read role unless it is asked for");
         assert!(sql(&tenant(false, true)).contains("DROP DATABASE IF EXISTS \"shop-2\" WITH (FORCE);"));
         assert_eq!(ident("a\"b"), "\"a\"\"b\"");

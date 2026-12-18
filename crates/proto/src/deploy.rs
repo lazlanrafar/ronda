@@ -36,6 +36,9 @@ pub struct Tenant {
     pub password: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_password: Option<String>,
+    /// Random hex, made once for each database the hub keeps. Its roles carry it in their comment, so roles left in an old
+    /// volume by a project of the same name are never taken over.
+    pub mark: String,
     /// Drops the database and both roles instead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drop: bool,
@@ -323,10 +326,11 @@ pub mod check {
         name(s) && !["postgres", "template0", "template1", "public", "none", "pg"].contains(&s)
     }
 
-    /// A password as the hub makes them, hex only. A drop carries none.
+    /// A password as the hub makes them, hex only. A drop carries none. The mark is hex too, so it is safe in SQL.
     pub fn tenant(t: &super::Tenant) -> bool {
         let secret = |p: &String| (32..=128).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         tenant_name(&t.name)
+            && secret(&t.mark)
             && match t.drop {
                 true => t.password.is_empty() && t.read_password.is_none(),
                 false => secret(&t.password) && t.read_password.iter().all(secret),
@@ -463,10 +467,13 @@ mod tests {
             good.iter().for_each(|s| assert!(f(s), "{s:?} should pass"));
             bad.iter().for_each(|s| assert!(!f(s), "{s:?} should fail"));
         }
-        let t = |password: &str, read: Option<&str>, drop| super::Tenant { name: "shop".into(), password: password.into(), read_password: read.map(String::from), drop };
         let hex = "0a".repeat(24);
+        let t = |password: &str, read: Option<&str>, drop| super::Tenant { name: "shop".into(), password: password.into(), read_password: read.map(String::from), mark: "0b".repeat(16), drop };
         assert!(tenant(&t(&hex, None, false)) && tenant(&t(&hex, Some(&hex), false)) && tenant(&t("", None, true)));
         assert!(!tenant(&t("", None, false)) && !tenant(&t(&hex, None, true)) && !tenant(&t(&hex, Some("x'y"), false)) && !tenant(&t(&"A".repeat(48), None, false)));
+        for mark in ["", "x'y", "temuku"] {
+            assert!(!tenant(&super::Tenant { mark: mark.into(), ..t(&hex, None, false) }), "{mark:?}");
+        }
         assert!(registry("ghcr.io") && registry("localhost:5000") && !registry("ghcr.io/acme") && !registry("nginx") && !registry(""));
         assert!(digest(&format!("sha256:{}", "0a".repeat(32))));
         assert!(!digest("sha256:0a") && !digest(&format!("sha256:{}", "0A".repeat(32))));

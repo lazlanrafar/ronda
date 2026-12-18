@@ -393,6 +393,15 @@ pub async fn delete(
             if body.data && deploy::outdated(&tx, row.server_id)? {
                 return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old to delete data. Update it with its install command first."));
             }
+            if body.data {
+                let users: Vec<String> = tx
+                    .prepare_cached("SELECT p.name FROM tenants t JOIN projects p ON p.id = t.project_id WHERE t.app_id = ? ORDER BY p.name")?
+                    .query_map([row.id], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                if !users.is_empty() {
+                    return Err(ApiError::conflict("in_use", &format!("These projects keep their data in {}: {}. Delete them first, or delete it without its data.", row.name, users.join(", "))));
+                }
+            }
             projects::check_unused(&tx, row.project_id, row.id, &row.name)?;
             let by = actor(&tx, user)?;
             deploy::note(&tx, row.server_id, Some(&row.title()), &by, if body.data { "delete with its data asked" } else { "delete asked" }, app.now())?;

@@ -80,6 +80,10 @@ fn carry_out(app: &App, conn: &Connection, user: User, project: i64, id: Option<
         }
     };
     for (kind, part) in [("env", &wanted.env), ("files", &wanted.files)] {
+        // A database that Temuku runs refuses any change of its secrets, also an empty one.
+        if part.set.is_empty() && part.remove.is_empty() {
+            continue;
+        }
         // Read again: the files are checked against the volumes of the new settings.
         let row = deploy::find(conn, user, &id.to_string())?;
         let set = part.set.iter().map(|(key, value)| (key.clone(), value.clone().unwrap_or_default())).collect();
