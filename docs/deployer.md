@@ -4,7 +4,7 @@
 
 ## Rules that must hold
 
-1. The hub never sends a command, a Docker option or a Compose file. It sends typed fields, and the deployer checks each one again with `temuku_proto::deploy::check`.
+1. The hub never sends a Docker option or a Compose file. It sends typed fields, and the deployer checks each one again with `temuku_proto::deploy::check`. The one command it sends is what an admin wrote as the pre-deploy or start command of an app, as a list of arguments that Docker runs without a shell (a shell only when the list itself is `sh`, `-c`, ...).
 2. No shell and no docker command anywhere in the deployer. It calls the Docker API on its socket.
 3. Which images may run is decided on the server: `TEMUKU_IMAGES` in `/etc/temuku/deployer.env`. The hub reads the list, it cannot change it. An empty list refuses everything. The list limits images, not code: env values and files come from the hub and can change what an image does, inside its container. That code runs on the network shared with Traefik, so whoever controls the hub can also reach every other container on that network, such as databases.
 4. The running version is never touched before the new image is on the disk and its digest is known.
@@ -12,7 +12,7 @@
 6. Only containers, volumes, images and route files that the deployer made are ever changed. For a container, label and name must both fit, because an image can carry any label.
 7. A deploy belongs to the deployer. Losing the hub in the middle does not change how it ends.
 8. The result is stored before anything else happens with it. A failing message or cleanup never turns a good deploy into a failed one.
-9. Env values, files, tokens and registry logins never reach a log, an error or a message. The one read of env values is `GET .../env` for an admin in the browser; it is noted in the activity, and tokens of MCP, OAuth and CI have no way to it.
+9. Env values, files, tokens and registry logins never reach a log, an error or a message. The end of the output of a failed pre-deploy command goes into its message: whole lines only, with every env value and file hidden by the deployer and again by the hub. The one read of env values is `GET .../env` for an admin in the browser; it is noted in the activity, and tokens of MCP, OAuth and CI have no way to it.
 
 ## Server
 
@@ -37,7 +37,7 @@ The installer uses the Traefik that is there (a Coolify proxy is recognised). On
 One job per app at a time, under `flock`. At most two pulls at once per server. Every step has a deadline and is written to `state.json` before it starts.
 
 1. **Pulling.** Ask the registry for the digest of the tag, and from here on use the digest only. Pull it, unless it is on the disk already: a rollback works without the registry and on a full disk. Refuse to pull when less than 1 GB or 5% of the disk is free, and stop the pull when less than 512 MB is left: an image can need much more room than its download. Docker with its containerd image store keeps the part it has for up to 8 hours, so that a next pull goes on from there. `docker image prune` removes that part at once. The deployer does not do that, because it would break a pull of somebody else. Same digest and same spec as the running version: done, nothing changes.
-2. **Starting.** Container `temuku-NAME-JOB` on the shared network, alias `NAME`, labels `temuku.app`, `temuku.job`, `temuku.managed=true`, `traefik.enable=false`. With a volume or `single` (also when only the running version has it), the old container gets `restart=no` and is stopped first, but kept. It loses its name 0.3 s before that, so that no request arrives while it stops. Refused for a new app when somebody else on that network already uses the name.
+2. **Starting.** Container `temuku-NAME-JOB` on the shared network, alias `NAME`, labels `temuku.app`, `temuku.job`, `temuku.managed=true`, `traefik.enable=false`. With a `pre_deploy` command, it first runs once in `temuku-NAME-JOB-pre`: the new image, env, files, volumes and network, no alias on the network, restart `no`, label `temuku.job=JOB-pre`. The old version still serves meanwhile. It has `health_secs` to end; any other exit code than 0, or no end in time, fails the deploy with the end of its output, and the old version keeps serving. That container is removed on every path, after a crash by the undo of the job. With a volume or `single` (also when only the running version has it), the old container gets `restart=no` and is stopped first, but kept. It loses its name 0.3 s before that, so that no request arrives while it stops. Refused for a new app when somebody else on that network already uses the name.
 3. **Checking.** From the deployer to the address of the container. With `health_path`: status 200 to 399, no redirects followed, `Host` is the first domain, every 500 ms with a 5 s timeout, two successes in a row, until `health_secs` (60). Without it: the image's own health check if it has one, else the port accepts connections and the container stays up for 5 s without a restart. A worker without a port: own health check, else up for 10 s.
 4. **Switching.** Write the route file, confirm through Traefik on every entrypoint, every 100 ms for at most 15 s. Not confirmed: put the old file back, wait until no entrypoint uses the new one, fail. One switch at a time on a server, so that two apps cannot take one domain. Asking whether the domains lead here comes after that, so a slow one holds up no other app.
 5. The result is stored and sent. Then **draining**: wait `drain_secs` (10), `restart=no`, SIGTERM, `stop_secs` (30), SIGKILL, remove. A new job for the app waits for this. The job is over by then, so the hub hears nothing about it.
@@ -49,11 +49,12 @@ After a crash or reboot the deployer reads `state.json` and the route file first
 
 ## Container
 
-Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all capabilities dropped but CHOWN, DAC_OVERRIDE, FOWNER, KILL, NET_BIND_SERVICE, SETGID and SETUID, at most 2048 processes, json-file logs of 3 times 10 MB, restart policy `unless-stopped`. Taken from the hub: image, env, port, memory, CPU, volumes, files.
+Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all capabilities dropped but CHOWN, DAC_OVERRIDE, FOWNER, KILL, NET_BIND_SERVICE, SETGID and SETUID, at most 2048 processes, json-file logs of 3 times 10 MB. Taken from the hub: image, env, port, memory, CPU, volumes, files, the start command (`Cmd`, else that of the image) and the restart policy: `always` is `unless-stopped` and the default, `on_failure` with 1 to 100 retries, `never`. A container that gave up stays stopped: the hub shows the app as stopped with its exit code, and the agent's app watch reports it missing. Every container that the deployer stops gets `restart=no` first; one that a failed deploy starts again gets its own policy back.
 
 - Volumes are named `temuku-APP-NAME`, created with the local driver and no options. One of that name that we did not make is refused, because it could hide a host folder.
 - Files are written by the deployer and mounted read only. No other host path can be mounted.
-- Never sent: ports, privileged, devices, host namespaces, `VolumesFrom`, security options, runtimes, sysctls, commands.
+- Never sent: ports, privileged, devices, host namespaces, `VolumesFrom`, security options, runtimes, sysctls, entrypoints.
+- `pre_deploy`, `command` and `restart` are left out of the spec when not used, because a deployer before 0.6.1 refuses fields it does not know. The hub refuses a deploy or rollback that uses them with 409 `deployer_outdated` while that server's deployer is older, and fails one that waited when an older deployer connects. Commands: at most 50 arguments of at most 4096 bytes, no NUL, the program first.
 
 ## Route file
 
@@ -117,12 +118,15 @@ type DeployOverview = { deployer: { connected: boolean; version: string | null; 
   apps: DeployApp[] }
 type DeployApp = { id: string; server_id: string; name: string; image: string; domains: string[]
   status: 'new' | 'running' | 'failing' | 'stopped' | 'unknown'
+  exit_code: number | null // how its container ended, while it is stopped
   current: Deploy | null   // the good deploy that serves now
   latest: Deploy | null    // may be waiting, running or failed
   config: AppConfig | null }
 type AppConfig = { port: number | null; domains: string[]; blocked_paths: string[]; health_path: string | null; health_secs: number
   single: boolean; drain_secs: number; stop_secs: number; memory_mb: number | null; milli_cpus: number | null
   volumes: { name: string; path: string }[]; env_keys: string[]; file_paths: string[]
+  pre_deploy: string[]; command: string[]   // arguments, no shell. Empty: none, and the command of the image
+  restart: { policy: 'always' } | { policy: 'never' } | { policy: 'on_failure'; retries: number }
   pending: boolean         // changed since the current deploy
   token: { expires_at: number; last_used: number | null } | null }
 type NewApp = { name: string; image: string } & Partial<Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token'>>

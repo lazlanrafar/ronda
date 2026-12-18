@@ -406,6 +406,9 @@ UPDATE deploys SET status = 'superseded', message = 'It waited while the hub was
   WHERE agent AND connection_id IS NULL AND status = 'queued';
 -- The history keeps so many lines of each person and app.
 CREATE INDEX deploy_activity_by ON deploy_activity (server_id, by, app, id);
+","
+-- How the container of a stopped app ended, as its deployer says.
+ALTER TABLE deploy_apps ADD COLUMN exit_code INTEGER;
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

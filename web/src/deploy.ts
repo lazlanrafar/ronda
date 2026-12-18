@@ -1,4 +1,4 @@
-import type { AppConfig, AppSettings, Deploy, DeployApp } from './types'
+import type { AppConfig, AppSettings, Deploy, DeployApp, Restart } from './types'
 
 type Look = [text: string, tone: '' | 'ok' | 'warn' | 'bad']
 
@@ -51,10 +51,12 @@ export const withEvent = (known: DeployApp | null | undefined, app: DeployApp): 
 export type Draft = Pick<AppSettings, 'port' | 'single' | 'memory_mb' | 'volumes'> & {
   domains: string; blocked_paths: string; health_path: string; cpus: number | null
   health_secs: number | null; drain_secs: number | null; stop_secs: number | null
+  pre_deploy: string; command: string; restart: Restart['policy']; retries: number | null
 }
 
 export const DEFAULTS: AppSettings = {
   port: null, domains: [], blocked_paths: [], health_path: null, health_secs: 60, single: false, drain_secs: 10, stop_secs: 30, memory_mb: null, milli_cpus: null, volumes: [],
+  pre_deploy: [], command: [], restart: { policy: 'always' },
 }
 
 export function settingsOf(c: AppConfig): AppSettings {
@@ -62,8 +64,12 @@ export function settingsOf(c: AppConfig): AppSettings {
   return settings
 }
 
-export const toDraft = ({ milli_cpus, ...c }: AppSettings): Draft => ({
+export const toDraft = ({ milli_cpus, restart, ...c }: AppSettings): Draft => ({
   ...c,
+  pre_deploy: c.pre_deploy.join('\n'),
+  command: c.command.join('\n'),
+  restart: restart.policy,
+  retries: restart.policy === 'on_failure' ? restart.retries : 3,
   domains: c.domains.join('\n'),
   blocked_paths: c.blocked_paths.join('\n'),
   health_path: c.health_path ?? '',
@@ -72,9 +78,14 @@ export const toDraft = ({ milli_cpus, ...c }: AppSettings): Draft => ({
 })
 
 const words = (text: string) => [...new Set(text.split(/[\s,]+/).filter(Boolean))]
+/** One argument per line, kept as typed: no shell splits them. */
+const args = (text: string) => text.split(/\r?\n/).filter((line) => line.trim())
 
-export const fromDraft = ({ cpus, ...d }: Draft): AppSettings => ({
+export const fromDraft = ({ cpus, retries, restart, ...d }: Draft): AppSettings => ({
   ...d,
+  pre_deploy: args(d.pre_deploy),
+  command: args(d.command),
+  restart: restart === 'on_failure' ? { policy: restart, retries: retries ?? 3 } : { policy: restart },
   // People copy addresses from the browser.
   domains: [...new Set(words(d.domains.toLowerCase()).map((x) => x.replace(/^https?:\/\//, '').replace(/\/.*$/, '')))],
   blocked_paths: words(d.blocked_paths),

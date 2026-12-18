@@ -91,6 +91,7 @@ export type DeployOverview = {
 export type DeployApp = {
   id: string; server_id: string; name: string; image: string; domains: string[]
   status: 'new' | 'running' | 'failing' | 'stopped' | 'unknown'
+  exit_code: number | null // how its container ended, while it is stopped
   current: Deploy | null // the good deploy that serves now
   latest: Deploy | null // may be waiting, running or failed
   config: AppConfig | null // null for a viewer and in events
@@ -106,9 +107,11 @@ export type AppConfig = {
   port: number | null; domains: string[]; blocked_paths: string[]; health_path: string | null; health_secs: number
   single: boolean; drain_secs: number; stop_secs: number; memory_mb: number | null; milli_cpus: number | null
   volumes: { name: string; path: string }[]; env_keys: string[]; file_paths: string[]
+  pre_deploy: string[]; command: string[]; restart: Restart // commands are arguments, no shell
   pending: boolean // changed since the current deploy
   token: { expires_at: number; last_used: number | null } | null
 }
+export type Restart = { policy: 'always' } | { policy: 'never' } | { policy: 'on_failure'; retries: number }
 /** What the settings form changes. Env, files and the token have their own routes. */
 export type AppSettings = Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token' | 'tag' | 'refs' | 'changes'>
 export type NewApp = { name: string; image: string; tag?: string; x?: number; y?: number } & Partial<AppSettings>

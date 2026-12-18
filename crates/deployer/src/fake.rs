@@ -61,7 +61,12 @@ impl Fake {
                     Some(why) => (500, json!({ "message": why })),
                     None => answer(&mut all.lock().unwrap(), &asked, &body),
                 };
-                let _ = write!(s, "HTTP/1.0 {code} X\r\n\r\n{answer}");
+                // A log comes in the frames of Docker.
+                let body = match answer {
+                    Value::String(log) => [&[1, 0, 0, 0][..], &(log.len() as u32).to_be_bytes(), log.as_bytes()].concat(),
+                    other => other.to_string().into_bytes(),
+                };
+                let _ = write!(s, "HTTP/1.0 {code} X\r\n\r\n").and_then(|()| s.write_all(&body));
             }
         });
         let path = |p: &str| root.join(p).display().to_string();
@@ -94,8 +99,11 @@ fn answer(all: &mut Vec<Value>, asked: &str, body: &[u8]) -> (u16, Value) {
         ("GET", ["volumes", v]) => return (200, json!({ "Name": v, "Driver": "local", "Labels": { docker::APP: "shop", docker::MANAGED: "true" }, "Options": null })),
         ("GET", ["containers", "json"]) => return (200, json!(all)),
         ("POST", ["containers", "create"]) => {
-            let labels = &serde_json::from_slice::<Value>(body).unwrap()["Labels"];
-            all.push(json!({ "Id": format!("id-{}", labels[docker::JOB].as_str().unwrap()), "Names": [name], "State": "created", "Status": "Created", "Labels": labels }));
+            let body = serde_json::from_slice::<Value>(body).unwrap();
+            let labels = &body["Labels"];
+            // Cmd and RestartPolicy only for the tests to look at: Docker does not list them.
+            let (cmd, restart) = (&body["Cmd"], &body["HostConfig"]["RestartPolicy"]);
+            all.push(json!({ "Id": format!("id-{}", labels[docker::JOB].as_str().unwrap()), "Names": [name], "State": "created", "Status": "Created", "Labels": labels, "Cmd": cmd, "RestartPolicy": restart }));
             return (201, Value::Null);
         }
         ("GET" | "DELETE", ["images", ..]) => return (200, json!({})),
@@ -110,6 +118,12 @@ fn answer(all: &mut Vec<Value>, asked: &str, body: &[u8]) -> (u16, Value) {
         ("POST", ["stop"]) => all[i]["State"] = json!("exited"),
         ("POST", ["rename"]) => all[i]["Names"] = json!([name]),
         ("POST", ["update"]) => {}
+        // A command `false` fails, like the program of that name.
+        ("POST", ["wait"]) => {
+            all[i]["State"] = json!("exited");
+            return (200, json!({ "StatusCode": i64::from(all[i]["Cmd"][0] == "false") }));
+        }
+        ("GET", ["logs"]) => return (200, json!(format!("migrating\nthe password is s3cret-value\n{}\nfailed\n", "x".repeat(400)))),
         ("GET", ["json"]) => {
             let state = json!({ "Running": all[i]["State"] == "running", "Restarting": false, "ExitCode": 0, "StartedAt": "", "Health": { "Status": "healthy" } });
             return (200, json!({ "RestartCount": 0, "State": state, "NetworkSettings": { "Networks": {} } }));

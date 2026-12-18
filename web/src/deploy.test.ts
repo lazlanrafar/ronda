@@ -42,7 +42,7 @@ test('.env: repeated names and references', () => {
 const deploy = (id: string, created_at: number, over: Partial<Deploy> = {}): Deploy => ({
   id, kind: 'deploy', tag: id, digest: null, status: 'succeeded', step: null, message: '', warnings: [], by: 'x', created_at, started_at: created_at, finished_at: created_at + 9, can_roll_back: true, ...over,
 })
-const app = (current: Deploy | null, latest: Deploy | null): DeployApp => ({ id: 'a', server_id: 's', name: 'shop', image: 'i', domains: [], status: 'running', current, latest, config: null, project_id: 'p', slug: 'p-shop', x: 0, y: 0, volumes: [], uses: [] })
+const app = (current: Deploy | null, latest: Deploy | null): DeployApp => ({ id: 'a', server_id: 's', name: 'shop', image: 'i', domains: [], status: 'running', exit_code: null, current, latest, config: null, project_id: 'p', slug: 'p-shop', x: 0, y: 0, volumes: [], uses: [] })
 
 test('steps only while a version is going out', () => {
   expect(steps(deploy('1', 1, { status: 'running', step: 'checking' })).map((s) => s.state)).toEqual(['done', 'done', 'now', 'next'])
@@ -69,6 +69,17 @@ test('settings survive the form, and only changes are sent', () => {
   })
   draft.volumes[0]!.path = '/else'
   expect(before.volumes[0]!.path).toBe('/data')
+})
+
+test('commands are one argument per line, and retries only go with on failure', () => {
+  const before = { ...DEFAULTS, command: ['sh', '-c', 'exec web --port "$PORT"'], restart: { policy: 'on_failure' as const, retries: 5 } }
+  const draft = toDraft(before)
+  expect([draft.command, draft.restart, draft.retries]).toEqual(['sh\n-c\nexec web --port "$PORT"', 'on_failure', 5])
+  expect(changes(before, fromDraft(draft))).toEqual({})
+  expect(changes(before, fromDraft({ ...draft, pre_deploy: 'rake\r\n\n db:migrate \n', command: '', restart: 'never' }))).toEqual({
+    pre_deploy: ['rake', ' db:migrate '], command: [], restart: { policy: 'never' },
+  })
+  expect(fromDraft({ ...toDraft(DEFAULTS), restart: 'on_failure' }).restart).toEqual({ policy: 'on_failure', retries: 3 })
 })
 
 test('the image list compares whole parts', () => {

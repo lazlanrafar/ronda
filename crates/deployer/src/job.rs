@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 use temuku_proto::deploy::{check, Action, AppState, AppStatus, FromDeployer, JobResult, Spec, Step};
+#[cfg(test)]
+use temuku_proto::deploy::Restart;
 
 const PULL_TIME: Duration = Duration::from_secs(15 * 60);
 const AGAIN: Duration = Duration::from_secs(2);
@@ -232,6 +234,7 @@ impl Deployer {
             stop_secs: spec.stop_secs,
             single: spec.single || !spec.volumes.is_empty(),
             domains: spec.domains.clone(),
+            restart: spec.restart,
         };
         let current = match &state.current {
             Some(c) => docker::find(app, c.job).map_err(text)?,
@@ -252,11 +255,14 @@ impl Deployer {
         if let Some(leftover) = docker::find(app, job).map_err(text)? {
             docker::remove(&leftover.id).map_err(text)?;
         }
+        if !spec.pre_deploy.is_empty() {
+            self.pre_deploy(folder, app, &version, spec, mounts.clone())?;
+        }
         if let Some(c) = current.filter(|_| single) {
             // Without its name it gets no new request: Traefik holds those, and the open ones can end.
             docker::rename(&c.id, &route::container(app, state.current.as_ref().map_or(0, |c| c.job), false)).or_else(same_name).map_err(text)?;
             sleep(LAST_REQUESTS);
-            docker::set_restart(&c.id, "no").map_err(text)?;
+            docker::set_restart(&c.id, RestartPolicy::NO).map_err(text)?;
             docker::stop(&c.id, state.current.as_ref().map_or(30, |c| c.stop_secs)).map_err(text)?;
         }
         let name = route::container(app, job, false);
@@ -364,7 +370,7 @@ impl Deployer {
                 }
             }
         }
-        if let Err(e) = certain(app, || docker::find(app, job)?.map_or(Ok(()), |c| docker::remove(&c.id))) {
+        if let Err(e) = certain(app, || docker::find(app, job)?.map_or(Ok(()), |c| docker::remove(&c.id)).and_then(|()| remove_pre(app, job))) {
             warnings.push(format!("The new container could not be removed. {e}."));
         }
         let image = (next.version.image, next.version.digest);
@@ -445,7 +451,7 @@ impl Deployer {
             sleep(Duration::from_secs(wait as u64));
             let stop = || {
                 let Some(c) = docker::find(app, old.job)? else { return Ok(()) };
-                docker::set_restart(&c.id, "no")?;
+                docker::set_restart(&c.id, RestartPolicy::NO)?;
                 docker::stop(&c.id, old.stop_secs)?;
                 docker::remove(&c.id)
             };
@@ -562,12 +568,13 @@ impl Deployer {
         let labels = [(docker::APP, app), (docker::JOB, &version.job.to_string()), (docker::MANAGED, "true"), ("traefik.enable", "false")];
         Create {
             image: format!("{}@{}", version.image, version.digest),
+            cmd: spec.command.clone(),
             env: spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
             labels: labels.map(|(k, v)| (k.to_string(), v.to_string())).into(),
             stop_timeout: spec.stop_secs,
             host_config: HostConfig {
                 network_mode: self.cfg.network.clone(),
-                restart_policy: RestartPolicy { name: "unless-stopped" },
+                restart_policy: spec.restart.into(),
                 memory: spec.memory_mb.unwrap_or(0) as u64 * 1024 * 1024,
                 nano_cpus: spec.milli_cpus.unwrap_or(0) as u64 * 1_000_000,
                 pids_limit: 2048,
@@ -579,6 +586,34 @@ impl Deployer {
             },
             networking_config: Networking { endpoints_config: BTreeMap::from([(self.cfg.network.clone(), Endpoint { aliases: vec![app.into()] })]) },
         }
+    }
+
+    /// In a container of the new version with no name on the network, so that nobody sends it a request. It has as long as
+    /// the health check, and is removed on every path; after a crash `undo` removes it.
+    fn pre_deploy(&self, folder: &Folder, app: &str, version: &Version, spec: &Spec, mounts: Vec<Mount>) -> Result<(), String> {
+        let name = format!("{}-pre", route::container(app, version.job, false));
+        let mut create = self.container(app, version, spec, mounts);
+        create.cmd = spec.pre_deploy.clone();
+        create.labels.insert(docker::JOB.into(), format!("{}-pre", version.job));
+        create.host_config.restart_policy = RestartPolicy::NO;
+        create.networking_config.endpoints_config.values_mut().for_each(|e| e.aliases.clear());
+        remove_pre(app, version.job).map_err(text)?;
+        let (limit, started) = (Duration::from_secs(spec.health_secs.into()), Instant::now());
+        let ran = docker::create(&name, &create).and_then(|()| docker::start(&name)).and_then(|()| docker::wait(&name, limit));
+        let result = match ran {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(format!("The pre-deploy command ended with exit code {code}")),
+            Err(_) if started.elapsed() >= limit => Err(format!("The pre-deploy command did not end within {} seconds", spec.health_secs)),
+            Err(e) => Err(format!("The pre-deploy command could not run. {e}")),
+        };
+        let result = result.map_err(|why| {
+            keep_log(folder, &name);
+            format!("{why}, so the new version was not started.{}", tail(&name, spec))
+        });
+        if let Err(e) = certain(app, || remove_pre(app, version.job)) {
+            eprintln!("{app}: the container of the pre-deploy command stays until the next job. {e}");
+        }
+        result
     }
 
     fn healthy(&self, name: &str, spec: &Spec) -> Result<(), String> {
@@ -694,18 +729,23 @@ impl Deployer {
     pub fn apps(&self) -> Vec<AppState> {
         let containers = docker::ours();
         let status = |app: &str, job: i64| {
-            let Ok(all) = &containers else { return AppStatus::Unknown };
+            let Ok(all) = &containers else { return (AppStatus::Unknown, None) };
             match all.iter().find(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&job.to_string())) {
-                Some(c) if c.state == "restarting" || c.status.contains("(unhealthy)") => AppStatus::Failing,
-                Some(c) if c.state == "running" => AppStatus::Running,
-                _ => AppStatus::Stopped,
+                Some(c) if c.state == "restarting" || c.status.contains("(unhealthy)") => (AppStatus::Failing, None),
+                Some(c) if c.state == "running" => (AppStatus::Running, None),
+                // "Exited (1) 5 minutes ago", also after Docker gave up restarting it.
+                Some(c) => (AppStatus::Stopped, c.status.strip_prefix("Exited (").and_then(|s| s.split_once(')')?.0.parse().ok())),
+                None => (AppStatus::Stopped, None),
             }
         };
         let known = state::apps(&self.cfg.state).into_iter().filter_map(|app| {
             let loaded = state::load(&self.cfg.state.join("apps").join(&app));
             match loaded {
-                Ok(s) => s.current.map(|c| AppState { status: status(&app, c.job), job: Some(c.job), app }),
-                Err(_) => Some(AppState { app, status: AppStatus::Unknown, job: None }),
+                Ok(s) => s.current.map(|c| {
+                    let (status, exit_code) = status(&app, c.job);
+                    AppState { status, exit_code, job: Some(c.job), app }
+                }),
+                Err(_) => Some(AppState { app, status: AppStatus::Unknown, job: None, exit_code: None }),
             }
         });
         known.collect()
@@ -729,7 +769,7 @@ fn bring_back(app: &str, old: &Version, start: bool) -> docker::Result<()> {
     if c.name() != name {
         docker::rename(&c.id, &name)?;
     }
-    docker::set_restart(&c.id, "unless-stopped")?;
+    docker::set_restart(&c.id, old.restart.into())?;
     if start { docker::start(&c.id) } else { Ok(()) }
 }
 
@@ -741,6 +781,36 @@ fn remember_route(folder: &Folder, content: Option<&str>) -> std::io::Result<()>
 
 fn old_route(folder: &Folder) -> std::io::Result<Option<String>> {
     fs::read_to_string(folder.path.join("route.old")).map(|t| t.strip_prefix('+').map(str::to_string))
+}
+
+/// The container of a pre-deploy command, found by label and name like every container of ours.
+fn remove_pre(app: &str, job: i64) -> docker::Result<()> {
+    let label = format!("{job}-pre");
+    docker::ours()?.iter().filter(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&label)).try_for_each(|c| docker::remove(&c.id))
+}
+
+/// The last whole lines that a container wrote, short enough that the message still says what serves. Env values and files
+/// are hidden here for the log of the deployer, and again by the hub, which knows more values.
+fn tail(name: &str, spec: &Spec) -> String {
+    let mut raw = vec![];
+    if let Ok((log, _)) = docker::logs(name, 10, false) {
+        let _ = log.take(16 * 1024).read_to_end(&mut raw);
+    }
+    let raw = String::from_utf8_lossy(&raw);
+    // Whole lines only: a value that was cut could not be found any more.
+    let (mut lines, mut size) = (vec![], 0);
+    for line in raw.lines().rev().map(str::trim).filter(|l| !l.is_empty() && l.len() <= 300) {
+        size += line.len() + 3;
+        if size > 400 {
+            break;
+        }
+        lines.insert(0, line);
+    }
+    let mut text = lines.join(" / ");
+    for secret in spec.env.values().chain(spec.files.iter().map(|f| &f.content)).filter(|v| v.len() >= 6) {
+        text = text.replace(secret.as_str(), "[hidden]");
+    }
+    if text.is_empty() { text } else { format!(" Its output ends with: {text}") }
 }
 
 /// Only on the server: a log can hold secrets, so it never goes into a message.
@@ -821,6 +891,9 @@ fn allowed(cfg: &Config, app: &str, s: &Spec) -> Result<(), String> {
     if let Some(p) = s.blocked_paths.iter().find(|p| check::hides_proof(p) && !s.domains.is_empty()) {
         return Err(format!("The path {p} cannot be closed, because Temuku asks below it whether a new version serves. Take it out of the closed paths, then deploy again."));
     }
+    if !check::command(&s.pre_deploy) || !check::command(&s.command) || !check::restart(s.restart) {
+        return no("A command or the restart policy");
+    }
     if s.env.len() > 500 || !s.env.iter().all(|(k, v)| check::env_key(k) && !v.contains('\0')) {
         return no("An environment variable");
     }
@@ -891,6 +964,11 @@ mod tests {
             ("stop_secs", json!(0)),
             ("memory_mb", json!(1)),
             ("milli_cpus", json!(0)),
+            ("command", json!(["web\0--evil"])),
+            ("pre_deploy", json!([""])),
+            ("pre_deploy", json!(vec!["a"; 51])),
+            ("restart", json!({ "policy": "on_failure", "retries": 0 })),
+            ("restart", json!({ "policy": "on_failure", "retries": 1000 })),
         ] {
             let e = allowed(&cfg, "shop", &spec(&[(key, bad.clone())])).expect_err(&format!("{key}: {bad}"));
             assert!(!e.contains("s3cret"));
@@ -902,12 +980,19 @@ mod tests {
     fn the_container_is_closed_by_default_and_unchanged_specs_are_seen() {
         let d = Deployer::new(config(&[]).unwrap(), Outbox::new().unwrap());
         let s = spec(&[("memory_mb", json!(64)), ("milli_cpus", json!(500))]);
-        let version = Version { job: 7, image: s.image.clone(), tag: s.tag.clone(), digest: "sha256:0".into(), spec: 0, stop_secs: 30, single: true, domains: vec![] };
+        let version = Version { job: 7, image: s.image.clone(), tag: s.tag.clone(), digest: "sha256:0".into(), spec: 0, stop_secs: 30, single: true, domains: vec![], restart: Restart::Always };
         let v = serde_json::to_value(d.container("shop", &version, &s, vec![])).unwrap();
         let h = &v["HostConfig"];
         assert_eq!((&v["Image"], &h["CapDrop"], &h["SecurityOpt"]), (&json!("ghcr.io/acme/shop@sha256:0"), &json!(["ALL"]), &json!(["no-new-privileges"])));
         assert_eq!((&h["Memory"], &h["NanoCpus"], &h["LogConfig"]["Config"]["max-size"]), (&json!(64 << 20), &json!(500_000_000), &json!("10m")));
         assert_eq!((&v["Labels"]["temuku.job"], &v["Labels"]["traefik.enable"]), (&json!("7"), &json!("false")));
+        assert_eq!((&h["RestartPolicy"], v.get("Cmd")), (&json!({ "Name": "unless-stopped", "MaximumRetryCount": 0 }), None), "the CMD of the image");
+        let own = spec(&[("command", json!(["sh", "-c", "exec web"])), ("restart", json!({ "policy": "on_failure", "retries": 3 }))]);
+        let v = serde_json::to_value(d.container("shop", &version, &own, vec![])).unwrap();
+        assert_eq!((&v["Cmd"], &v["HostConfig"]["RestartPolicy"]), (&json!(["sh", "-c", "exec web"]), &json!({ "Name": "on-failure", "MaximumRetryCount": 3 })));
+        let never = spec(&[("restart", json!({ "policy": "never" }))]);
+        assert_eq!(serde_json::to_value(d.container("shop", &version, &never, vec![])).unwrap()["HostConfig"]["RestartPolicy"]["Name"], "no");
+        assert_ne!(fingerprint(&s), fingerprint(&own), "a new command is a new version");
 
         assert_eq!(fingerprint(&s), fingerprint(&Spec { tag: "v2".into(), ..s.clone() }));
         assert_ne!(fingerprint(&s), fingerprint(&Spec { port: Some(81), ..s.clone() }));
@@ -915,11 +1000,15 @@ mod tests {
 
     /// Deploys job 2 over job 1, which has to stop first.
     fn second(fake: &Fake, domains: &[&str]) -> JobResult {
+        second_with(fake, &[("domains", json!(domains))])
+    }
+
+    fn second_with(fake: &Fake, more: &[(&str, Value)]) -> JobResult {
         let d = &fake.deployer;
-        let version = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![] };
+        let version = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always };
         Folder::lock(&d.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
         let digest = format!("sha256:{}", "0".repeat(64));
-        let spec = spec(&[("tag", json!("v2")), ("digest", json!(digest)), ("domains", json!(domains)), ("health_path", json!(null))]);
+        let spec = spec(&[&[("tag", json!("v2")), ("digest", json!(digest)), ("domains", json!([])), ("health_path", json!(null))], more].concat());
         d.work(2, "shop", Action::Deploy(Box::new(spec)));
         state::load(&d.cfg.state.join("apps/shop")).unwrap().last.unwrap()
     }
@@ -958,6 +1047,41 @@ mod tests {
         let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |asked| (asked.contains("/create") || asked.ends_with("/id-1/start")).then_some("no space left on device"));
         let r = second(&fake, &[]);
         assert!(!r.ok && !r.message.contains("active") && r.message.contains("v1 does not run"), "{r:?}");
+    }
+
+    fn pre_containers(fake: &Fake) -> usize {
+        fake.containers.lock().unwrap().iter().filter(|c| c["Names"][0].as_str().unwrap().ends_with("-pre")).count()
+    }
+
+    #[test]
+    fn a_failing_pre_deploy_command_leaves_the_old_version_serving() {
+        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let r = second_with(&fake, &[("pre_deploy", json!(["false"]))]);
+        assert!(!r.ok && r.message.starts_with("The pre-deploy command ended with exit code 1, so the new version was not started."), "{r:?}");
+        assert!(r.message.contains("Its output ends with: migrating / the password is [hidden]-value / failed") && !r.message.contains("s3cret"), "{r:?}");
+        assert!(r.message.ends_with("v1 is still the active version."), "{r:?}");
+        assert!(runs(&fake, 1) && fake.find(2).is_none() && pre_containers(&fake) == 0, "{:?}", fake.containers.lock().unwrap());
+        assert!(fake.deployer.cfg.state.join("apps/shop/failed.log").exists());
+    }
+
+    #[test]
+    fn a_pre_deploy_command_runs_before_the_new_version_with_its_own_command() {
+        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let more = [("pre_deploy", json!(["true"])), ("command", json!(["web", "--port", "80"])), ("restart", json!({ "policy": "on_failure", "retries": 3 }))];
+        let r = second_with(&fake, &more);
+        assert!(r.ok, "{r:?}");
+        assert_eq!(pre_containers(&fake), 0, "removed after it worked");
+        let all = fake.containers.lock().unwrap();
+        let new = all.iter().find(|c| c["Id"] == "id-2").unwrap();
+        assert_eq!((&new["Cmd"], &new["RestartPolicy"]), (&json!(["web", "--port", "80"]), &json!({ "Name": "on-failure", "MaximumRetryCount": 3 })));
+    }
+
+    #[test]
+    fn a_stopped_app_says_how_it_ended() {
+        let fake = Fake::start(vec![container(1, "temuku-shop-1", "exited", "Exited (1) 5 seconds ago")], |_| None);
+        let version = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Never };
+        Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
+        assert_eq!(fake.deployer.apps(), [AppState { app: "shop".into(), status: AppStatus::Stopped, job: Some(1), exit_code: Some(1) }]);
     }
 
     #[test]

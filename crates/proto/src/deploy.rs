@@ -54,6 +54,40 @@ pub struct Spec {
     pub stop_secs: u32,
     pub memory_mb: Option<u32>,
     pub milli_cpus: Option<u32>,
+    // The fields below are left out when they are not used, so that a deployer before 0.6.1 takes the spec.
+    /// Runs once in a container of the new version before it starts, like migrations. Arguments, no shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_deploy: Vec<String>,
+    /// In place of the CMD of the image. Arguments, no shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Restart::is_always")]
+    pub restart: Restart,
+}
+
+impl Spec {
+    /// Whether it needs a deployer of 0.6.1 or later.
+    pub fn uses_new_fields(&self) -> bool {
+        !self.pre_deploy.is_empty() || !self.command.is_empty() || !self.restart.is_always()
+    }
+}
+
+/// When Docker starts the container again after it ended. A container that the deployer stops never comes back by itself.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Restart {
+    /// `unless-stopped`.
+    #[default]
+    Always,
+    /// At most `retries` times in a row, then it stays stopped.
+    OnFailure { retries: u32 },
+    Never,
+}
+
+impl Restart {
+    pub fn is_always(&self) -> bool {
+        *self == Restart::Always
+    }
 }
 
 /// Env values and files are secrets, so they never reach a log by accident.
@@ -116,6 +150,9 @@ pub struct AppState {
     pub status: AppStatus,
     /// The deploy job whose container serves the app.
     pub job: Option<i64>,
+    /// How its container ended, when it is stopped. Older deployers do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +248,16 @@ pub mod check {
 
     /// An entry of the list on the server: one repository, or `ghcr.io/acme/*` for everything of one owner.
     /// Compared part by part, so `ghcr.io/acme` never opens `ghcr.io/acme-evil`.
+    /// A command as arguments: at most 50, each at most 4096 bytes, no NUL, the program not empty. Empty: not set.
+    pub fn command(args: &[String]) -> bool {
+        args.len() <= 50 && args.iter().all(|a| a.len() <= 4096 && !a.contains('\0')) && args.first().is_none_or(|a| !a.is_empty())
+    }
+
+    /// 1 to 100 retries.
+    pub fn restart(r: super::Restart) -> bool {
+        !matches!(r, super::Restart::OnFailure { retries } if !(1..=100).contains(&retries))
+    }
+
     pub fn allowed(image_name: &str, entry: &str) -> bool {
         image(image_name)
             && match entry.strip_suffix("/*") {
@@ -223,6 +270,7 @@ pub mod check {
 #[cfg(test)]
 mod tests {
     use super::{check::*, *};
+    use serde_json::json;
 
     #[test]
     fn takes_only_plain_names() {
@@ -271,5 +319,30 @@ mod tests {
         let mut json = serde_json::to_value(&spec).unwrap();
         json["privileged"] = true.into();
         assert!(serde_json::from_value::<Spec>(json).is_err());
+    }
+
+    #[test]
+    fn a_spec_without_the_new_fields_is_what_an_old_deployer_reads() {
+        let old = r#"{"image":"ghcr.io/a/b","tag":"v1","digest":null,"port":80,"domains":[],"blocked_paths":[],"env":{},"files":[],"volumes":[],"health_path":null,"health_secs":60,"single":false,"drain_secs":10,"stop_secs":30,"memory_mb":null,"milli_cpus":null}"#;
+        let spec: Spec = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&spec).unwrap(), old, "byte for byte");
+        assert!(!spec.uses_new_fields());
+        for (key, value) in [("pre_deploy", json!(["rake", "db:migrate"])), ("command", json!(["sh", "-c", "exec web"])), ("restart", json!({ "policy": "on_failure", "retries": 3 })), ("restart", json!({ "policy": "never" }))] {
+            let mut json: serde_json::Value = serde_json::from_str(old).unwrap();
+            json[key] = value.clone();
+            let spec: Spec = serde_json::from_value(json).unwrap();
+            assert!(spec.uses_new_fields(), "{key}");
+            assert_eq!(serde_json::to_value(&spec).unwrap()[key], value);
+        }
+        assert!(serde_json::from_value::<Restart>(json!({ "policy": "on_failure", "retries": 3, "privileged": true })).is_err());
+    }
+
+    #[test]
+    fn commands_and_retries_stay_within_bounds() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(command(&[]) && command(&args(&["sh", "-c", "echo $A; exit 1"])) && command(&args(&["a", ""])));
+        assert!(!command(&args(&[""])) && !command(&args(&["a\0b"])) && !command(&vec!["a".into(); 51]) && !command(&["a".repeat(4097)]));
+        assert!(restart(Restart::Always) && restart(Restart::Never) && restart(Restart::OnFailure { retries: 1 }) && restart(Restart::OnFailure { retries: 100 }));
+        assert!(!restart(Restart::OnFailure { retries: 0 }) && !restart(Restart::OnFailure { retries: 101 }));
     }
 }

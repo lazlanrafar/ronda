@@ -389,6 +389,8 @@ fn main() {
     match env::args().nth(1).as_deref() {
         Some("app") => app(),
         Some("inside") => {}
+        // A pre-deploy command that works.
+        Some("ok") => exit(0),
         _ => {
             eprintln!("Use scripts/test-deployer.sh");
             exit(2);
@@ -472,6 +474,30 @@ fn main() {
         assert_eq!(v.failed(), 0);
         let images = sh(&format!("docker images --digests --format '{{{{.Digest}}}}' {REPO} | sort -u | wc -l"));
         println!("     images kept: {images}");
+    }
+
+    if want("commands") {
+        title("pre-deploy command, start command and restart policy");
+        let own = |pre: Value, secs: u32| {
+            let s = json_with(t.spec("v1", "cmd.test", 201), "pre_deploy", pre);
+            let s = json_with(s, "command", json!(["/e2e", "app"]));
+            let s = json_with(s, "health_secs", json!(secs));
+            json_with(s, "restart", json!({ "policy": "on_failure", "retries": 3 }))
+        };
+        t.good("cmd", own(json!(["/e2e", "ok"]), 20));
+        t.one("cmd", "cmd.test", &[201]);
+        let inspect = "docker inspect -f '{{.HostConfig.RestartPolicy.Name}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}} {{json .Config.Cmd}}' $(docker ps -q --filter label=temuku.app=cmd)";
+        assert_eq!(sh(inspect), r#"on-failure:3 ["/e2e","app"]"#);
+        let none_left = || sh("docker ps -aq --filter name=-pre | wc -l") == "0";
+        assert!(none_left());
+        let mut fails = json_with(own(json!(["/e2e"]), 20), "tag", json!("v2"));
+        fails["env"]["STATUS"] = json!("202");
+        t.bad("cmd", fails.clone(), "exit code 2, so the new version was not started. Its output ends with: Use scripts/test-deployer.sh");
+        assert!(none_left());
+        // A command that never ends has as long as the health check.
+        t.bad("cmd", json_with(json_with(fails, "pre_deploy", json!(["/e2e", "app"])), "health_secs", json!(5)), "did not end within 5 seconds");
+        assert!(none_left());
+        assert_eq!(t.one("cmd", "cmd.test", &[201]), 201, "the old version still serves");
     }
 
     if want("bad") {

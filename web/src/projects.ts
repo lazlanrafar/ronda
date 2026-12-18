@@ -35,7 +35,8 @@ export const EXTERNAL_STATUS: Record<External['status'], Look> = { running: ['On
 
 export function look(s: Service): Look {
   if (s.external) return EXTERNAL_STATUS[s.external.status]
-  const { status, latest } = s.app!
+  const { status, latest, exit_code } = s.app!
+  if (status === 'stopped' && exit_code !== null) return [`Stopped, exit code ${exit_code}`, 'warn']
   return status === 'new' && isBusy(latest) ? ['', ''] : APP_STATUS[status]
 }
 
@@ -111,6 +112,7 @@ export function splitImage(text: string): { image: string; tag: string } {
 const WHAT: Record<string, string> = {
   new: 'New service', image: 'Image', tag: 'Tag', port: 'Port', domains: 'Domains', blocked_paths: 'Closed paths', health_path: 'Health check', health_secs: 'Give up after',
   single: 'One version at a time', drain_secs: 'Finish requests', stop_secs: 'Time to stop', memory_mb: 'Memory limit', milli_cpus: 'CPU limit', volumes: 'Volumes',
+  pre_deploy: 'Pre-deploy command', command: 'Start command', restart: 'Restart',
 }
 export const whatText = (what: string) => WHAT[what] ?? what.replace(/^(env|file):/, '')
 

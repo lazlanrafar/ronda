@@ -83,7 +83,10 @@ macro_rules! settings {
         "stop_secs":{"type":"integer"},
         "memory_mb":{"type":["integer","null"]},
         "milli_cpus":{"type":["integer","null"]},
-        "volumes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["name","path"],"properties":{"name":{"type":"string"},"path":{"type":"string"}}}}"#
+        "volumes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["name","path"],"properties":{"name":{"type":"string"},"path":{"type":"string"}}}},
+        "pre_deploy":{"type":"array","items":{"type":"string"},"maxItems":50,"description":"Runs once in a container of the new version before it starts, like migrations. Arguments, no shell: [\"sh\",\"-c\",\"...\"] for one. Failing fails the deploy, the old version keeps serving. Empty: none"},
+        "command":{"type":"array","items":{"type":"string"},"maxItems":50,"description":"Replaces the CMD of the image. Arguments, no shell. Empty: that of the image"},
+        "restart":{"type":"object","additionalProperties":false,"required":["policy"],"description":"When Docker starts the app again after it ended. on_failure needs retries, 1 to 100","properties":{"policy":{"enum":["always","on_failure","never"]},"retries":{"type":"integer","minimum":1,"maximum":100}}}"#
     };
 }
 
@@ -487,7 +490,7 @@ fn shown_deploy(now: i64, deploy: &Value, mark: &Mark) -> Value {
 
 fn get_app(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value, ApiError> {
     let view = json_of(deploy::read(app, caller.user, text(args, "app"))?)?;
-    let mut out = pick(&view, &["id", "name", "project_id", "server_id", "image", "status", "domains"]);
+    let mut out = pick(&view, &["id", "name", "project_id", "server_id", "image", "status", "exit_code", "domains"]);
     for (name, key) in [("serves", "current"), ("newest_deploy", "latest")] {
         if !view[key].is_null() {
             out[name] = shown_deploy(app.now(), &view[key], mark);
@@ -498,7 +501,7 @@ fn get_app(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value
         out["note"] = "Only an admin's connection sees the settings.".into();
         return Ok(out);
     }
-    let settings = ["port", "tag", "blocked_paths", "health_path", "health_secs", "single", "drain_secs", "stop_secs", "memory_mb", "milli_cpus", "volumes"];
+    let settings = ["port", "tag", "blocked_paths", "health_path", "health_secs", "single", "drain_secs", "stop_secs", "memory_mb", "milli_cpus", "volumes", "pre_deploy", "command", "restart"];
     out["settings"] = pick(config, &settings);
     (out["env_names"], out["file_paths"]) = (config["env_keys"].clone(), config["file_paths"].clone());
     let reference = |r: &Value| {

@@ -4,6 +4,7 @@
   import Input from '../../atoms/input.svelte'
   import Textarea from '../../atoms/textarea.svelte'
   import Icon from '../../atoms/icon.svelte'
+  import NativeSelect from '../../atoms/native-select.svelte'
 
   /** basic: what a new app needs. The rest belongs to one section of the settings each. */
   let { draft = $bindable(), part }: { draft: Draft; part: 'basic' | 'paths' | 'deploy' | 'scale' | 'volumes' } = $props()
@@ -57,6 +58,34 @@
       <span>Never run two versions at once</span>
     </label>
     {@render note('The old version stops before the new one starts, so visitors see errors for some seconds. For apps that write to their own files or must run only once. Always so with a volume.')}
+  </div>
+  <label class="grid gap-1">
+    <span>Pre-deploy command</span>
+    <Textarea rows={3} bind:value={draft.pre_deploy} placeholder={'npm\nrun\nmigrate'} autocapitalize="off" spellcheck="false"></Textarea>
+    {@render note('Runs once in the new version before it starts, with its variables, files and volumes, for example migrations. If it fails, the deploy fails and the old version keeps serving. It has as long as the health check. One argument per line.')}
+  </label>
+  <label class="grid gap-1">
+    <span>Start command</span>
+    <Textarea rows={2} bind:value={draft.command} placeholder="Empty: the command of the image" autocapitalize="off" spellcheck="false"></Textarea>
+    {@render note('In place of the command of the image. Both commands run without a shell, so $NAME stays as written: for a shell, write sh, -c and the command on three lines.')}
+  </label>
+  <div class="grid gap-4 sm:grid-cols-2">
+    <label class="grid content-start gap-1">
+      <span>Restart</span>
+      <NativeSelect bind:value={draft.restart}>
+        <option value="always">Always</option>
+        <option value="on_failure">On failure</option>
+        <option value="never">Never</option>
+      </NativeSelect>
+      {@render note('When the app ends by itself. After its last retry it stays stopped and shows its exit code.')}
+    </label>
+    {#if draft.restart === 'on_failure'}
+      <label class="grid content-start gap-1">
+        <span>Retries</span>
+        <Input type="number" min="1" max="100" step="1" required bind:value={draft.retries} />
+        {@render note('At most this many restarts in a row.')}
+      </label>
+    {/if}
   </div>
 {:else if part === 'scale'}
   <div class="grid gap-4 sm:grid-cols-2">

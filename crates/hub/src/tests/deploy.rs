@@ -673,18 +673,24 @@ async fn a_rollback_brings_everything_back() {
     let path = format!("/api/deploy/apps/{id}");
     let mut ws = connect(addr, &token);
     hub.json("PUT", &format!("{path}/env"), json!({ "set": { "MODE": "old" } })).await;
+    let old = json!({ "pre_deploy": ["rake", "db:migrate"], "command": ["web", "--old"], "restart": { "policy": "on_failure", "retries": 3 } });
+    hub.json("PATCH", &path, old.clone()).await;
     let first = ask(&hub, &id, json!({ "tag": "v1" })).await;
     let before = hear(&mut ws);
+    assert_eq!((&before["action"]["pre_deploy"], &before["action"]["command"], &before["action"]["restart"]), (&old["pre_deploy"], &old["command"], &old["restart"]));
     say(&mut ws, done(&first, true));
     until(&hub, &id, "/current/id", first.clone()).await;
     let cannot = hub.call("POST", &format!("{path}/deploys"), json!({ "rollback_to": first })).await;
     assert_eq!(code(cannot).await, "cannot_roll_back", "it serves already");
 
     hub.json("PUT", &format!("{path}/env"), json!({ "set": { "MODE": "new" } })).await;
-    let seen = hub.json("PATCH", &path, json!({ "port": 4000, "domains": ["new.example.com"], "memory_mb": 256 })).await;
+    let new = json!({ "port": 4000, "domains": ["new.example.com"], "memory_mb": 256, "pre_deploy": [], "command": ["web", "--new"], "restart": { "policy": "always" } });
+    let seen = hub.json("PATCH", &path, new).await;
     assert_eq!(seen["config"]["pending"], true);
     let second = ask(&hub, &id, json!({ "tag": "v2" })).await;
-    assert_eq!(hear(&mut ws)["action"]["env"], json!({ "MODE": "new" }));
+    let run = hear(&mut ws);
+    assert_eq!((&run["action"]["env"], &run["action"]["command"]), (&json!({ "MODE": "new" }), &json!(["web", "--new"])));
+    assert!(run["action"].get("pre_deploy").is_none() && run["action"].get("restart").is_none(), "left out when not used: {run}");
     say(&mut ws, done(&second, true));
     let seen = until(&hub, &id, "/current/id", second.clone()).await;
     assert_eq!(seen["config"]["pending"], false);
@@ -706,6 +712,7 @@ async fn a_rollback_brings_everything_back() {
     // The saved config is that of v1 again, so nothing waits that would bring v2 back.
     assert_eq!((&seen["current"]["kind"], &seen["current"]["tag"], &seen["config"]["pending"]), (&json!("rollback"), &json!("v1"), &json!(false)));
     assert_eq!((&seen["config"]["tag"], &seen["config"]["port"], &seen["config"]["domains"]), (&json!("v1"), &json!(3000), &json!(["shop.example.com"])));
+    assert_eq!((&seen["config"]["pre_deploy"], &seen["config"]["command"], &seen["config"]["restart"]), (&old["pre_deploy"], &old["command"], &old["restart"]));
     assert_eq!(hub.json("GET", &format!("{path}/env"), json!(null)).await["env"], json!({ "MODE": "old" }));
 
     // Its old domain belongs to somebody else by now.
@@ -729,6 +736,40 @@ async fn a_rollback_brings_everything_back() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("not 20 deploys with a spec");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_deployer_gets_no_command_and_a_stopped_app_says_how_it_ended() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = server(&hub).await;
+    let id = app_on(&hub, &server, "shop").await;
+    let path = format!("/api/deploy/apps/{id}");
+    let mut old = hello(json!([]), json!([]));
+    old["version"] = json!("0.5.0");
+    let mut ws = dial_deployer(addr, &token, old);
+    while hub.json("GET", &format!("/api/servers/{server}/deploy"), Value::Null).await["deployer"]["version"] != "0.5.0" {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    hub.json("PATCH", &path, json!({ "command": ["web", "--token=s3cret-arg"] })).await;
+    let res = hub.call("POST", &format!("{path}/deploys"), json!({ "tag": "v1" })).await;
+    assert_eq!(res.status(), 409);
+    let body = read(res).await;
+    assert!(body["error"]["code"] == "deployer_outdated" && !body.to_string().contains("s3cret"), "{body}");
+    // Without the new settings the spec is what that deployer knows.
+    hub.json("PATCH", &path, json!({ "command": [] })).await;
+    let job = ask(&hub, &id, json!({ "tag": "v1" })).await;
+    let run = hear(&mut ws);
+    assert!(["pre_deploy", "command", "restart"].iter().all(|k| run["action"].get(k).is_none()), "{run}");
+    say(&mut ws, done(&job, true));
+    until(&hub, &id, "/current/id", job.clone()).await;
+
+    // Docker gave up restarting it.
+    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "stopped", "job": job.parse::<i64>().unwrap(), "exit_code": 3 }] }));
+    let seen = until(&hub, &id, "/exit_code", 3).await;
+    assert_eq!(seen["status"], "stopped");
+    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "running", "job": job.parse::<i64>().unwrap() }] }));
+    until(&hub, &id, "/exit_code", Value::Null).await;
 }
 
 #[tokio::test]
@@ -771,6 +812,16 @@ async fn hostile_input_is_refused() {
         json!({ "memory_mb": 1 }),
         json!({ "privileged": true }),
         json!({ "env_keys": ["A"] }),
+        json!({ "command": "rake db:migrate" }),
+        json!({ "command": ["", "x"] }),
+        json!({ "pre_deploy": ["rake\0x"] }),
+        json!({ "pre_deploy": vec!["a"; 51] }),
+        json!({ "command": ["a".repeat(4097)] }),
+        json!({ "restart": "always" }),
+        json!({ "restart": { "policy": "sometimes" } }),
+        json!({ "restart": { "policy": "on_failure" } }),
+        json!({ "restart": { "policy": "on_failure", "retries": 0 } }),
+        json!({ "restart": { "policy": "on_failure", "retries": 101 } }),
     ] {
         let mut body = config.clone();
         body["name"] = json!("x");

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { countChanges, findProjects, fromAddress, insert, isLocal, offers, refsIn, splitImage, typing, waiting } from './projects'
+import { countChanges, findProjects, fromAddress, insert, isLocal, look, offers, refsIn, splitImage, typing, waiting, type Service } from './projects'
 import type { Project, ProjectSummary } from './types'
 
 test('finds references, but not plain or other shell ones', () => {
@@ -51,6 +51,13 @@ test('what is being deployed no longer waits', () => {
   const p = { apps: [app('a', 'running', 'v2'), app('b', 'failed', 'v2'), app('c', 'queued', 'v1'), app('d', 'succeeded', 'v2', false)] } as unknown as Project
   expect(waiting(p).map((w) => w.app.name)).toEqual(['b', 'c'])
   expect(countChanges(waiting(p))).toBe(2)
+})
+
+test('a stopped app says how it ended', () => {
+  const of = (status: string, exit_code: number | null) => ({ app: { status, exit_code, latest: null } }) as unknown as Service
+  expect(look(of('stopped', 1))).toEqual(['Stopped, exit code 1', 'warn'])
+  expect(look(of('stopped', null))).toEqual(['Stopped', 'warn'])
+  expect(look(of('running', null))).toEqual(['Online', 'ok'])
 })
 
 test('finds projects by their name, server and services', () => {

@@ -9,7 +9,7 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-use temuku_proto::deploy::{JobResult, Step};
+use temuku_proto::deploy::{JobResult, Restart, Step};
 
 /// A field that a later version adds is empty in the files of this one.
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
@@ -40,6 +40,9 @@ pub struct Version {
     /// Never runs beside another version.
     pub single: bool,
     pub domains: Vec<String>,
+    /// Given back to it when a failed deploy starts it again.
+    #[serde(default)]
+    pub restart: Restart,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

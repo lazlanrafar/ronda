@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use temuku_proto::deploy::check;
+use temuku_proto::deploy::{check, Restart};
 
 pub const APP: &str = "temuku.app";
 pub const JOB: &str = "temuku.job";
@@ -202,6 +202,9 @@ pub fn remove_image(image: &str, digest: &str) -> Result<()> {
 #[serde(rename_all = "PascalCase")]
 pub struct Create {
     pub image: String,
+    /// Empty: the CMD of the image.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cmd: Vec<String>,
     pub env: Vec<String>,
     pub labels: BTreeMap<String, String>,
     pub stop_timeout: u32,
@@ -224,10 +227,25 @@ pub struct HostConfig {
     pub mounts: Vec<Mount>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Copy)]
 #[serde(rename_all = "PascalCase")]
 pub struct RestartPolicy {
     pub name: &'static str,
+    pub maximum_retry_count: u32,
+}
+
+impl RestartPolicy {
+    pub const NO: Self = Self { name: "no", maximum_retry_count: 0 };
+}
+
+impl From<Restart> for RestartPolicy {
+    fn from(r: Restart) -> Self {
+        match r {
+            Restart::Always => Self { name: "unless-stopped", maximum_retry_count: 0 },
+            Restart::OnFailure { retries } => Self { name: "on-failure", maximum_retry_count: retries },
+            Restart::Never => Self::NO,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -244,7 +262,7 @@ pub struct LogLimits {
     pub max_file: &'static str,
 }
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Mount {
     /// "volume", or "bind" for a file that the deployer wrote.
@@ -374,13 +392,23 @@ pub fn restart(name: &str, secs: u32) -> Result<()> {
     send("POST", &format!("/containers/{name}/restart?t={secs}"), None, Duration::from_secs(secs as u64) + QUICK).map(drop)
 }
 
-pub fn set_restart(name: &str, policy: &'static str) -> Result<()> {
+pub fn set_restart(name: &str, policy: RestartPolicy) -> Result<()> {
     #[derive(Serialize)]
     #[serde(rename_all = "PascalCase")]
     struct Update {
         restart_policy: RestartPolicy,
     }
-    send("POST", &format!("/containers/{name}/update"), Some(bytes(&Update { restart_policy: RestartPolicy { name: policy } })?), QUICK).map(drop)
+    send("POST", &format!("/containers/{name}/update"), Some(bytes(&Update { restart_policy: policy })?), QUICK).map(drop)
+}
+
+/// Waits until the container ends, at most `limit`, and returns its exit code.
+pub fn wait(name: &str, limit: Duration) -> Result<i64> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Ended {
+        status_code: i64,
+    }
+    json::<Ended>(open("POST", &format!("/containers/{name}/wait"), "", None, limit)?).map(|e| e.status_code)
 }
 
 /// With the unnamed volumes of the container, never a named one. Fine when it is already gone.

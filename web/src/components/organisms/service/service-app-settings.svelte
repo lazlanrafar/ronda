@@ -42,7 +42,7 @@
     source: ['name', 'image', 'tag'],
     network: ['domains', 'port', 'blocked_paths'],
     scale: ['memory_mb', 'milli_cpus'],
-    deploy: ['health_path', 'health_secs', 'drain_secs', 'stop_secs', 'single'],
+    deploy: ['health_path', 'health_secs', 'drain_secs', 'stop_secs', 'single', 'pre_deploy', 'command', 'restart'],
     volumes: ['volumes'],
   }
   const of = (keys: string[]) => Object.fromEntries(Object.entries(typed).filter(([key]) => keys.includes(key)))
@@ -129,7 +129,7 @@
     { id: 'source', title: 'Source', icon: 'image', note: 'What the next deploy runs.', find: 'name image tag version', body: source },
     { id: 'network', title: 'Networking', icon: 'network', note: 'How visitors and other services reach it.', find: 'domain port path certificate host', body: network },
     { id: 'scale', title: 'Scale', icon: 'cpu', note: 'The most it may use. Empty means no limit.', find: 'memory ram cpu limit', body: scale },
-    { id: 'deploy', title: 'Deploy', icon: 'deploy', note: 'How a new version takes over.', find: 'health check seconds drain stop single version', body: deploys },
+    { id: 'deploy', title: 'Deploy', icon: 'deploy', note: 'How a new version takes over.', find: 'health check seconds drain stop single version pre-deploy migration start command restart', body: deploys },
     { id: 'volumes', title: 'Volumes', icon: 'volume', note: 'Folders that survive a deploy. Temuku never deletes one.', find: 'folder data storage', body: volumes },
     { id: 'actions', title: 'GitHub Actions', icon: 'lock', note: 'A token that can deploy this one service and read how its deploys went. Nothing else.', find: 'token ci', body: token },
     { id: 'danger', title: 'Danger', icon: 'alert', note: 'The service stops, and its domains, variables, files and history are gone. Volumes stay on the server.', find: 'delete remove', body: danger },

@@ -135,7 +135,7 @@ function shown(a: App, full: boolean): DeployApp {
   const refs = refsOf(a.project_id, a.env)
   const { id, server_id, project_id, name, slug, image, status, current, latest, x, y } = a
   return {
-    id, server_id, project_id, name, slug, image, status, current, latest, x, y, domains: a.settings.domains, volumes: a.settings.volumes.map((v) => v.name), uses: usesOf(refs),
+    id, server_id, project_id, name, slug, image, status, exit_code: null, current, latest, x, y, domains: a.settings.domains, volumes: a.settings.volumes.map((v) => v.name), uses: usesOf(refs),
     config: full ? { ...a.settings, tag: a.tag, env_keys: Object.keys(a.env).sort(), file_paths: Object.keys(a.files).sort(), token: a.token, refs, changes, pending: changes.length > 0 } : null,
   }
 }

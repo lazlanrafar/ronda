@@ -14,7 +14,7 @@ use rusqlite::{params, types::Type, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
-use temuku_proto::deploy::{check, Action, AppState, AppStatus, JobResult, MountedFile, Spec, Step, ToDeployer, Volume};
+use temuku_proto::deploy::{check, Action, AppState, AppStatus, JobResult, MountedFile, Restart, Spec, Step, ToDeployer, Volume};
 
 /// Waiting this long without a deployer, or running this long, ends in `failed`.
 const MAX_WAIT: i64 = 15 * 60;
@@ -44,6 +44,9 @@ pub struct Config {
     memory_mb: Option<u32>,
     milli_cpus: Option<u32>,
     volumes: Vec<Volume>,
+    pre_deploy: Vec<String>,
+    command: Vec<String>,
+    restart: Restart,
 }
 
 impl Default for Config {
@@ -60,6 +63,9 @@ impl Default for Config {
             memory_mb: None,
             milli_cpus: None,
             volumes: Vec::new(),
+            pre_deploy: Vec::new(),
+            command: Vec::new(),
+            restart: Restart::Always,
         }
     }
 }
@@ -117,6 +123,12 @@ impl Config {
         if self.volumes.len() > 10 || names.len() != self.volumes.len() || !self.volumes.iter().all(|v| check::name(&v.name) && check::mount(&v.path)) {
             return bad("Use at most 10 volumes, each with its own name like data and a path like /var/lib/data.");
         }
+        if !check::command(&self.pre_deploy) || !check::command(&self.command) {
+            return bad("Write a command as at most 50 arguments of at most 4096 bytes each, the program first.");
+        }
+        if !check::restart(self.restart) {
+            return bad("Use 1 to 100 retries.");
+        }
         Ok(())
     }
 }
@@ -152,6 +164,7 @@ pub struct Row {
     y: i64,
     pub agent_failures: i64,
     pub revision: i64,
+    exit_code: Option<i64>,
 }
 
 impl Row {
@@ -166,7 +179,7 @@ impl Row {
 }
 
 const APPS: &str = "SELECT a.id, s.project_id, a.server_id, p.name, s.name, a.slug, a.image, a.tag, a.config, s.env_keys, s.refs, a.file_paths, a.changes,
-    a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision
+    a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision, a.exit_code
     FROM deploy_apps a JOIN services s ON s.id = a.id JOIN projects p ON p.id = s.project_id";
 
 pub fn parsed<T: DeserializeOwned>(r: &rusqlite::Row, column: usize) -> rusqlite::Result<T> {
@@ -197,6 +210,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         y: r.get(18)?,
         agent_failures: r.get(19)?,
         revision: r.get(20)?,
+        exit_code: r.get(21)?,
     })
 }
 
@@ -253,6 +267,8 @@ pub struct DeployApp {
     uses: Vec<String>,
     domains: Vec<String>,
     status: String,
+    /// How its container ended, while it is stopped.
+    exit_code: Option<i64>,
     current: Option<Deploy>,
     latest: Option<Deploy>,
     config: Option<AppConfig>,
@@ -294,6 +310,7 @@ pub fn view(conn: &Connection, app: Row, admin: bool, names: &Names) -> Result<D
         image: app.image,
         domains: app.config.domains.clone(),
         status: app.status,
+        exit_code: app.exit_code,
         current,
         latest,
         config: admin.then(|| AppConfig {
@@ -365,6 +382,23 @@ pub fn need_deployer(conn: &Connection, server: i64) -> Result<(), ApiError> {
     match conn.prepare_cached("SELECT 1 FROM deployers WHERE server_id = ?")?.exists([server])? {
         true => Ok(()),
         false => Err(ApiError::conflict("no_deployer", "This server has no deployer yet. Run its install command first.")),
+    }
+}
+
+/// The first version of the deployer that takes a pre-deploy command, a start command and a restart policy.
+const NEW_FIELDS_SINCE: &str = "0.6.1";
+
+/// An older deployer would refuse the whole spec. Unknown until the deployer said hello, and asked again before it runs.
+fn fits(conn: &Connection, server: i64, spec: &Spec) -> Result<(), ApiError> {
+    if !spec.uses_new_fields() {
+        return Ok(());
+    }
+    let version: Option<String> = conn.prepare_cached("SELECT version FROM deployers WHERE server_id = ?")?.query_row([server], |r| r.get(0)).optional()?.flatten();
+    // One of the same version as the hub is built from the same source.
+    let old = version.is_some_and(|v| monitor::older(&v, NEW_FIELDS_SINCE) && monitor::older(&v, crate::VERSION));
+    match old {
+        true => Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for a pre-deploy command, a start command or a restart policy. Update it with its install command, or take those settings out.")),
+        false => Ok(()),
     }
 }
 
@@ -582,6 +616,7 @@ pub fn drop_orders(conn: &Connection, connection: i64, now: i64) -> rusqlite::Re
 /// Puts a job into the queue, where it takes the place of the one that waits. Every order comes through here.
 fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, asker: &Asker, stored: Option<&Stored>) -> Result<i64, ApiError> {
     need_deployer(conn, row.server_id)?;
+    stored.map_or(Ok(()), |s| fits(conn, row.server_id, &s.spec))?;
     let removing = "SELECT 1 FROM deploys WHERE app_id = ? AND kind = 'remove' AND status IN ('queued', 'running')";
     if conn.prepare_cached(removing)?.exists([row.id])? {
         return Err(ApiError::conflict("being_removed", "This app is being removed."));
@@ -683,6 +718,9 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
         stop_secs: config.stop_secs,
         memory_mb: config.memory_mb,
         milli_cpus: config.milli_cpus,
+        pre_deploy: config.pre_deploy,
+        command: config.command,
+        restart: config.restart,
     };
     // References can make it larger than what was saved.
     if monitor::to_json(&spec)?.len() > MAX_SPEC {
@@ -815,7 +853,7 @@ pub fn next_jobs(app: &App, server: i64, again: bool) -> Result<Vec<String>, Api
             "remove" => Ok(Action::Remove),
             _ => stored(app, &conn, id)
                 .and_then(|s| s.ok_or_else(|| ApiError::internal("stored deploy", "gone")))
-                .map(|s| Action::Deploy(Box::new(s.spec))),
+                .and_then(|s| fits(&conn, server, &s.spec).map(|()| Action::Deploy(Box::new(s.spec)))),
         };
         match action {
             Ok(action) => messages.push(monitor::to_json(&ToDeployer::Run { job: id, app: name, action })?),
@@ -913,7 +951,7 @@ fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bo
             "stop" => (None, "stopped"),
             _ => (None, "running"),
         };
-        tx.execute("UPDATE deploy_apps SET status = ?, current_id = coalesce(?, current_id) WHERE id = ?", params![now, current, app_id])?;
+        tx.execute("UPDATE deploy_apps SET status = ?, exit_code = NULL, current_id = coalesce(?, current_id) WHERE id = ?", params![now, current, app_id])?;
     }
     let mut restored = false;
     if result.ok && kind == "rollback" {
@@ -1013,8 +1051,9 @@ pub fn states(app: &App, server: i64, states: &[AppState], all: bool) -> Result<
             None => None,
         };
         let current = current.or(row.current_id);
-        if row.status != status || row.current_id != current {
-            conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ? WHERE id = ?")?.execute(params![status, current, row.id])?;
+        let exit_code = state.and_then(|s| s.exit_code).filter(|_| status == "stopped");
+        if row.status != status || row.current_id != current || row.exit_code != exit_code {
+            conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ?, exit_code = ? WHERE id = ?")?.execute(params![status, current, exit_code, row.id])?;
             if row.current_id != current {
                 // Only what the page shows as waiting depends on it.
                 let _ = projects::refresh(app, &conn, row.project_id);
