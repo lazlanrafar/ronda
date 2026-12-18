@@ -278,7 +278,7 @@ pub struct DeployApp {
     image: String,
     volumes: Vec<String>,
     /// The services whose variables it uses. Names no variable, so a viewer may see it.
-    uses: Vec<String>,
+    pub uses: Vec<String>,
     domains: Vec<String>,
     status: String,
     /// How its container ended, while it is stopped.

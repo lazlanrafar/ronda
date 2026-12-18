@@ -5,6 +5,7 @@ import type { Project, ProjectSummary } from './types'
 test('finds references, but not plain or other shell ones', () => {
   expect(refsIn('postgres://${pg.PGUSER}:x@${pg-2.HOST}')).toEqual([{ service: 'pg', target: 'PGUSER' }, { service: 'pg-2', target: 'HOST' }])
   expect(refsIn('$${pg.PGUSER} ${HOME} $5 ${}')).toEqual([])
+  expect(refsIn('${infra.pg.URL}${infra.shared.K} ${a.b.c.D} $${infra.pg.URL}')).toEqual([{ service: 'infra.pg', target: 'URL' }, { service: 'infra.shared', target: 'K' }])
 })
 
 test('knows which reference is being typed, and completes it', () => {
@@ -61,7 +62,7 @@ test('a stopped app says how it ended', () => {
 })
 
 test('finds projects by their name, server and services', () => {
-  const project = (name: string, server_id: string, ...services: string[]): ProjectSummary => ({ id: name, server_id, name, services: services.map((s) => ({ id: s, name: s, icon: 'app', status: 'running' })), pending: 0, last_deploy: null })
+  const project = (name: string, server_id: string, ...services: string[]): ProjectSummary => ({ id: name, server_id, name, is_shared: false, services: services.map((s) => ({ id: s, name: s, icon: 'app', status: 'running' })), pending: 0, last_deploy: null })
   const projects = [project('Shop', 'a', 'api', 'postgres'), project('Blog', 'b', 'web')]
   const found = (search: string) => findProjects(projects, [{ id: 'a', name: 'main' }, { id: 'b', name: 'backup' }], search).map((p) => p.name)
   expect(found('')).toEqual(['Shop', 'Blog'])

@@ -137,9 +137,9 @@
     <h1 class="sr-only">{project.name}</h1>
     <div class="absolute inset-0" inert={!!service && !wide}>
       {#if asList}
-        <div class="absolute inset-0 overflow-y-auto p-4 pt-18 pb-36 lg:px-10 lg:pt-20 lg:pb-20"><div class="mx-auto max-w-3xl"><ServiceList project={id} services={all} /></div></div>
+        <div class="absolute inset-0 overflow-y-auto p-4 pt-18 pb-36 lg:px-10 lg:pt-20 lg:pb-20"><div class="mx-auto max-w-3xl"><ServiceList project={id} services={all} linked={project.linked} /></div></div>
       {:else}
-        <ProjectCanvas project={id} services={all} selected={service?.id} free={service && wide ? 0.36 : 1} onmove={move} />
+        <ProjectCanvas project={id} services={all} linked={project.linked} selected={service?.id} free={service && wide ? 0.36 : 1} onmove={move} />
       {/if}
       {#if !all.length}
         <div class="pointer-events-none absolute inset-0 grid place-items-center p-4">

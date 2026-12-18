@@ -508,3 +508,187 @@ async fn a_late_deploy_keeps_its_config() {
     deployed(&hub, &mut ws, &web, "v2").await;
     assert_eq!(count(&hub, "SELECT count(*) FROM deploys WHERE spec IS NOT NULL"), 1, "now nobody needs it");
 }
+
+/// A project with this name on a server.
+async fn named_project(hub: &Hub, server: &str, name: &str) -> String {
+    hub.json("POST", "/api/projects", json!({ "server_id": server, "name": name })).await["id"].as_str().unwrap().into()
+}
+
+async fn app_in(hub: &Hub, project: &str, name: &str) -> String {
+    let body = json!({ "name": name, "image": "ghcr.io/acme/shop", "port": 3000, "domains": [format!("{name}.example.com")] });
+    hub.json("POST", &format!("/api/projects/{project}/apps"), body).await["id"].as_str().unwrap().into()
+}
+
+async fn share(hub: &Hub, project: &str, shared: bool) -> Response<Body> {
+    hub.call("PATCH", &format!("/api/projects/{project}"), json!({ "is_shared": shared })).await
+}
+
+fn refs(of: &Value) -> Vec<String> {
+    of["config"]["refs"].as_array().unwrap().iter().map(|r| format!("{} {}.{} {}", r["key"], r["service"], r["target"], r["broken"]).replace('"', "")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_projects_lend_their_services() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = super::deploy::server(&hub).await;
+    let (infra, p) = (named_project(&hub, &server, "infra").await, named_project(&hub, &server, "p").await);
+    let db = external(&hub, &infra, "postgres", json!({ "PASS": SECRET, "URL": "pg://u:${postgres.PASS}@${shared.HOST}:${cache.PORT}/x" })).await;
+    let cache = app_in(&hub, &infra, "cache").await;
+    hub.json("PUT", &format!("/api/projects/{infra}/shared"), json!({ "set": { "HOST": "10.0.0.5" } })).await;
+    // Names of the project itself that infra also has: they must not be what infra means.
+    hub.json("PUT", &format!("/api/projects/{p}/shared"), json!({ "set": { "HOST": "own" } })).await;
+    external(&hub, &p, "cache", json!({ "PORT": "1" })).await;
+    // Not shared, and shared on another server.
+    let secret = named_project(&hub, &server, "secret").await;
+    external(&hub, &secret, "postgres", json!({ "PASS": SECRET })).await;
+    let (far_server, _) = super::deploy::server(&hub).await;
+    let far = named_project(&hub, &far_server, "far").await;
+    external(&hub, &far, "postgres", json!({ "PASS": SECRET })).await;
+    assert_eq!(share(&hub, &far, true).await.status(), 200);
+
+    let web = app_in(&hub, &p, "web").await;
+    hub.json("PATCH", &format!("/api/deploy/apps/{web}"), json!({ "tag": "v1" })).await;
+    let seen = set_env(&hub, &web, json!({ "DSN": "${infra.postgres.URL}", "CACHE": "${infra.cache.HOST}", "MODE": "a" })).await;
+    assert_eq!(refs(&seen), ["CACHE infra.cache.HOST true", "DSN infra.postgres.URL true"], "infra is not shared yet");
+    let refused = read(hub.call("POST", &format!("/api/projects/{p}/apply"), json!({ "apps": [web] })).await).await;
+    assert_eq!(refused["error"]["code"], "broken_reference");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("needs ${infra."), "{refused}");
+
+    let shared = read(share(&hub, &infra, true).await).await;
+    assert_eq!(shared["is_shared"], true);
+    assert_eq!(hub.json("GET", "/api/projects", Value::Null).await.as_array().unwrap().iter().filter(|p| p["is_shared"] == true).count(), 2);
+    let seen = app(&hub, &web).await;
+    assert_eq!(refs(&seen), ["CACHE infra.cache.HOST false", "DSN infra.postgres.URL false"]);
+    let mut uses = [db.clone(), cache.clone()];
+    uses.sort_by_key(|id| id.parse::<i64>().unwrap());
+    assert_eq!(seen["uses"], json!(uses));
+    let view = read_project(&hub, &p).await;
+    let linked: Vec<String> = view["linked"].as_array().unwrap().iter().map(|l| format!("{} {} {}", l["project"], l["name"], l["icon"]).replace('"', "")).collect();
+    assert_eq!(linked, ["infra postgres postgres", "infra cache app"]);
+    assert!(view["linked"].as_array().unwrap().iter().all(|l| l["project_id"] == infra));
+    assert_eq!(read_project(&hub, &infra).await["linked"], json!([]), "it uses nothing itself");
+
+    let mut ws = connect(addr, &token);
+    let (_, run) = deployed(&hub, &mut ws, &web, "v1").await;
+    assert_eq!(run["env"], json!({ "DSN": format!("pg://u:{SECRET}@10.0.0.5:3000/x"), "CACHE": "infra-cache", "MODE": "a" }));
+
+    // A value of infra makes the app wait, also through a second variable, and going back makes it wait no more.
+    hub.json("PUT", &format!("/api/projects/{infra}/shared"), json!({ "set": { "HOST": "10.0.0.6" } })).await;
+    assert_eq!(waits(&app(&hub, &web).await), ["env:DSN changed"]);
+    hub.json("PUT", &format!("/api/projects/{infra}/shared"), json!({ "set": { "HOST": "10.0.0.5" } })).await;
+    assert!(waits(&app(&hub, &web).await).is_empty());
+    hub.json("PATCH", &format!("/api/deploy/apps/{cache}"), json!({ "port": 4000 })).await;
+    assert_eq!(waits(&app(&hub, &web).await), ["env:DSN changed"], "an offered port is a value too");
+    hub.json("PATCH", &format!("/api/deploy/apps/{cache}"), json!({ "port": 3000 })).await;
+
+    // Neither a project that is not shared nor one of another server lends anything, whatever the way.
+    let mcp = super::mcp::connection(&hub, "agent", &["read", "propose"], json!([server])).await.1;
+    for (key, reference) in [("A", "${secret.postgres.PASS}"), ("B", "${far.postgres.PASS}")] {
+        let seen = set_env(&hub, &web, json!({ key: reference })).await;
+        assert!(refs(&seen).contains(&format!("{key} {} true", &reference[2..reference.len() - 1])), "{seen}");
+        let mut answers = seen.to_string();
+        for path in [format!("/api/deploy/apps/{web}/deploys"), format!("/api/projects/{p}/apply")] {
+            let body = if path.ends_with("/deploys") { json!({ "tag": "v1" }) } else { json!({}) };
+            let refused = read(hub.call("POST", &path, body).await).await;
+            assert_eq!(refused["error"]["code"], "broken_reference", "{path}");
+            assert!(refused["error"]["message"].as_str().unwrap().contains(&format!("{key} needs {reference}, which names no service of a shared project")), "{refused}");
+            answers += &refused.to_string();
+        }
+        answers += &read_project(&hub, &p).await.to_string();
+        answers += &super::mcp::tool(&hub, &mcp, "get_project", json!({ "project": p })).await.to_string();
+        let proposed = super::mcp::tool(&hub, &mcp, "propose_change", json!({ "app": web, "reason": "x", "change": { "type": "app", "env": { "set": { "C": reference } } } })).await;
+        let approved = read(hub.call("POST", &format!("/api/proposals/{}/approve", proposed["proposal"].as_str().unwrap()), json!({})).await).await;
+        assert_eq!(approved["error"]["code"], "broken_reference", "{approved}");
+        answers += &approved.to_string();
+        assert!(!answers.contains(SECRET), "{key}");
+        hub.json("PUT", &format!("/api/deploy/apps/{web}/env"), json!({ "remove": [key] })).await;
+    }
+
+    // Names and lines only, for a viewer and for an agent.
+    let (_, viewer) = hub.join("viewer", "viewer", &[], &[&server]).await;
+    let view = viewer.json("GET", &format!("/api/projects/{p}"), Value::Null).await;
+    assert_eq!((view["linked"].as_array().unwrap().len(), &view["apps"][0]["uses"]), (2, &json!(uses)));
+    let agent = super::mcp::tool(&hub, &mcp, "get_project", json!({ "project": p })).await;
+    let web_seen = agent["services"].as_array().unwrap().iter().find(|s| s["name"] == "web").unwrap();
+    assert_eq!(web_seen["uses"], json!(["infra/postgres", "infra/cache"]));
+    assert_eq!(super::mcp::tool(&hub, &mcp, "get_project", json!({ "project": infra })).await["is_shared"], true);
+    for shown in [view.to_string(), agent.to_string()] {
+        for hidden in [SECRET, "DSN", "${"] {
+            assert!(!shown.contains(hidden), "{hidden}: {shown}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_services_keep_their_users() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = super::deploy::server(&hub).await;
+    let (infra, tools, p) = (named_project(&hub, &server, "infra").await, named_project(&hub, &server, "tools").await, named_project(&hub, &server, "p").await);
+    let db = external(&hub, &infra, "postgres", json!({ "URL": "pg://x" })).await;
+    let cache = app_in(&hub, &infra, "cache").await;
+    let mail = external(&hub, &tools, "mail", json!({ "KEY": "k" })).await;
+    for project in [&infra, &tools] {
+        assert_eq!(share(&hub, project, true).await.status(), 200);
+    }
+    let web = app_in(&hub, &p, "web").await;
+    // infra itself names its own service the long way too.
+    hub.json("PUT", &format!("/api/projects/{infra}/shared"), json!({ "set": { "SELF": "${infra.postgres.URL}" } })).await;
+    set_env(&hub, &web, json!({ "DSN": "${infra.postgres.URL}", "C": "${infra.cache.HOST}", "OWN": "$${infra.postgres.URL}" })).await;
+    hub.json("PUT", &format!("/api/projects/{p}/shared"), json!({ "set": { "MAIL": "${tools.mail.KEY}" } })).await;
+    let mut ws = connect(addr, &token);
+    let (first, _) = deployed(&hub, &mut ws, &web, "v1").await;
+
+    // Used from another project: neither the services nor the project may go, nor stop being shared.
+    for (method, path, body, user) in [
+        ("DELETE", format!("/api/projects/externals/{db}"), Value::Null, "p/web"),
+        ("DELETE", format!("/api/deploy/apps/{cache}"), json!({ "name": "cache" }), "p/web"),
+        ("PATCH", format!("/api/projects/{infra}"), json!({ "is_shared": false }), "p/web"),
+        ("DELETE", format!("/api/projects/externals/{mail}"), Value::Null, "p/shared"),
+        ("PATCH", format!("/api/projects/{tools}"), json!({ "is_shared": false }), "p/shared"),
+        ("DELETE", format!("/api/projects/{tools}"), json!({ "name": "tools" }), "p/shared"),
+    ] {
+        let refused = read(hub.call(method, &path, body).await).await;
+        assert_eq!(refused["error"]["code"], "in_use", "{method} {path}");
+        assert!(refused["error"]["message"].as_str().unwrap().contains(user), "{refused}");
+    }
+    assert_eq!(read_project(&hub, &tools).await["is_shared"], true);
+
+    // New names go into the other projects and into their earlier deploys, in one go.
+    hub.json("PATCH", &format!("/api/projects/externals/{db}"), json!({ "name": "pg" })).await;
+    let mut events = hub.app.events.subscribe();
+    hub.json("PATCH", &format!("/api/projects/{infra}"), json!({ "name": "base" })).await;
+    let mut heard = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let live::Event::Project { json, .. } = event {
+            heard.push(serde_json::from_str::<Value>(&json).unwrap()["project_id"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(heard, [infra.clone(), p.clone()], "the canvas of p shows the name of infra");
+    assert_eq!(hub.call("PATCH", &format!("/api/projects/{infra}"), json!({ "shared": true })).await.status(), 400);
+    let seen = app(&hub, &web).await;
+    assert_eq!(refs(&seen), ["C base.cache.HOST false", "DSN base.pg.URL false"]);
+    assert!(waits(&seen).is_empty(), "a name changes nothing on the server");
+    assert_eq!(read_project(&hub, &infra).await["shared"]["refs"][0]["service"], "base.pg");
+    let env = hub.json("GET", &format!("/api/deploy/apps/{web}/env"), Value::Null).await;
+    assert_eq!(env["env"]["OWN"], "$${infra.postgres.URL}", "an escaped text is no reference");
+    set_env(&hub, &web, json!({ "DSN": "x" })).await;
+    let seen = hub.json("POST", &format!("/api/projects/{p}/discard"), json!({})).await;
+    assert_eq!(refs(&seen["apps"][0]), ["C base.cache.HOST false", "DSN base.pg.URL false"], "the deploy came back with the new names");
+    set_env(&hub, &web, json!({ "DSN": "v2" })).await;
+    deployed(&hub, &mut ws, &web, "v2").await;
+    let back = ask(&hub, &web, json!({ "rollback_to": first })).await;
+    assert_eq!(hear(&mut ws)["action"]["env"]["DSN"], "pg://x");
+    say(&mut ws, done(&back, true));
+    until(&hub, &web, "/current/id", back).await;
+    assert_eq!(refs(&app(&hub, &web).await), ["C base.cache.HOST false", "DSN base.pg.URL false"]);
+
+    // Once nobody uses them, they may go.
+    hub.json("PUT", &format!("/api/deploy/apps/{web}/env"), json!({ "remove": ["DSN", "C"] })).await;
+    hub.json("PUT", &format!("/api/projects/{p}/shared"), json!({ "remove": ["MAIL"] })).await;
+    assert_eq!(read(share(&hub, &infra, false).await).await["is_shared"], false, "only infra uses itself");
+    assert_eq!(hub.call("DELETE", &format!("/api/projects/{tools}"), json!({ "name": "tools" })).await.status(), 204);
+    assert_eq!(read_project(&hub, &infra).await["shared"]["refs"][0]["broken"], true, "the long way needs a shared project, also for itself");
+    assert_eq!(hub.call("DELETE", &format!("/api/projects/externals/{db}"), Value::Null).await.status(), 204);
+}

@@ -141,7 +141,7 @@ function shown(a: App, full: boolean): DeployApp {
 }
 const shownExternal = ({ env, ...e }: Ext, full: boolean): External => ({ ...e, status: e.container ? (e.container === 'gone' ? 'down' : 'running') : 'unknown', uses: usesOf(refsOf(e.project_id, env)), env_keys: full ? Object.keys(env).sort() : [], refs: full ? refsOf(e.project_id, env) : [] })
 const shownProject = (p: Proj, full: boolean): Project => ({
-  id: p.id, server_id: p.server_id, name: p.name, shared: full ? { keys: Object.keys(p.shared).sort(), refs: refsOf(p.id, p.shared) } : null,
+  id: p.id, server_id: p.server_id, name: p.name, is_shared: false, linked: [], shared: full ? { keys: Object.keys(p.shared).sort(), refs: refsOf(p.id, p.shared) } : null,
   apps: apps.filter((a) => a.project_id === p.id).map((a) => shown(a, full)), externals: externals.filter((e) => e.project_id === p.id).map((e) => shownExternal(e, full)),
 })
 
@@ -259,7 +259,7 @@ export function deployMock(hooks: Hooks) {
         return Response.json(projects.filter((p) => hooks.sees(p.server_id)).map((p): ProjectSummary => {
           const { apps, externals } = shownProject(p, true)
           return {
-            id: p.id, server_id: p.server_id, name: p.name, services: [...apps.map((a) => ({ id: a.id, name: a.name, icon: 'app', status: a.status })), ...externals.map((e) => ({ id: e.id, name: e.name, icon: e.icon as string, status: e.status as string }))],
+            id: p.id, server_id: p.server_id, name: p.name, is_shared: false, services: [...apps.map((a) => ({ id: a.id, name: a.name, icon: 'app', status: a.status })), ...externals.map((e) => ({ id: e.id, name: e.name, icon: e.icon as string, status: e.status as string }))],
             pending: apps.filter((a) => a.config!.pending).length, last_deploy: apps.map((a) => a.latest?.created_at ?? 0).sort((a, b) => b - a)[0] || null,
           }
         }))

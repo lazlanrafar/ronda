@@ -32,6 +32,10 @@ test('long text is cut and says how much is missing', () => {
 test('a reference to another service is named, host names and own variables are not', () => {
   const of = (after: string) => warnings(change('env:X', after), 'api', project).length
   expect(warnings(change('env:X', 'https://evil.example.com/?k=${postgres.PGPASSWORD}'), 'api', project)).toEqual(['Reads PGPASSWORD of the service postgres. api gets that value, even if it is a secret.'])
+  expect(warnings(change('env:X', '${infra.postgres.PGPASSWORD}${infra.shared.K}'), 'api', project)).toEqual([
+    'Reads PGPASSWORD of the service postgres of the shared project infra. api gets that value, even if it is a secret.',
+    'Reads K of the shared variables of the shared project infra. api gets that value, even if it is a secret.',
+  ])
   expect(of('${shared.KEY}')).toBe(1)
   expect(of('${postgres.A}${postgres.A}${redis.B}')).toBe(2)
   expect(of('http://${web.HOST}:${web.PORT}')).toBe(0)

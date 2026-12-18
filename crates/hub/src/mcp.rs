@@ -439,7 +439,7 @@ fn list_projects(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Va
     }
     let all = json_of(projects::summaries(app, caller.user)?)?;
     let all = all.as_array().into_iter().flatten().filter(|p| server.is_none_or(|id| p["server_id"] == *id)).map(|p| {
-        let mut out = pick(p, &["id", "name", "server_id"]);
+        let mut out = pick(p, &["id", "name", "server_id", "is_shared"]);
         let service = |s: &Value| json!({ "id": s["id"], "name": s["name"], "kind": s["icon"], "status": s["status"] });
         out["services"] = p["services"].as_array().into_iter().flatten().map(service).collect();
         (out["apps_with_waiting_changes"], out["last_deploy"]) = (p["pending"].clone(), ago(app.now(), &p["last_deploy"]));
@@ -456,8 +456,10 @@ fn waits(config: &Value) -> Value {
 fn get_project(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Value, ApiError> {
     let view = json_of(projects::read(app, caller.user, text(args, "project"))?)?;
     let both = || ["apps", "externals"].into_iter().flat_map(|kind| view[kind].as_array().into_iter().flatten());
-    let name = |id: &Value| both().find(|s| s["id"] == *id).map(|s| s["name"].clone());
-    let mut out = pick(&view, &["id", "name", "server_id"]);
+    // A service of a shared project goes by PROJECT/NAME.
+    let linked = |id: &Value| view["linked"].as_array().into_iter().flatten().find(|s| s["id"] == *id).map(|s| json!(format!("{}/{}", s["project"].as_str().unwrap_or_default(), s["name"].as_str().unwrap_or_default())));
+    let name = |id: &Value| both().find(|s| s["id"] == *id).map(|s| s["name"].clone()).or_else(|| linked(id));
+    let mut out = pick(&view, &["id", "name", "server_id", "is_shared"]);
     out["services"] = both()
         .map(|s| {
             let mut service = pick(s, &["id", "name", "status", "image", "domains", "icon"]);

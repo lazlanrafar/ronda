@@ -1,13 +1,15 @@
 <script lang="ts">
   import { serviceHref } from '../../../nav'
   import { broken, countChanges, type Service } from '../../../projects'
+  import type { Linked } from '../../../types'
   import Badge from '../../atoms/badge.svelte'
   import Icon from '../../atoms/icon.svelte'
   import AgentProposalMark from '../agent/agent-proposal-mark.svelte'
   import ServiceState from './service-state.svelte'
 
-  let { project, services }: { project: string; services: Service[] } = $props()
-  const names = (ids: string[]) => ids.flatMap((id) => services.find((s) => s.id === id)?.name ?? []).join(', ')
+  let { project, services, linked = [] }: { project: string; services: Service[]; linked?: Linked[] } = $props()
+  const from = (l: Linked | undefined) => l && `${l.name} from ${l.project}`
+  const names = (ids: string[]) => ids.flatMap((id) => services.find((s) => s.id === id)?.name ?? from(linked.find((l) => l.id === id)) ?? []).join(', ')
 </script>
 
 <ul class="grid gap-3">

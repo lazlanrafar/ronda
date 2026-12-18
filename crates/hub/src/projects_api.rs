@@ -57,21 +57,42 @@ pub struct Name {
     name: String,
 }
 
-pub async fn update(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Name>) -> Result<Json<View>, ApiError> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edit {
+    name: Option<String>,
+    is_shared: Option<bool>,
+}
+
+pub async fn update(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Edit>) -> Result<Json<View>, ApiError> {
     app.blocking(move |app| {
-        let name = body.name.trim();
-        let project = {
-            let mut conn = app.conn();
-            let tx = conn.transaction()?;
-            let project = projects::find(&tx, user, &id)?;
-            if name != project.name {
-                projects::set_title(&tx, &project, name)?;
-                deploy::note(&tx, project.server_id, Some(name), &deploy::actor(&tx, user)?, &format!("project renamed, before: {}", project.name), app.now())?;
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let mut project = projects::find(&tx, user, &id)?;
+        let by = deploy::actor(&tx, user)?;
+        let mut different = Vec::new();
+        // Before the name: what is refused while others use it is named under the old one.
+        if let Some(shared) = body.is_shared.filter(|shared| *shared != project.shared) {
+            projects::set_shared(&tx, &project, shared)?;
+            project.shared = shared;
+            let what = if shared { "project shared with the other projects of its server" } else { "project no longer shared" };
+            deploy::note(&tx, project.server_id, Some(&project.name), &by, what, app.now())?;
+            different = projects::refresh(app, &tx, project.id)?;
+        }
+        if let Some(name) = body.name.as_deref().map(str::trim).filter(|name| *name != project.name) {
+            projects::set_title(app, &tx, &project, name)?;
+            deploy::note(&tx, project.server_id, Some(name), &by, &format!("project renamed, before: {}", project.name), app.now())?;
+            if project.shared {
+                // References of other projects to the new name are no longer broken.
+                different.extend(projects::refresh(app, &tx, project.id)?);
             }
-            tx.commit()?;
-            project
-        };
-        projects::changed(app, project.server_id, project.id);
+        }
+        tx.commit()?;
+        for id in different {
+            deploy::publish(app, &conn, id)?;
+        }
+        projects::changed_all(app, &conn, project.server_id, project.id)?;
+        drop(conn);
         projects::read(app, user, &id).map(Json)
     })
     .await
@@ -202,7 +223,7 @@ pub async fn create_app(
         }
         deploy::publish(app, &conn, id)?;
         // References to this name are no longer broken.
-        projects::changed(app, project.server_id, project.id);
+        projects::changed_all(app, &conn, project.server_id, project.id)?;
         drop(conn);
         deploy::read(app, user, &id.to_string()).map(Json)
     })
@@ -261,7 +282,7 @@ fn shown(app: &App, conn: &rusqlite::Connection, row: projects::ExternalRow, dif
     for id in different {
         deploy::publish(app, conn, *id)?;
     }
-    projects::changed(app, row.server_id, row.project_id);
+    projects::changed_all(app, conn, row.server_id, row.project_id)?;
     let names = projects::names(conn, row.project_id)?;
     Ok(Json(row.view(&names, true)))
 }

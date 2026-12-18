@@ -3,7 +3,7 @@ import { places, search } from './search'
 
 const known = {
   servers: [{ id: 'a', name: 'web-1' }, { id: 'b', name: 'api box' }],
-  projects: [{ id: 'p', server_id: 'a', name: 'shop', services: [{ id: 's', name: 'api', icon: 'app', status: 'running' }], pending: 0, last_deploy: null }],
+  projects: [{ id: 'p', server_id: 'a', name: 'shop', is_shared: false, services: [{ id: 's', name: 'api', icon: 'app', status: 'running' }], pending: 0, last_deploy: null }],
   agents: true,
   admin: true,
 }

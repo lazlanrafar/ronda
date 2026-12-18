@@ -180,7 +180,7 @@ pub async fn update(
         let different = projects::refresh(app, &tx, row.project_id)?;
         tx.commit()?;
         if renamed {
-            projects::changed(app, row.server_id, row.project_id);
+            projects::changed_all(app, &conn, row.server_id, row.project_id)?;
         }
         shown(app, &conn, user, row.id, &different)
     })

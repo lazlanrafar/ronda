@@ -53,8 +53,8 @@ Ids are those of the web API. `app` is the id of an app.
 | `get_server` | `server` | Also the 10 apps or containers that use the most |
 | `get_storage` | `server` | The biggest folders and Docker's share |
 | `list_alerts` | `server?`, `open?` | |
-| `list_projects` | `server?` | |
-| `get_project` | `project` | Services, who uses whom, what waits for a deploy |
+| `list_projects` | `server?` | With `is_shared` |
+| `get_project` | `project` | Services, who uses whom (`PROJECT/NAME` for a service of a shared project), what waits for a deploy, `is_shared` |
 | `get_app` | `app` | Settings (also `pre_deploy`, `command`, `restart` and the scheduled jobs `cron`), domains, env names, references, waiting changes, what serves, the exit code of a stopped app |
 | `list_deploys` | `app` | The newest 20 |
 | `get_deploy` | `deploy`, `wait?` | Waits up to 50 s for the end |

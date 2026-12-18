@@ -20,6 +20,7 @@
   const path = $derived(`/projects/${encodeURIComponent(project.id)}`)
   const server = $derived(store.servers?.find((s) => s.id === project.server_id))
   let name = $state(untrack(() => project.name))
+  let lends = $state(untrack(() => project.is_shared))
   let deleting = $state(false)
   let typed = $state('')
 
@@ -30,7 +31,7 @@
   }
   const NOTES: Record<string, string> = {
     shared: 'Every service of this project can use them, as ${shared.KEY}.',
-    server: 'A project stays on its server. Other containers there can reach its services.',
+    server: 'A project stays on its server. Other containers there can reach its services. A shared project lends them to the other projects there.',
   }
   const BODIES: Record<string, Snippet> = { general, shared, server: place, danger }
 </script>
@@ -51,7 +52,18 @@
 {#snippet shared()}
   <ServiceVariables of="shared" name="shared" keys={project.shared?.keys ?? []} refs={project.shared?.refs ?? []} offers={offers(project, 'shared')} save={async (set, remove) => replace(await api<Project>('PUT', `${path}/shared`, { set, remove }))} load={() => api<{ env: Record<string, string> }>('GET', `${path}/shared/env`).then((r) => r.env)} />
 {/snippet}
-{#snippet place()}<p>{server?.name ?? 'Unknown server'}. <a class="link" href={serverHref(project.server_id, 'deploy')}>Deployer of this server</a></p>{/snippet}
+{#snippet place()}
+  <p>{server?.name ?? 'Unknown server'}. <a class="link" href={serverHref(project.server_id, 'deploy')}>Deployer of this server</a></p>
+  <Form run={async () => (replace(await api<Project>('PATCH', path, { is_shared: lends })), loadProjects())} action="Save" done={lends === project.is_shared ? 'Saved.' : ''} disabled={lends === project.is_shared}>
+    <div class="grid gap-1">
+      <label class="flex items-start gap-2.5">
+        <input type="checkbox" class="accent-primary mt-0.5 size-4 shrink-0" bind:checked={lends} />
+        <span>Share the services of this project</span>
+      </label>
+      <span class="text-muted-ink text-xs">Other projects on {server?.name ?? 'this server'} can then use them, as {'${'}{project.name}.SERVICE.KEY{'}'}. It stays shared while one of them does.</span>
+    </div>
+  </Form>
+{/snippet}
 {#snippet danger()}
   {@const services = [...project.apps.map((a) => ({ id: a.id, name: a.name, icon: 'coolify' as const, note: 'App' })), ...project.externals.map((e) => ({ id: e.id, name: e.name, icon: EXTERNALS[e.icon].icon, note: `${EXTERNALS[e.icon].label}, outside of Temuku` }))]}
   <div class="grid gap-3">

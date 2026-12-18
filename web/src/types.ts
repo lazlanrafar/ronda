@@ -127,20 +127,25 @@ export type Deploy = {
   message: string; warnings: string[]; by: string; created_at: number; started_at: number | null; finished_at: number | null
   can_roll_back: boolean
 }
-/** `key` uses `${service.target}`. service_id is null for `shared` and for a broken one. alone: the value is only this. */
+/** `key` uses `${service.target}`; `service` is `project.name` for one of a shared project. service_id is null for `shared` and for a broken one. alone: the value is only this. */
 export type Ref = { key: string; service: string; service_id: string | null; target: string; broken: boolean; alone: boolean }
 /** what: `env:KEY`, `file:PATH`, a key of AppSettings, `image`, `tag` or `new`. Texts only where nothing is secret. */
 export type Change = { what: string; how: 'added' | 'changed' | 'removed'; before: string | null; after: string | null }
 export type ProjectSummary = {
-  id: string; server_id: string; name: string
+  id: string; server_id: string; name: string; is_shared: boolean
   services: { id: string; name: string; icon: string; status: string }[]
   pending: number; last_deploy: number | null
 }
 export type Project = {
   id: string; server_id: string; name: string
+  /** The other projects of its server may use its services. `shared` holds its shared variables. */
+  is_shared: boolean
   shared: { keys: string[]; refs: Ref[] } | null // null for a viewer
   apps: DeployApp[]; externals: External[]
+  /** The services of shared projects that it uses. */
+  linked: Linked[]
 }
+export type Linked = { id: string; name: string; icon: ExternalIcon | 'app'; project_id: string; project: string }
 export type ExternalIcon = 'postgres' | 'redis' | 'mysql' | 'mongodb' | 'other'
 /** Runs already, for example in Coolify. Temuku only knows its variables. */
 export type External = {

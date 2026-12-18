@@ -68,7 +68,12 @@ export function warnings(c: ProposalChange, self: string, project: Project | nul
     const harmless = (service: string, key: string) =>
       ['HOST', 'PORT', 'DOMAIN'].includes(key) && !!project?.apps.some((a) => a.name === service && !a.config?.env_keys.includes(key))
     const read = refsIn(c.after ?? '').filter((r) => r.service !== self && !harmless(r.service, r.target))
-    return [...new Set(read.map((r) => `Reads ${r.target} of ${r.service === 'shared' ? 'the shared variables' : `the service ${r.service}`}. ${self} gets that value, even if it is a secret.`))]
+    const of = (service: string): string => {
+      const [project, name] = service.includes('.') ? service.split('.') : [null, service]
+      const own = name === 'shared' ? 'the shared variables' : `the service ${name}`
+      return project ? `${own} of the shared project ${project}` : own
+    }
+    return [...new Set(read.map((r) => `Reads ${r.target} of ${of(r.service)}. ${self} gets that value, even if it is a secret.`))]
   }
   if (c.how !== 'removed' && c.what.startsWith('file:')) return ['A file can change what the app does. Read all of it.']
   if (c.how !== 'removed' && (c.what === 'image' || c.what === 'new')) return ['Runs a new image, which gets every variable and file of this app. Check who publishes it.']

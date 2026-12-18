@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte'
   import { arrange, box, CARD, center, fit, linePath, reveal, within, zoomAt, type Camera, type Node } from '../../../canvas'
-  import { serviceHref } from '../../../nav'
-  import { broken, countChanges, type Service } from '../../../projects'
+  import { projectHref, serviceHref } from '../../../nav'
+  import { broken, countChanges, linkedIcon, type Service } from '../../../projects'
+  import type { Linked } from '../../../types'
   import { isAdmin } from '../../../store.svelte'
   import Icon from '../../atoms/icon.svelte'
   import AgentProposalMark from '../agent/agent-proposal-mark.svelte'
@@ -12,12 +13,14 @@
   type Props = {
     project: string
     services: Service[]
+    /** Used services of shared projects. Their places belong to their own project, so the canvas finds one each time. */
+    linked: Linked[]
     selected: string | undefined
     /** The part of the width the panel leaves free. */
     free: number
     onmove: (places: Place[]) => void
   }
-  let { project, services, selected, free, onmove }: Props = $props()
+  let { project, services, linked, selected, free, onmove }: Props = $props()
 
   const STEP = 24
   const id = $props.id()
@@ -30,7 +33,8 @@
   let held = $state.raw<Place | null>(null)
   let saving: ReturnType<typeof setTimeout> | undefined
 
-  const nodes = $derived(services.map((s): Node => ({ id: s.id, x: s.x, y: s.y, strips: s.volumes.length, uses: s.uses })))
+  const own = $derived(services.map((s): Node => ({ id: s.id, x: s.x, y: s.y, strips: s.volumes.length, uses: s.uses })))
+  const nodes = $derived([...own, ...linked.map((l): Node => ({ id: l.id, x: 0, y: 0, strips: 0, uses: [] }))])
   const places = $derived(arrange(nodes))
   const boxes = $derived(
     new Map(nodes.map((n) => [n.id, box({ ...n, ...(held?.id === n.id ? { x: held.x, y: held.y } : places.get(n.id)!) })])),
@@ -85,7 +89,7 @@
     // 0,0 stands for a card without a place.
     const at = { id: place.id, x: within(place.x) || 1, y: within(place.y) }
     // The places the canvas chose are saved too, or they would change with this one.
-    const others = nodes.flatMap((n) => {
+    const others = own.flatMap((n) => {
       const p = places.get(n.id)!
       return n.id !== at.id && (p.x !== n.x || p.y !== n.y) ? [{ id: n.id, ...p }] : []
     })
@@ -254,6 +258,27 @@
         {#each s.volumes as volume (volume)}
           <div class="bg-tile text-muted-ink -mt-3 flex items-end gap-2.5 rounded-xl! border px-5 pb-3 text-sm" style:height="{CARD.strip + 12}px"><Icon name="volume" /><span class="truncate" title={volume}>{volume}</span><span class="sr-only">Volume of {s.name}</span></div>
         {/each}
+      </div>
+    {/each}
+    {#each linked as l (l.id)}
+      {@const b = boxes.get(l.id)!}
+      <div class="absolute" style:transform="translate({b.x}px, {b.y}px)" style:width="{CARD.w}px">
+        <a
+          href={projectHref(l.project_id)}
+          draggable="false"
+          onfocus={(e) => e.currentTarget.matches(':focus-visible') && look(reveal(camera, b, width * free, height))}
+          class="bg-card hover:border-field relative z-10 flex flex-col rounded-xl! border border-dashed p-5"
+          style:height="{CARD.h}px"
+        >
+          <span class="flex items-start gap-3">
+            <span class="text-muted-ink mt-0.5 [&>svg]:size-5"><Icon name={linkedIcon(l)} /></span>
+            <span class="min-w-0 flex-1">
+              <span class="block truncate text-base font-semibold" title={l.name}>{l.name}</span>
+              <span class="text-muted-ink block truncate text-sm" title={l.project}>from {l.project}</span>
+            </span>
+          </span>
+          <span class="text-muted-ink mt-auto text-xs">Shared project. Open it to change this service.</span>
+        </a>
       </div>
     {/each}
   </div>

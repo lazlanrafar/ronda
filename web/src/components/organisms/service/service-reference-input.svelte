@@ -14,7 +14,8 @@
   let active = $state(0)
   let filter = $state('')
   const shown = $derived(offers.filter((o) => `${o.service}.${o.key}`.toLowerCase().includes(filter)))
-  const unknown = $derived(refsIn(value).filter((r) => !offers.some((o) => o.service === r.service && o.key === r.target)))
+  // The variables of shared projects are not known here: the hub marks those references once they are saved.
+  const unknown = $derived(refsIn(value).filter((r) => !r.service.includes('.') && !offers.some((o) => o.service === r.service && o.key === r.target)))
 
   function look() {
     if (readonly) return

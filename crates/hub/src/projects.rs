@@ -27,6 +27,8 @@ pub struct Project {
     pub id: i64,
     pub server_id: i64,
     pub name: String,
+    /// Its services can be used by the other projects of its server.
+    pub shared: bool,
     env_keys: Vec<String>,
     refs: Vec<Used>,
 }
@@ -40,10 +42,12 @@ pub fn find(conn: &Connection, user: User, id: &str) -> Result<Project, ApiError
 
 fn list(conn: &Connection, viewer: Option<i64>, id: Option<i64>) -> rusqlite::Result<Vec<Project>> {
     conn.prepare_cached(
-        "SELECT id, server_id, name, env_keys, refs FROM projects
+        "SELECT id, server_id, name, shared, env_keys, refs FROM projects
          WHERE (?1 IS NULL OR server_id IN (SELECT server_id FROM visible WHERE user_id = ?1)) AND (?2 IS NULL OR id = ?2) ORDER BY name, id",
     )?
-    .query_map([viewer, id], |r| Ok(Project { id: r.get(0)?, server_id: r.get(1)?, name: r.get(2)?, env_keys: deploy::parsed(r, 3)?, refs: deploy::parsed(r, 4)? }))?
+    .query_map([viewer, id], |r| {
+        Ok(Project { id: r.get(0)?, server_id: r.get(1)?, name: r.get(2)?, shared: r.get(3)?, env_keys: deploy::parsed(r, 4)?, refs: deploy::parsed(r, 5)? })
+    })?
     .collect()
 }
 
@@ -72,9 +76,23 @@ pub fn create(conn: &Connection, server: i64, name: &str) -> Result<i64, ApiErro
     conn.prepare_cached("INSERT INTO projects (server_id, name) VALUES (?, ?)")?.insert(params![server, name]).map_err(title_taken)
 }
 
-pub fn set_title(conn: &Connection, project: &Project, name: &str) -> Result<(), ApiError> {
+/// A shared project takes its name along into the references of the other projects.
+pub fn set_title(app: &App, conn: &Connection, project: &Project, name: &str) -> Result<(), ApiError> {
     check_title(name)?;
     conn.execute("UPDATE projects SET name = ? WHERE id = ?", params![name, project.id]).map_err(title_taken)?;
+    if project.shared {
+        let old = format!("{}.", project.name);
+        rewrite(app, conn, project.server_id, None, |_, service| service.strip_prefix(&old).map(|service| format!("{name}.{service}")))?;
+    }
+    Ok(())
+}
+
+/// Lets the other projects of the server use the services of this one, or no longer while one does.
+pub fn set_shared(conn: &Connection, project: &Project, shared: bool) -> Result<(), ApiError> {
+    if !shared {
+        check_unshared(conn, project)?;
+    }
+    conn.execute("UPDATE projects SET shared = ? WHERE id = ?", params![shared, project.id])?;
     Ok(())
 }
 
@@ -82,8 +100,24 @@ pub fn delete(conn: &Connection, project: &Project) -> Result<(), ApiError> {
     if conn.prepare_cached("SELECT 1 FROM deploy_apps a JOIN services s ON s.id = a.id WHERE s.project_id = ?")?.exists([project.id])? {
         return Err(ApiError::conflict("has_apps", "Delete the apps of this project first."));
     }
+    check_unshared(conn, project)?;
     conn.execute("DELETE FROM projects WHERE id = ?", [project.id])?;
     Ok(())
+}
+
+fn check_unshared(conn: &Connection, project: &Project) -> Result<(), ApiError> {
+    if !project.shared {
+        return Ok(());
+    }
+    let users: Vec<String> = holders(conn, project.server_id)?
+        .into_iter()
+        .filter(|h| h.project != project.id && h.refs.iter().any(|u| of_project(&u.service) == Some(&project.name)))
+        .map(|h| h.title())
+        .collect();
+    match users.is_empty() {
+        true => Ok(()),
+        false => Err(ApiError::conflict("in_use", &format!("These use the services of {}: {}. Change them first.", project.name, users.join(", ")))),
+    }
 }
 
 /// Says that a project is not what a browser has. Call it after the change is committed.
@@ -91,6 +125,15 @@ pub fn changed(app: &App, server: i64, project: i64) {
     let json = event(server, project);
     // An error only means that no browser is listening.
     let _ = app.events.send(live::Event::Project { id: server, json: json.into() });
+}
+
+/// `changed` for a project and for those that use it: their canvas shows its services.
+pub fn changed_all(app: &App, conn: &Connection, server: i64, project: i64) -> Result<(), ApiError> {
+    changed(app, server, project);
+    for other in users(conn, project)? {
+        changed(app, server, other);
+    }
+    Ok(())
 }
 
 fn event(server: i64, project: i64) -> String {
@@ -148,34 +191,48 @@ pub fn place(conn: &Connection, project: i64, id: &str, x: i64, y: i64) -> Resul
     }
 }
 
-/// Gives a service another name and writes it into every reference, also into those of earlier deploys: going back to one
-/// of them must find the service under its new name.
+/// Gives a service another name and writes it into every reference, in other projects too while its own is shared.
 pub fn rename(app: &App, conn: &Connection, project: i64, id: i64, from: &str, to: &str) -> Result<(), ApiError> {
     check_service(to)?;
     conn.execute("UPDATE services SET name = ? WHERE id = ?", params![to, id]).map_err(service_taken)?;
-    let new = |env: &mut BTreeMap<String, String>| {
+    let (server, title, shared) = about(conn, project)?;
+    let (old, new) = (format!("{title}.{from}"), format!("{title}.{to}"));
+    rewrite(app, conn, server, (!shared).then_some(project), |of, service| match () {
+        _ if of == project && service == from => Some(to.into()),
+        _ if shared && service == old => Some(new.clone()),
+        _ => None,
+    })
+}
+
+/// Writes other names into the references of a server, or of one project, also into those of earlier deploys: going back
+/// to one of them must find the service under its new name. `new` gets the project of a text and a service as written there.
+fn rewrite(app: &App, conn: &Connection, server: i64, only: Option<i64>, new: impl Fn(i64, &str) -> Option<String>) -> Result<(), ApiError> {
+    let renamed = |project: i64, env: &mut BTreeMap<String, String>| {
         let mut other = false;
         for text in env.values_mut() {
-            let renamed = references::rename(text, from, to);
+            let renamed = references::rename(text, |service| new(project, service));
             other |= renamed != *text;
             *text = renamed;
         }
         other
     };
-    for (owner, refs) in owners(conn, project)? {
-        if refs.iter().any(|u| u.service == from) {
-            let mut secrets = secrets(app, conn, owner)?;
-            new(&mut secrets.env);
-            set_secrets(app, conn, owner, &secrets)?;
+    for h in holders(conn, server)? {
+        if only.is_none_or(|p| p == h.project) && h.refs.iter().any(|u| new(h.project, &u.service).is_some()) {
+            let mut secrets = secrets(app, conn, h.owner)?;
+            renamed(h.project, &mut secrets.env);
+            set_secrets(app, conn, h.owner, &secrets)?;
         }
     }
-    let deploys: Vec<i64> = conn
-        .prepare("SELECT d.id FROM deploys d JOIN services s ON s.id = d.app_id WHERE s.project_id = ? AND d.spec IS NOT NULL")?
-        .query_map([project], |r| r.get(0))?
+    let deploys: Vec<(i64, i64)> = conn
+        .prepare_cached(
+            "SELECT d.id, s.project_id FROM deploys d JOIN services s ON s.id = d.app_id JOIN projects p ON p.id = s.project_id
+             WHERE p.server_id = ?1 AND (?2 IS NULL OR p.id = ?2) AND d.spec IS NOT NULL",
+        )?
+        .query_map(params![server, only], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    for id in deploys {
+    for (id, project) in deploys {
         if let Some(mut stored) = deploy::stored(app, conn, id)? {
-            if new(&mut stored.source.env) {
+            if renamed(project, &mut stored.source.env) {
                 deploy::store(app, conn, id, &stored)?;
             }
         }
@@ -183,28 +240,82 @@ pub fn rename(app: &App, conn: &Connection, project: i64, id: i64, from: &str, t
     Ok(())
 }
 
-/// Who holds variables in a project, with the references in them.
-fn owners(conn: &Connection, project: i64) -> rusqlite::Result<Vec<(Owner, Vec<Used>)>> {
-    conn.prepare_cached("SELECT 0, refs FROM projects WHERE id = ?1 UNION ALL SELECT id, refs FROM services WHERE project_id = ?1")?
-        .query_map([project], |r| {
-            let id: i64 = r.get(0)?;
-            Ok((if id == 0 { Owner::Shared(project) } else { Owner::Service(id) }, deploy::parsed(r, 1)?))
-        })?
-        .collect()
+/// The server, the name and whether it is shared.
+fn about(conn: &Connection, project: i64) -> rusqlite::Result<(i64, String, bool)> {
+    conn.prepare_cached("SELECT server_id, name, shared FROM projects WHERE id = ?")?.query_row([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
 }
 
-/// Refuses when others in the project use the variables of this service.
-pub fn check_unused(conn: &Connection, project: i64, id: i64, name: &str) -> Result<(), ApiError> {
-    let mut users = Vec::new();
-    for (owner, refs) in owners(conn, project)? {
-        if !refs.iter().any(|u| u.service == name) {
+/// The project that a reference names, when it is one of another project.
+fn of_project(service: &str) -> Option<&str> {
+    service.split_once('.').map(|(project, _)| project)
+}
+
+/// Something that holds variables on a server: the shared variables of a project or a service, with the references in them.
+struct Holder {
+    project: i64,
+    project_name: String,
+    shared: bool,
+    owner: Owner,
+    name: String,
+    refs: Vec<Used>,
+}
+
+impl Holder {
+    /// How messages name it outside its project.
+    fn title(&self) -> String {
+        format!("{}/{}", self.project_name, self.name)
+    }
+}
+
+/// At most 50 projects with 50 services each. Reads no secret.
+fn holders(conn: &Connection, server: i64) -> rusqlite::Result<Vec<Holder>> {
+    conn.prepare_cached(
+        "SELECT p.id, p.name, p.shared, 0, 'shared', p.refs FROM projects p WHERE p.server_id = ?1
+         UNION ALL SELECT p.id, p.name, p.shared, s.id, s.name, s.refs FROM services s JOIN projects p ON p.id = s.project_id WHERE p.server_id = ?1",
+    )?
+    .query_map([server], |r| {
+        let (project, id): (i64, i64) = (r.get(0)?, r.get(3)?);
+        let owner = if id == 0 { Owner::Shared(project) } else { Owner::Service(id) };
+        Ok(Holder { project, project_name: r.get(1)?, shared: r.get(2)?, owner, name: r.get(4)?, refs: deploy::parsed(r, 5)? })
+    })?
+    .collect()
+}
+
+/// The other projects of the server that use a shared project, also through another shared one.
+pub fn users(conn: &Connection, project: i64) -> rusqlite::Result<Vec<i64>> {
+    let (server, name, shared) = about(conn, project)?;
+    if !shared {
+        return Ok(Vec::new());
+    }
+    let all = holders(conn, server)?;
+    let mut found = vec![(project, name, shared)];
+    let mut at = 0;
+    while let Some((_, name, shared)) = found.get(at).cloned() {
+        at += 1;
+        if !shared {
             continue;
         }
-        match owner {
-            Owner::Shared(_) => users.push(SHARED.to_string()),
-            Owner::Service(other) if other != id => users.push(conn.query_row("SELECT name FROM services WHERE id = ?", [other], |r| r.get(0))?),
-            Owner::Service(_) => {}
+        for h in &all {
+            if !found.iter().any(|(id, _, _)| *id == h.project) && h.refs.iter().any(|u| of_project(&u.service) == Some(&name)) {
+                found.push((h.project, h.project_name.clone(), h.shared));
+            }
         }
+    }
+    Ok(found.into_iter().skip(1).map(|(id, _, _)| id).collect())
+}
+
+/// Refuses when others use the variables of this service: in its project, and in the others while it is shared.
+pub fn check_unused(conn: &Connection, project: i64, id: i64, name: &str) -> Result<(), ApiError> {
+    let (server, title, shared) = about(conn, project)?;
+    let cross = format!("{title}.{name}");
+    let mut users = Vec::new();
+    for h in holders(conn, server)? {
+        let own = h.project == project;
+        // An app may always go when only it uses itself.
+        if matches!(h.owner, Owner::Service(other) if other == id) || !h.refs.iter().any(|u| (own && u.service == name) || (shared && u.service == cross)) {
+            continue;
+        }
+        users.push(if own { h.name } else { h.title() });
     }
     match users.is_empty() {
         true => Ok(()),
@@ -284,30 +395,68 @@ pub struct Ref {
     alone: bool,
 }
 
-/// What can be referenced in a project: the id and the variables of each service by name. Needs no key.
-pub struct Names(HashMap<String, (i64, HashSet<String>)>);
+/// What can be referenced in a project: the id and the variables of each service by name, with those of the shared projects
+/// of its server as `project.service`. Needs no key.
+pub struct Names {
+    all: HashMap<String, (i64, HashSet<String>)>,
+    linked: HashMap<i64, Linked>,
+}
+
+/// A service of a shared project, as the canvas of a project that uses it shows it.
+#[derive(Clone, Serialize)]
+pub struct Linked {
+    id: String,
+    name: String,
+    icon: String,
+    project_id: String,
+    project: String,
+}
 
 pub fn names(conn: &Connection, project: i64) -> rusqlite::Result<Names> {
-    let mut all: HashMap<String, (i64, HashSet<String>)> = conn
-        .prepare_cached("SELECT s.name, s.id, s.env_keys, a.slug, a.config FROM services s LEFT JOIN deploy_apps a ON a.id = s.id WHERE s.project_id = ?")?
-        .query_map([project], |r| {
-            let mut keys: HashSet<String> = deploy::parsed(r, 2)?;
-            if let Some(slug) = r.get::<_, Option<String>>(3)? {
-                keys.extend(deploy::parsed::<Config>(r, 4)?.offers(&slug).into_keys());
-            }
-            Ok((r.get(0)?, (r.get(1)?, keys)))
-        })?
-        .collect::<Result<_, _>>()?;
-    let shared = conn.prepare_cached("SELECT env_keys FROM projects WHERE id = ?")?.query_row([project], |r| deploy::parsed(r, 0))?;
-    all.insert(SHARED.into(), (0, shared));
-    Ok(Names(all))
+    let mut names = Names { all: HashMap::new(), linked: HashMap::new() };
+    let mut rows = conn.prepare_cached(
+        "SELECT s.name, s.id, s.env_keys, a.slug, a.config, NULL, NULL, NULL FROM services s LEFT JOIN deploy_apps a ON a.id = s.id WHERE s.project_id = ?1
+         UNION ALL
+         SELECT s.name, s.id, s.env_keys, a.slug, a.config, p.id, p.name, coalesce(e.icon, 'app')
+           FROM projects o JOIN projects p ON p.server_id = o.server_id AND p.shared JOIN services s ON s.project_id = p.id
+           LEFT JOIN deploy_apps a ON a.id = s.id LEFT JOIN externals e ON e.id = s.id WHERE o.id = ?1",
+    )?;
+    let mut rows = rows.query([project])?;
+    while let Some(r) = rows.next()? {
+        let (name, id): (String, i64) = (r.get(0)?, r.get(1)?);
+        let mut keys: HashSet<String> = deploy::parsed(r, 2)?;
+        if let Some(slug) = r.get::<_, Option<String>>(3)? {
+            keys.extend(deploy::parsed::<Config>(r, 4)?.offers(&slug).into_keys());
+        }
+        let Some(other) = r.get::<_, Option<i64>>(5)? else {
+            names.all.insert(name, (id, keys));
+            continue;
+        };
+        let title: String = r.get(6)?;
+        if other != project {
+            let linked = Linked { id: id.to_string(), name: name.clone(), icon: r.get(7)?, project_id: other.to_string(), project: title.clone() };
+            names.linked.insert(id, linked);
+        }
+        names.all.insert(format!("{title}.{name}"), (id, keys));
+    }
+    let mut shared = conn.prepare_cached("SELECT p.id, p.name, p.shared, p.env_keys FROM projects o JOIN projects p ON p.server_id = o.server_id AND (p.id = o.id OR p.shared) WHERE o.id = ?")?;
+    for row in shared.query_map([project], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, deploy::parsed::<HashSet<String>>(r, 3)?)))? {
+        let (id, title, shared, keys) = row?;
+        if shared {
+            names.all.insert(format!("{title}.{SHARED}"), (0, keys.clone()));
+        }
+        if id == project {
+            names.all.insert(SHARED.into(), (0, keys));
+        }
+    }
+    Ok(names)
 }
 
 impl Names {
     pub fn refs(&self, used: &[Used]) -> Vec<Ref> {
         used.iter()
             .map(|u| {
-                let found = self.0.get(&u.service).filter(|(_, keys)| keys.contains(&u.target));
+                let found = self.all.get(&u.service).filter(|(_, keys)| keys.contains(&u.target));
                 Ref {
                     key: u.key.clone(),
                     service: u.service.clone(),
@@ -322,8 +471,14 @@ impl Names {
 
     /// The other services that a service uses. A line stays while only the variable is missing.
     pub fn uses(&self, own: i64, used: &[Used]) -> Vec<String> {
-        let ids: BTreeSet<i64> = used.iter().filter_map(|u| self.0.get(&u.service)).map(|(id, _)| *id).filter(|id| *id != 0 && *id != own).collect();
+        let ids: BTreeSet<i64> = used.iter().filter_map(|u| self.all.get(&u.service)).map(|(id, _)| *id).filter(|id| *id != 0 && *id != own).collect();
         ids.iter().map(i64::to_string).collect()
+    }
+
+    /// The services of other projects among these ids.
+    fn linked<'a>(&self, ids: impl Iterator<Item = &'a String>) -> Vec<Linked> {
+        let ids: BTreeSet<i64> = ids.filter_map(|id| id.parse().ok()).collect();
+        ids.iter().filter_map(|id| self.linked.get(id).cloned()).collect()
     }
 }
 
@@ -335,7 +490,29 @@ pub struct Loaded {
     pub files: HashMap<i64, BTreeMap<String, String>>,
 }
 
+/// The project that uses them is known here, so what it gets of a shared project may depend on it.
 pub fn load(app: &App, conn: &Connection, project: i64) -> Result<Loaded, ApiError> {
+    let mut loaded = Loaded { scope: Scope::new(), files: HashMap::new() };
+    let mut wanted = add(app, conn, &mut loaded, project, None)?;
+    if wanted.is_empty() {
+        return Ok(loaded);
+    }
+    // Only the shared projects of the same server, and only those that are named, also by one of them.
+    let shared: HashMap<String, i64> = conn
+        .prepare_cached("SELECT p.name, p.id FROM projects o JOIN projects p ON p.server_id = o.server_id AND p.shared WHERE o.id = ?")?
+        .query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut done = HashSet::new();
+    while let Some(name) = wanted.pop() {
+        if let Some(id) = shared.get(&name).filter(|_| done.insert(name.clone())) {
+            wanted.extend(add(app, conn, &mut loaded, *id, Some(&name))?);
+        }
+    }
+    Ok(loaded)
+}
+
+/// Puts the variables of a project into a scope, those of another one as `project.service`. Returns the projects they name.
+fn add(app: &App, conn: &Connection, loaded: &mut Loaded, project: i64, other: Option<&str>) -> Result<Vec<String>, ApiError> {
     let services: Vec<(i64, String, Option<String>, Option<Config>)> = conn
         .prepare_cached("SELECT s.id, s.name, a.slug, a.config FROM services s LEFT JOIN deploy_apps a ON a.id = s.id WHERE s.project_id = ?")?
         .query_map([project], |r| {
@@ -344,15 +521,24 @@ pub fn load(app: &App, conn: &Connection, project: i64) -> Result<Loaded, ApiErr
             Ok((r.get(0)?, r.get(1)?, slug, config))
         })?
         .collect::<Result<_, _>>()?;
-    let shared = Vars { env: secrets(app, conn, Owner::Shared(project))?.env, ..Default::default() };
-    let mut loaded = Loaded { scope: Scope::from([(SHARED.into(), shared)]), files: HashMap::new() };
+    let mut named = Vec::new();
+    let mut put = |name: &str, vars: Vars| {
+        named.extend(references::used(&vars.env).iter().filter_map(|u| of_project(&u.service)).map(String::from));
+        loaded.scope.insert(other.map_or_else(|| name.into(), |other| format!("{other}.{name}")), vars);
+    };
+    put(SHARED, Vars { env: secrets(app, conn, Owner::Shared(project))?.env, ..Default::default() });
+    let mut files = Vec::new();
     for (id, name, slug, config) in services {
-        let Secrets { env, files } = secrets(app, conn, Owner::Service(id))?;
+        let secrets = secrets(app, conn, Owner::Service(id))?;
         let offers = slug.zip(config).map(|(slug, config)| config.offers(&slug)).unwrap_or_default();
-        loaded.scope.insert(name, Vars { env, offers });
-        loaded.files.insert(id, files);
+        put(&name, Vars { env: secrets.env, offers });
+        files.push((id, secrets.files));
     }
-    Ok(loaded)
+    // Files hold no references, so only those of the project itself are needed.
+    if other.is_none() {
+        loaded.files.extend(files);
+    }
+    Ok(named)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -431,9 +617,17 @@ fn shown(value: &Value) -> Option<String> {
     }
 }
 
-/// Works out again what waits in a project, and returns the apps for which that is different now.
+/// Works out again what waits in a project and in those that use it, and returns the apps for which that is different now.
 /// Call it in the transaction of every change that can have an effect on a deploy.
 pub fn refresh(app: &App, conn: &Connection, project: i64) -> Result<Vec<i64>, ApiError> {
+    let mut different = refresh_project(app, conn, project)?;
+    for other in users(conn, project)? {
+        different.extend(refresh_project(app, conn, other)?);
+    }
+    Ok(different)
+}
+
+fn refresh_project(app: &App, conn: &Connection, project: i64) -> Result<Vec<i64>, ApiError> {
     let rows = deploy::of_project(conn, project)?;
     if rows.is_empty() {
         return Ok(Vec::new());
@@ -691,6 +885,7 @@ pub struct Summary {
     id: String,
     server_id: String,
     name: String,
+    is_shared: bool,
     services: Vec<Tile>,
     pending: usize,
     last_deploy: Option<i64>,
@@ -715,7 +910,8 @@ pub fn summaries(app: &App, user: User) -> Result<Vec<Summary>, ApiError> {
         let last_deploy = conn
             .prepare_cached("SELECT max(d.created_at) FROM deploys d JOIN services s ON s.id = d.app_id WHERE s.project_id = ?")?
             .query_row([project.id], |r| r.get(0))?;
-        all.push(Summary { id: project.id.to_string(), server_id: project.server_id.to_string(), name: project.name, services, pending, last_deploy });
+        let (id, server_id) = (project.id.to_string(), project.server_id.to_string());
+        all.push(Summary { id, server_id, name: project.name, is_shared: project.shared, services, pending, last_deploy });
     }
     Ok(all)
 }
@@ -725,9 +921,13 @@ pub struct View {
     id: String,
     server_id: String,
     name: String,
+    /// Whether the other projects of the server may use its services. `shared` holds its shared variables.
+    is_shared: bool,
     shared: Option<Shared>,
     apps: Vec<DeployApp>,
     externals: Vec<External>,
+    /// The services of shared projects that it uses. Names no variable, so a viewer may see it.
+    linked: Vec<Linked>,
 }
 
 #[derive(Serialize)]
@@ -743,12 +943,16 @@ pub fn read(app: &App, user: User, id: &str) -> Result<View, ApiError> {
 
 fn view(conn: &Connection, now: i64, project: Project, admin: bool) -> Result<View, ApiError> {
     let names = names(conn, project.id)?;
+    let apps: Vec<DeployApp> = deploy::of_project(conn, project.id)?.into_iter().map(|row| deploy::view(conn, row, admin, &names)).collect::<Result<_, _>>()?;
+    let externals: Vec<External> = externals(conn, now, project.id)?.into_iter().map(|e| e.view(&names, admin)).collect();
     Ok(View {
         id: project.id.to_string(),
         server_id: project.server_id.to_string(),
         name: project.name,
+        is_shared: project.shared,
         shared: admin.then(|| Shared { refs: names.refs(&project.refs), keys: project.env_keys }),
-        apps: deploy::of_project(conn, project.id)?.into_iter().map(|row| deploy::view(conn, row, admin, &names)).collect::<Result<_, _>>()?,
-        externals: externals(conn, now, project.id)?.into_iter().map(|e| e.view(&names, admin)).collect(),
+        linked: names.linked(apps.iter().flat_map(|a| &a.uses).chain(externals.iter().flat_map(|e| &e.uses))),
+        apps,
+        externals,
     })
 }

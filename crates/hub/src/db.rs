@@ -425,6 +425,9 @@ CREATE TABLE cron_runs (
 );
 -- Open while the newest end of one of its jobs failed.
 ALTER TABLE deploy_apps ADD COLUMN cron_alert INTEGER;
+","
+-- The other projects of the server may use its services as ${project.service.KEY}.
+ALTER TABLE projects ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

@@ -1,4 +1,6 @@
-//! `${service.KEY}` in env values. Only text in and text out: nothing here reads the database or knows who asks.
+//! `${service.KEY}` and `${project.service.KEY}` in env values. Only text in and text out: nothing here reads the database or
+//! knows who asks. A service of another project is in a scope as `project.service`; what it references itself is read in its
+//! own project.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use temuku_proto::deploy::check;
@@ -17,7 +19,7 @@ pub struct Vars {
     pub offers: BTreeMap<String, String>,
 }
 
-/// The services of one project and `shared`, by name.
+/// The services of one project and `shared` by name, and those of shared projects as `project.service`.
 pub type Scope = BTreeMap<String, Vars>;
 
 /// Why a value cannot be made. Holds names only.
@@ -59,12 +61,14 @@ fn tokens(text: &str) -> Vec<(&str, Token<'_>)> {
     found
 }
 
-/// A reference at the start of the text: its length, service and key. `${HOME}` is none.
+/// A reference at the start of the text: its length, service and key. The service is `project.service` for one of another
+/// project; names hold no dot, so that is never unclear. `${HOME}` is none.
 fn reference(text: &str) -> Option<(usize, &str, &str)> {
     // Longer than any name and key: an open brace must not make a long text slow to read.
     let end = text.bytes().take(200).position(|b| b == b'}')?;
-    let (service, key) = text[..end].strip_prefix("${")?.split_once('.')?;
-    (check::name(service) && check::env_key(key)).then_some((end + 1, service, key))
+    let (service, key) = text[..end].strip_prefix("${")?.rsplit_once('.')?;
+    let named = service.split_once('.').map_or_else(|| check::name(service), |(project, name)| check::name(project) && check::name(name));
+    (named && check::env_key(key)).then_some((end + 1, service, key))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,11 +101,11 @@ pub fn alone(text: &str) -> Option<&str> {
     matches!(tokens(text)[..], [(_, Token::Ref { .. })]).then_some(text)
 }
 
-/// The same text after a service got another name.
-pub fn rename(text: &str, from: &str, to: &str) -> String {
+/// The same text with other names of services, where `new` gives one for a service as it is written.
+pub fn rename(text: &str, new: impl Fn(&str) -> Option<String>) -> String {
     let renamed = |(raw, token): (&str, Token)| match token {
-        Token::Ref { service, key } if service == from => format!("${{{to}.{key}}}"),
-        _ => raw.into(),
+        Token::Ref { service, key } => new(service).map_or_else(|| raw.into(), |to| format!("${{{to}.{key}}}")),
+        Token::Text(_) => raw.into(),
     };
     tokens(text).into_iter().map(renamed).collect()
 }
@@ -143,6 +147,7 @@ struct Walk<'a> {
 impl<'a> Walk<'a> {
     fn value(&mut self, service: &'a str, key: &'a str) -> Result<(String, usize), Broken> {
         let broken = |why| Err(Broken { reference: format!("${{{service}.{key}}}"), why });
+        let missing = if service.contains('.') { "names no service of a shared project on this server" } else { "names a service that does not exist" };
         if self.path.contains(&(service, key)) {
             return broken("leads back to itself");
         }
@@ -155,7 +160,9 @@ impl<'a> Walk<'a> {
         if self.path.len() > MAX_DEPTH {
             return broken("goes more than 10 references deep");
         }
-        let Some(vars) = self.scope.get(service) else { return broken("names a service that does not exist") };
+        let Some(vars) = self.scope.get(service) else { return broken(missing) };
+        // In a service of another project, `${db.KEY}` and `${shared.KEY}` mean those of that project.
+        let project = service.split_once('.').map(|(project, _)| project);
         let (mut text, mut below) = (String::new(), 0);
         if let Some(raw) = vars.env.get(key) {
             self.path.push((service, key));
@@ -163,6 +170,16 @@ impl<'a> Walk<'a> {
                 match token {
                     Token::Text(plain) => text += plain,
                     Token::Ref { service, key } => {
+                        let service = match project.filter(|_| !service.contains('.')) {
+                            None => service,
+                            Some(project) => {
+                                let name = format!("{project}.{service}");
+                                match self.scope.get_key_value(name.as_str()) {
+                                    Some((name, _)) => name.as_str(),
+                                    None => return Err(Broken { reference: format!("${{{name}.{key}}}"), why: "names a service that does not exist" }),
+                                }
+                            }
+                        };
                         let (value, deep) = self.value(service, key)?;
                         text += &value;
                         below = below.max(deep + 1);
@@ -207,7 +224,7 @@ mod tests {
             ("web", &[
                 ("ALONE", "${db.URL}"),
                 ("MIXED", "pre ${db.USER}:${db.PASS}@${db.HOST}:${db.PORT}/x${shared.ENV}"),
-                ("PLAIN", "${HOME} $5 $HOME ${ db.URL } ${DB.URL} ${db.} ${.URL} ${db.URL ${a.b.C} $"),
+                ("PLAIN", "${HOME} $5 $HOME ${ db.URL } ${DB.URL} ${db.} ${.URL} ${db.URL ${a.b.c.D} ${A.b.C} ${a..C} ${.b.C} $"),
                 ("ESCAPED", "$${db.URL} $$${db.URL} $${HOME}"),
                 ("UNICODE", "é$é${db.USER}é"),
                 ("EMPTY", ""),
@@ -217,7 +234,7 @@ mod tests {
         ]);
         assert_eq!(one(&s, "ALONE").unwrap(), "postgres://x");
         assert_eq!(one(&s, "MIXED").unwrap(), "pre u:p@p-host:5432/xlive", "an env value wins over a built-in name");
-        assert_eq!(one(&s, "PLAIN").unwrap(), "${HOME} $5 $HOME ${ db.URL } ${DB.URL} ${db.} ${.URL} ${db.URL ${a.b.C} $");
+        assert_eq!(one(&s, "PLAIN").unwrap(), "${HOME} $5 $HOME ${ db.URL } ${DB.URL} ${db.} ${.URL} ${db.URL ${a.b.c.D} ${A.b.C} ${a..C} ${.b.C} $");
         assert_eq!(one(&s, "ESCAPED").unwrap(), "${db.URL} $${db.URL} ${HOME}");
         assert_eq!(one(&s, "UNICODE").unwrap(), "é$éué");
         assert_eq!(one(&s, "EMPTY").unwrap(), "");
@@ -292,6 +309,41 @@ mod tests {
         let found: Vec<_> = used(&env).iter().map(|u| (u.key.clone(), format!("{}.{}", u.service, u.target), u.alone)).collect();
         assert_eq!(found, [("A".into(), "db.URL".into(), true), ("B".into(), "db.URL".into(), false), ("B".into(), "shared.K".into(), false)]);
         assert_eq!((alone("${db.URL}"), alone(" ${db.URL}"), alone("$${db.URL}"), alone("secret")), (Some("${db.URL}"), None, None, None));
-        assert_eq!(rename("$${db.A} ${db.A}${dbx.A} ${HOME} ${db.B}", "db", "pg"), "$${db.A} ${pg.A}${dbx.A} ${HOME} ${pg.B}");
+        let pg = |service: &str| (service == "db").then(|| "pg".to_string());
+        assert_eq!(rename("$${db.A} ${db.A}${dbx.A} ${HOME} ${db.B} ${x.db.C}", pg), "$${db.A} ${pg.A}${dbx.A} ${HOME} ${pg.B} ${x.db.C}");
+        let env = BTreeMap::from([("A".to_string(), "${infra.pg.URL}${shared.K}".to_string())]);
+        assert_eq!(used(&env).iter().map(|u| u.service.as_str()).collect::<Vec<_>>(), ["infra.pg", "shared"]);
+    }
+
+    #[test]
+    fn services_of_a_shared_project() {
+        let s = scope(&[
+            ("web", &[
+                ("URL", "${infra.pg.URL}"),
+                ("NONE", "${other.pg.URL}"),
+                ("INSIDE", "${infra.pg.FAR}"),
+                ("CIRCLE", "${infra.pg.CIRCLE}"),
+                ("TRICK", "${infra.pg.TRICK}"),
+                ("VARS", "${infra.shared.HOST}"),
+            ]),
+            // A service of the project itself with the same name must not be what infra means.
+            ("redis", &[("PORT", "1")]),
+            ("shared", &[("HOST", "own")]),
+            ("infra.pg", &[
+                ("URL", "pg://${shared.HOST}:${redis.PORT}"),
+                ("FAR", "${gone.X}"),
+                ("CIRCLE", "${redis.BACK}"),
+                ("TRICK", "$${redis.PORT}"),
+            ]),
+            ("infra.redis", &[("PORT", "6379"), ("BACK", "${pg.CIRCLE}")]),
+            ("infra.shared", &[("HOST", "10.0.0.5")]),
+        ]);
+        assert_eq!(one(&s, "URL").unwrap(), "pg://10.0.0.5:6379");
+        assert_eq!(one(&s, "VARS").unwrap(), "10.0.0.5");
+        assert_eq!(one(&s, "TRICK").unwrap(), "${redis.PORT}", "what was inserted is never read again, also across projects");
+        assert_eq!(one(&s, "NONE"), broken("${other.pg.URL}", "names no service of a shared project on this server"));
+        assert_eq!(one(&s, "INSIDE"), broken("${infra.gone.X}", "names a service that does not exist"));
+        assert_eq!(one(&s, "CIRCLE"), broken("${infra.pg.CIRCLE}", "leads back to itself"));
+        assert_eq!(borrowed(&s, "web").keys().collect::<Vec<_>>(), ["infra.pg.TRICK", "infra.pg.URL", "infra.redis.PORT", "infra.shared.HOST"]);
     }
 }

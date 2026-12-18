@@ -1,6 +1,6 @@
 import type { IconName } from './components/atoms/icon.svelte'
 import { APP_STATUS, isBusy } from './deploy'
-import type { AppConfig, Change, DeployApp, External, ExternalIcon, Project, ProjectSummary, Ref, ServerSummary } from './types'
+import type { AppConfig, Change, DeployApp, External, ExternalIcon, Linked, Project, ProjectSummary, Ref, ServerSummary } from './types'
 
 export const EXTERNALS: Record<ExternalIcon, { label: string; icon: IconName; address?: { key: string; example: string } }> = {
   postgres: { label: 'PostgreSQL', icon: 'volume', address: { key: 'DATABASE_URL', example: 'postgres://shop:password@postgres-1:5432/shop' } },
@@ -30,6 +30,8 @@ export const services = (p: Project): Service[] => [
   })),
 ]
 
+export const linkedIcon = (l: Linked): IconName => (l.icon === 'app' ? 'coolify' : EXTERNALS[l.icon].icon)
+
 export type Look = [text: string, tone: '' | 'ok' | 'warn' | 'bad']
 export const EXTERNAL_STATUS: Record<External['status'], Look> = { running: ['Online', 'ok'], down: ['Down', 'bad'], unknown: ['State unknown', ''] }
 
@@ -47,8 +49,8 @@ export function activity(app: DeployApp): string {
   return { deploy: 'Deploying', rollback: 'Rolling back', restart: 'Restarting', stop: 'Stopping', start: 'Starting', remove: 'Removing' }[app.latest!.kind]
 }
 
-const REFERENCE = /(\$?)\$\{([a-z0-9][a-z0-9-]*)\.([A-Za-z_][A-Za-z0-9_]*)\}/g
-/** The references inside a text. `$${` is a plain `${`. */
+const REFERENCE = /(\$?)\$\{((?:[a-z0-9][a-z0-9-]*\.)?[a-z0-9][a-z0-9-]*)\.([A-Za-z_][A-Za-z0-9_]*)\}/g
+/** The references inside a text. `$${` is a plain `${`. The service of a shared project is `project.service`. */
 export const refsIn = (text: string) => [...text.matchAll(REFERENCE)].filter((m) => !m[1]).map((m) => ({ service: m[2]!, target: m[3]! }))
 
 export type Offer = { service: string; key: string; icon: IconName; text: string }
