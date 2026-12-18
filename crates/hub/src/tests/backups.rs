@@ -192,11 +192,47 @@ async fn with_postgres(hub: &Hub, version: &str) -> (String, String, Option<Agen
 
 /// Answers the next backup question of the hub with these errors per database, and returns the question.
 async fn back_up(ws: &mut Option<Agent>, errors: &[Option<&str>]) -> Value {
+    back_up_with(ws, errors, &[]).await
+}
+
+/// As the deployer answers: an upload that worked with the id that GitHub gave it and its SHA-256, and the other
+/// databases that Postgres has.
+async fn back_up_with(ws: &mut Option<Agent>, errors: &[Option<&str>], others: &[&str]) -> Value {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(500);
     let asked = super::deploy::hear_aside(ws).await;
     assert_eq!(asked["type"], "backup", "{asked}");
-    let dumps: Vec<Value> = asked["backup"]["dumps"].as_array().unwrap().iter().zip(errors).map(|(d, e)| json!({ "database": d["database"], "bytes": 1000, "error": e })).collect();
-    super::deploy::say(ws.as_mut().unwrap(), json!({ "type": "backup", "ask": asked["ask"], "dumps": dumps }));
+    let dumps: Vec<Value> = asked["backup"]["dumps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(errors)
+        .map(|(d, e)| {
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match e {
+                None => json!({ "database": d["database"], "bytes": 1000, "asset_id": id, "sha256": format!("{id:064}") }),
+                Some(e) => json!({ "database": d["database"], "bytes": 1000, "error": e }),
+            }
+        })
+        .collect();
+    super::deploy::say(ws.as_mut().unwrap(), json!({ "type": "backup", "ask": asked["ask"], "dumps": dumps, "others": others }));
     asked
+}
+
+/// The first 8 characters of the hub's public key after `age1`, in the tag of each backup.
+async fn key8(hub: &Hub) -> String {
+    hub.json("GET", "/api/settings/backups", Value::Null).await["public_key"].as_str().unwrap()[4..12].to_owned()
+}
+
+/// The databases of a run without what changes from run to run: the id on GitHub and the SHA-256.
+fn plain(databases: &Value) -> Value {
+    let mut v = databases.clone();
+    for d in v.as_array_mut().unwrap() {
+        let d = d.as_object_mut().unwrap();
+        if d.contains_key("asset_id") {
+            assert_eq!(d.remove("sha256").unwrap(), json!(format!("{:064}", d.remove("asset_id").unwrap().as_u64().unwrap())));
+        }
+    }
+    v
 }
 
 async fn view(hub: &Hub, db: &str) -> Value {
@@ -231,8 +267,10 @@ async fn backs_up_daily_alerts_and_deletes_only_its_own_old_days() {
     let made = "INSERT INTO tenants (app_id, project_id, name, done) VALUES (?, NULL, ?, ?)";
     hub.app.conn().execute(made, params![db, "shop", 1]).unwrap();
     hub.app.conn().execute(made, params![db, "later", 0]).unwrap();
-    // Fifteen old days of this service, and tags that are not, or not of it.
-    let prefix = format!("backup/p-db-{db}/");
+    // Fifteen old days of this service, the newest 13 with a backup that worked as the hub noted it, and tags that are
+    // not, or not of it: of another hub on the same repository (another key), or from before the key was in the tag.
+    let key8 = key8(&hub).await;
+    let prefix = format!("backup/{key8}/p-db-{db}/");
     {
         let mut g = gh.lock().unwrap();
         for day in 1..=15 {
@@ -240,9 +278,14 @@ async fn backs_up_daily_alerts_and_deletes_only_its_own_old_days() {
             let tag = format!("{prefix}2026-11-{day:02}");
             let id = g.next;
             g.releases.push((id, tag.clone(), vec![]));
-            g.tags.push(tag);
+            g.tags.push(tag.clone());
+            if day >= 3 {
+                let at = DAY_ONE - (49 - day) * 86_400;
+                hub.app.conn().execute("INSERT INTO backups (app_id, started, ended, outcome, tag) VALUES (?, ?, ?, 'ok', ?)", params![db, at, at, tag]).unwrap();
+            }
         }
-        for other in [format!("{prefix}latest"), format!("{prefix}2026-01-01/x"), format!("backup/p-db-{db}0/2026-01-01"), "backup/p-db/2026-01-01".into(), "v1.0".into()] {
+        let others = [format!("{prefix}latest"), format!("{prefix}2026-01-01/x"), format!("backup/{key8}/p-db-{db}0/2026-01-01"), format!("backup/{key8}/p-db/2026-01-01")];
+        for other in others.into_iter().chain([format!("backup/abcdefgh/p-db-{db}/2026-11-01"), format!("backup/p-db-{db}/2026-11-01"), "v1.0".into()]) {
             g.tags.push(other);
         }
     }
@@ -250,14 +293,16 @@ async fn backs_up_daily_alerts_and_deletes_only_its_own_old_days() {
 
     hub.clock(DAY_ONE - 60);
     let before = view(&hub, &db).await;
-    assert_eq!((&before["available"], &before["on"], &before["keep"], &before["next"], &before["runs"]), (&json!(true), &json!(true), &json!(14), &json!(DAY_ONE), &json!([])));
+    let today = |v: &Value| v["runs"].as_array().unwrap().iter().filter(|r| r["started"].as_i64().unwrap() >= DAY_ONE).count();
+    assert_eq!((&before["available"], &before["on"], &before["keep"], &before["next"], today(&before)), (&json!(true), &json!(true), &json!(14), &json!(DAY_ONE), 0));
     crate::backup_runs::tick(&hub.app).await.unwrap();
-    assert_eq!(view(&hub, &db).await["runs"], json!([]), "nothing before 03:00 UTC");
+    assert_eq!(today(&view(&hub, &db).await), 0, "nothing before 03:00 UTC");
 
-    // Day one: every database that Postgres has, each with its name, to the release of the day.
+    // Day one: every database that Temuku made, each with its name, to the release of the day. Postgres also has one
+    // that Temuku did not make, which the run names without failing, and the temporary one of a test, which it does not.
     hub.clock(DAY_ONE + 30);
     crate::backup_runs::tick(&hub.app).await.unwrap();
-    let asked = back_up(&mut ws, &[None, None]).await;
+    let asked = back_up_with(&mut ws, &[None, None], &["later", "stray", "temuku_restore_test"]).await;
     let tag = format!("{prefix}2026-12-19");
     let release = gh.lock().unwrap().releases.iter().find(|r| r.1 == tag).unwrap().0;
     assert_eq!(asked["app"], "p-db");
@@ -265,18 +310,23 @@ async fn backs_up_daily_alerts_and_deletes_only_its_own_old_days() {
         "dumps": [{ "database": "postgres", "asset": "postgres.dump.age" }, { "database": "shop", "asset": "shop.dump.age" }] }));
     let run = ended(&hub, &db).await;
     assert_eq!((&run["outcome"], &run["tag"], &run["message"], &run["by"]), (&json!("ok"), &json!(tag), &json!(""), &Value::Null));
-    assert_eq!(run["databases"], json!([{ "database": "postgres", "asset": "postgres.dump.age", "bytes": 1000 }, { "database": "shop", "asset": "shop.dump.age", "bytes": 1000 }]));
+    assert_eq!(plain(&run["databases"]), json!([
+        { "database": "postgres", "asset": "postgres.dump.age", "bytes": 1000 },
+        { "database": "shop", "asset": "shop.dump.age", "bytes": 1000 },
+        { "database": "stray", "bytes": 0, "note": "Not backed up: Temuku did not make this database." },
+    ]));
     {
-        // Fourteen days stay: today and the newest thirteen. The two oldest went with their releases, nothing else did.
+        // Fourteen days that worked stay: today and the newest thirteen. The two oldest went with their releases, nothing
+        // else did, not even the same service of another key.
         let g = gh.lock().unwrap();
         let dates: Vec<&str> = g.tags.iter().filter_map(|t| t.strip_prefix(&prefix)).filter(|d| d.len() == 10).collect();
         assert_eq!((dates.len(), dates.contains(&"2026-11-01"), dates.contains(&"2026-11-02"), dates.contains(&"2026-11-03")), (14, false, false, true));
-        assert_eq!(others(&g), 5);
+        assert_eq!(others(&g), 7);
         assert!(!g.releases.iter().any(|r| r.1.ends_with("2026-11-01") || r.1.ends_with("2026-11-02")));
         assert!(g.calls.iter().all(|(_, token)| token == TOKEN));
     }
     crate::backup_runs::tick(&hub.app).await.unwrap();
-    assert_eq!(view(&hub, &db).await["runs"].as_array().unwrap().len(), 1, "once a day");
+    assert_eq!(today(&view(&hub, &db).await), 1, "once a day");
     // An agent reads them, without a secret.
     let (_, bot) = connection(&hub, "bot", &["read"], Value::Null).await;
     let shown = tool(&hub, &bot, "get_backups", json!({ "app": db })).await;
@@ -419,9 +469,11 @@ async fn daily(hub: &Hub, gh: &Arc<std::sync::Mutex<Gh>>, ws: &mut Option<Agent>
     asked
 }
 
-/// The id of the newest file of that name on GitHub.
-fn asset_id(gh: &Arc<std::sync::Mutex<Gh>>, name: &str) -> u64 {
-    gh.lock().unwrap().releases.iter().flat_map(|r| r.2.iter()).filter(|a| a.1 == name).map(|a| a.0).max().unwrap()
+/// The id on GitHub and the SHA-256 of the file of `database` in the newest backup of the view.
+fn uploaded(view: &Value, database: &str) -> (Value, Value) {
+    let run = view["runs"].as_array().unwrap().iter().find(|r| r["kind"] == "backup").unwrap();
+    let d = run["databases"].as_array().unwrap().iter().find(|d| d["database"] == database).unwrap();
+    (d["asset_id"].clone(), d["sha256"].clone())
 }
 
 /// Answers the next restore question of the hub with these tables or this error, and returns the question.
@@ -447,6 +499,9 @@ async fn restores_into_a_new_database_that_its_project_can_use() {
     let asked = daily(&hub, &gh, &mut ws, &db, DAY_ONE + 30).await;
     assert_eq!(asked["backup"]["dumps"], json!([{ "database": "postgres", "asset": "postgres.dump.age" }, { "database": "shop", "asset": "shop.dump.age" }]));
     let before = view(&hub, &db).await;
+    // The run keeps the hashed mark of shop's role, never the mark.
+    assert_eq!(before["runs"][0]["databases"][1]["mark"], json!(format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(mark.as_bytes()))));
+    assert!(!before.to_string().contains(&mark));
     let run = before["runs"][0]["id"].as_str().unwrap().to_owned();
     assert_eq!(before["targets"], json!({ "postgres": "postgres_restored_20261219", "shop": "shop_restored_20261219" }));
     assert_eq!((&before["restored"], &before["test"]), (&json!([]), &Value::Null));
@@ -455,13 +510,16 @@ async fn restores_into_a_new_database_that_its_project_can_use() {
     let restore = |database: &str| hub.call("POST", &path, json!({ "run": run, "database": database }));
 
     // The file of shop goes into a new database of its role, with the private key for that one job.
+    let calls = gh.lock().unwrap().calls.len();
     hub.clock(DAY_ONE + 600);
     let (res, asked) = tokio::join!(restore("shop"), restored(&mut ws, Ok(2)));
     assert_eq!(res.status(), 202);
     let identity = asked["restore"]["identity"].as_str().unwrap().to_owned();
     assert_eq!(json!(identity.parse::<temuku_age::Identity>().unwrap().recipient().to_string()), public);
-    let shop_file = asset_id(&gh, "shop.dump.age");
-    assert_eq!(asked["restore"], json!({ "repository": "acme/backups", "asset": shop_file, "token": TOKEN, "identity": identity, "owner": "shop", "mark": mark, "database": "shop_restored_20261219" }));
+    // The file by the id that GitHub gave it at the upload, with the SHA-256 that the deployer checks before pg_restore.
+    let (shop_file, sha256) = uploaded(&before, "shop");
+    assert_eq!(asked["restore"], json!({ "repository": "acme/backups", "asset": shop_file, "token": TOKEN, "identity": identity, "owner": "shop", "mark": mark, "database": "shop_restored_20261219", "sha256": sha256 }));
+    assert_eq!(gh.lock().unwrap().calls.len(), calls, "the hub asks GitHub nothing for a restore");
     let done = ended(&hub, &db).await;
     assert_eq!((&done["kind"], &done["outcome"], &done["by"]), (&json!("restore"), &json!("ok"), &json!("admin")));
     assert_eq!(done["databases"], json!([{ "database": "shop", "asset": "shop.dump.age", "bytes": 0, "tables": 2, "restored": "shop_restored_20261219" }]));
@@ -527,7 +585,7 @@ async fn restores_into_a_new_database_that_its_project_can_use() {
     // Neither the private key nor the token is ever shown, kept or told.
     let stored: String = hub.app.conn().query_row("SELECT group_concat(databases || message || tag, '') FROM backups", [], |r| r.get(0)).unwrap();
     let activity = hub.json("GET", &format!("/api/servers/{server}/deploy/activity"), Value::Null).await.to_string();
-    assert!(activity.contains("restore of shop from backup/infra-db-") && activity.contains("into shop_restored_20261219 asked") && activity.contains("the restored database shop_restored_20261219 is used from now on"), "{activity}");
+    assert!(activity.contains(&format!("restore of shop from backup/{}/infra-db-", key8(&hub).await)) && activity.contains("into shop_restored_20261219 asked") && activity.contains("the restored database shop_restored_20261219 is used from now on"), "{activity}");
     let secret = &identity["AGE-SECRET-KEY-1".len()..];
     for text in [view(&hub, &db).await.to_string(), hub.log().await.iter().map(Value::to_string).collect(), hub.messages().concat(), stored, activity] {
         assert!(!text.contains("github_pat") && !text.contains("AGE-SECRET-KEY") && !text.contains(secret), "{text}");
@@ -555,7 +613,8 @@ async fn tests_the_newest_backup_on_sundays_and_alerts_until_one_works() {
     daily(&hub, &gh, &mut ws, &db, DAY_ONE + 86_400 + 30).await;
     tick(DAY_ONE + 86_400 + 90).await.unwrap();
     let first = restored(&mut ws, Ok(3)).await;
-    assert_eq!((&first["restore"]["owner"], first["restore"].get("database"), &first["restore"]["asset"]), (&json!("postgres"), None, &json!(asset_id(&gh, "postgres.dump.age"))));
+    let (file, sha256) = uploaded(&view(&hub, &db).await, "postgres");
+    assert_eq!((&first["restore"]["owner"], first["restore"].get("database"), &first["restore"]["asset"], &first["restore"]["sha256"]), (&json!("postgres"), None, &file, &sha256));
     let second = restored(&mut ws, Err("The backup file does not open with the backup key: the age file was changed.")).await;
     assert_eq!((&second["restore"]["owner"], &second["restore"]["mark"], second["restore"].get("database")), (&json!("shop"), &json!(mark), None));
     let test = ended(&hub, &db).await;
@@ -584,4 +643,127 @@ async fn tests_the_newest_backup_on_sundays_and_alerts_until_one_works() {
     let test = ended(&hub, &db).await;
     assert_eq!((&test["kind"], &test["outcome"], &test["databases"][1]["tables"]), (&json!("test"), &json!("ok"), &json!(0)));
     assert!(open_backup_alerts(&hub).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_days_never_push_out_the_good_ones() {
+    let mut hub = hub().await;
+    let gh = Arc::new(std::sync::Mutex::new(Gh::default()));
+    Arc::get_mut(&mut hub.app).unwrap().github = fake_github(gh.clone());
+    let (db, _, mut ws) = with_postgres(&hub, "0.6.0").await;
+    let prefix = format!("backup/{}/p-db-{db}/", key8(&hub).await);
+    // Fourteen days that worked, then thirteen that failed: each has its release, which is made before the upload.
+    for day in 1..=27 {
+        let tag = format!("{prefix}2026-11-{day:02}");
+        let mut g = gh.lock().unwrap();
+        g.next += 1;
+        let id = g.next;
+        g.releases.push((id, tag.clone(), vec![]));
+        g.tags.push(tag.clone());
+        let at = DAY_ONE - (49 - day) * 86_400;
+        let outcome = if day <= 14 { "ok" } else { "failed" };
+        hub.app.conn().execute("INSERT INTO backups (app_id, started, ended, outcome, tag) VALUES (?, ?, ?, ?, ?)", params![db, at, at, outcome, tag]).unwrap();
+    }
+    hub.clock(DAY_ONE - 60);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    hub.clock(DAY_ONE + 30);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    back_up(&mut ws, &[None]).await;
+    assert_eq!(ended(&hub, &db).await["outcome"], "ok");
+    // With today, 15 days worked: only the oldest of them goes. The failed days stay until 14 newer days worked.
+    let g = gh.lock().unwrap();
+    let dates: Vec<&str> = g.tags.iter().filter_map(|t| t.strip_prefix(&prefix)).collect();
+    assert_eq!((dates.len(), dates.contains(&"2026-11-01"), dates.contains(&"2026-11-02"), dates.contains(&"2026-11-27")), (27, false, true, true));
+}
+
+/// Sets `key` of `database` in the newest backup run, or removes it with Null.
+fn change_run(hub: &Hub, db: &str, database: &str, key: &str, value: Value) {
+    let conn = hub.app.conn();
+    let (id, text): (i64, String) = conn.query_row("SELECT id, databases FROM backups WHERE app_id = ? AND kind = 'backup' ORDER BY started DESC LIMIT 1", [db], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let mut databases: Value = serde_json::from_str(&text).unwrap();
+    let d = databases.as_array_mut().unwrap().iter_mut().find(|d| d["database"] == database).unwrap().as_object_mut().unwrap();
+    match value {
+        Value::Null => drop(d.remove(key)),
+        value => drop(d.insert(key.into(), value)),
+    }
+    conn.execute("UPDATE backups SET databases = ? WHERE id = ?", params![databases.to_string(), id]).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_without_its_checksum_or_for_another_role_is_never_restored() {
+    let mut hub = hub().await;
+    let gh = Arc::new(std::sync::Mutex::new(Gh::default()));
+    Arc::get_mut(&mut hub.app).unwrap().github = fake_github(gh.clone());
+    let Shop { db, mut ws, .. } = shop(&hub).await;
+    let path = format!("/api/deploy/apps/{db}/backups/restore");
+    let newest = |v: &Value| v["runs"].as_array().unwrap().iter().find(|r| r["kind"] == "backup").unwrap()["id"].clone();
+
+    // A role named shop that is not the one the backup was made with, like that of a later project of the same name, never
+    // gets the copy: the restore is refused, and the weekly test leaves that database out with a note, without an alert.
+    daily(&hub, &gh, &mut ws, &db, DAY_ONE + 30).await;
+    change_run(&hub, &db, "shop", "mark", json!("0".repeat(64)));
+    let run = newest(&view(&hub, &db).await);
+    assert_eq!(code(hub.call("POST", &path, json!({ "run": run, "database": "shop" })).await).await, "role_gone");
+    daily(&hub, &gh, &mut ws, &db, DAY_ONE + 86_400 + 30).await;
+    change_run(&hub, &db, "shop", "mark", Value::Null);
+    hub.clock(DAY_ONE + 86_400 + 90);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    assert_eq!(restored(&mut ws, Ok(3)).await["restore"]["owner"], "postgres");
+    let test = ended(&hub, &db).await;
+    assert_eq!((&test["kind"], &test["outcome"]), (&json!("test"), &json!("ok")));
+    assert_eq!(test["databases"][1], json!({ "database": "shop", "asset": "shop.dump.age", "bytes": 0, "note": "Not tested: the role shop that owned it was dropped, or its name now belongs to another project." }));
+    assert!(open_backup_alerts(&hub).is_empty());
+
+    // A file whose SHA-256 the hub does not have cannot be told from one put in its place: no restore, and the weekly test
+    // fails with the alert.
+    daily(&hub, &gh, &mut ws, &db, DAY_ONE + 8 * 86_400 + 30).await;
+    change_run(&hub, &db, "postgres", "sha256", Value::Null);
+    let run = newest(&view(&hub, &db).await);
+    assert_eq!(code(hub.call("POST", &path, json!({ "run": run, "database": "postgres" })).await).await, "no_checksum");
+    hub.clock(DAY_ONE + 8 * 86_400 + 90);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    let test = ended(&hub, &db).await;
+    assert_eq!((&test["kind"], &test["outcome"]), (&json!("test"), &json!("failed")));
+    assert!(test["message"].as_str().unwrap().starts_with("This backup holds no checksum of its files"), "{test}");
+    assert_eq!(open_backup_alerts(&hub).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_nobody_saw_end_leaves_its_database_over() {
+    use super::projects::psql;
+    let mut hub = hub().await;
+    let gh = Arc::new(std::sync::Mutex::new(Gh::default()));
+    Arc::get_mut(&mut hub.app).unwrap().github = fake_github(gh.clone());
+    let Shop { db, mut ws, .. } = shop(&hub).await;
+    daily(&hub, &gh, &mut ws, &db, DAY_ONE + 30).await;
+    let run = view(&hub, &db).await["runs"][0]["id"].clone();
+    let path = format!("/api/deploy/apps/{db}/backups/restore");
+    let copy = |hub: &Hub| {
+        let tenants = hub.app.conn().prepare("SELECT id, project_id IS NULL, done >= version FROM tenants WHERE name = 'shop_restored_20261219'").unwrap().query_row([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?))).ok();
+        tenants
+    };
+
+    // The hub restarts while the deployer restores: the run failed, and the new database stays as left over, not ready.
+    let (res, _) = tokio::join!(hub.call("POST", &path, json!({ "run": run, "database": "shop" })), super::deploy::hear_aside(&mut ws));
+    assert_eq!(res.status(), 202);
+    crate::backup_runs::restarted(&hub.app).unwrap();
+    let done = view(&hub, &db).await["runs"][0].clone();
+    assert_eq!((&done["outcome"], &done["message"]), (&json!("failed"), &json!("The hub restarted during the restore. Its new database is left over: drop it under Other projects when it is not needed.")));
+    let (tenant, left_over, ready) = copy(&hub).unwrap();
+    assert!(left_over && !ready);
+    // An admin drops it by its name.
+    let drop_path = format!("/api/deploy/apps/{db}/tenants/{tenant}");
+    let (res, asked) = tokio::join!(hub.call("DELETE", &drop_path, json!({ "name": "shop_restored_20261219" })), psql(&mut ws, None));
+    assert_eq!(res.status(), 204);
+    assert_eq!(asked["tenant"]["database"], "shop_restored_20261219");
+    assert_eq!(copy(&hub), None);
+
+    // The deployer goes away during a restore: nobody knows whether it finished, so the database stays as left over too.
+    let (res, _) = tokio::join!(hub.call("POST", &path, json!({ "run": run, "database": "shop" })), super::deploy::hear_aside(&mut ws));
+    assert_eq!(res.status(), 202);
+    drop(ws.take());
+    let done = ended(&hub, &db).await;
+    assert!(done["message"].as_str().unwrap().contains("lost its connection") && done["message"].as_str().unwrap().ends_with("The database shop_restored_20261219 is left over: drop it under Other projects when it is not needed."), "{done}");
+    let (_, left_over, ready) = copy(&hub).unwrap();
+    assert!(left_over && !ready);
 }

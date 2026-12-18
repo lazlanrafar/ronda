@@ -982,14 +982,21 @@ fn main() {
             let from = t.hub.mark();
             let body = json!({ "recipient": identity.recipient().to_string(), "repository": "acme/backups", "release": release, "token": "github_pat_e2e_s3cret", "dumps": dumps });
             t.hub.send(json!({ "type": "backup", "ask": ask, "app": "pgb", "backup": body }));
-            t.hub.wait("backup", from, 300, |m| if let FromDeployer::Backup { ask: a, dumps, error } = m { (*a == ask).then(|| (dumps.clone(), error.clone())) } else { None }).1
+            t.hub.wait("backup", from, 300, |m| if let FromDeployer::Backup { ask: a, dumps, others, error } = m { (*a == ask).then(|| (dumps.clone(), others.clone(), error.clone())) } else { None }).1
         };
         // A dump starts with PGDMP; encrypted, it never shows.
         let left = || sh("find /var/lib/temuku-deployer/backup -type f; grep -rl PGDMP /var/lib/temuku-deployer /tmp --exclude-dir=uploads || true");
 
-        let (dumps, error) = backup(901, 7, json!([{ "database": "postgres", "asset": "postgres.dump.age" }, { "database": "shop", "asset": "shop.dump.age" }]));
-        assert_eq!(error, None);
+        // A database that Temuku did not make is named, not dumped.
+        sh("docker exec temuku-pgb-live psql -U postgres -qc 'create database stray'");
+        let (dumps, others, error) = backup(901, 7, json!([{ "database": "postgres", "asset": "postgres.dump.age" }, { "database": "shop", "asset": "shop.dump.age" }]));
+        sh("docker exec temuku-pgb-live psql -U postgres -qc 'drop database stray'");
+        assert_eq!((error, others), (None, vec!["stray".to_string()]));
         assert!(dumps.iter().all(|d| d.error.is_none() && d.bytes > 0), "{dumps:?}");
+        // With the id that GitHub gave each file and the SHA-256 of what went up.
+        for (d, (name, id)) in dumps.iter().zip([("postgres", 2), ("shop", 1)]) {
+            assert_eq!((d.asset_id, d.sha256.clone()), (Some(id), Some(sha256(&fs::read(format!("/tmp/uploads/{name}.dump.age")).unwrap()))), "{name}");
+        }
         let taken = uploads.lock().unwrap().clone();
         assert_eq!(taken.iter().map(|(p, a)| (p.as_str(), a.as_str())).collect::<Vec<_>>(), [
             ("/repos/acme/backups/releases/7/assets?name=postgres.dump.age", "Bearer github_pat_e2e_s3cret"),
@@ -1009,7 +1016,7 @@ fn main() {
         println!("     {} and {} bytes, opened by age and read by pg_restore", dumps[0].bytes, dumps[1].bytes);
 
         // A database that is not there and an upload that GitHub refuses fail with a reason, and leave nothing either.
-        let (dumps, _) = backup(902, 666, json!([{ "database": "nothere", "asset": "nothere.dump.age" }, { "database": "shop", "asset": "shop.120000.dump.age" }]));
+        let (dumps, _, _) = backup(902, 666, json!([{ "database": "nothere", "asset": "nothere.dump.age" }, { "database": "shop", "asset": "shop.120000.dump.age" }]));
         let errors: Vec<String> = dumps.iter().map(|d| d.error.clone().unwrap_or_default()).collect();
         assert!(errors[0].starts_with("pg_dump of nothere ended with exit code 1.") && errors[0].contains("nothere"), "{errors:?}");
         assert_eq!(errors[1], "GitHub answered the upload with HTTP 500.");
@@ -1063,26 +1070,35 @@ fn main() {
     exit(0)
 }
 
+/// Hex, as the deployer answers it.
+fn sha256(bytes: &[u8]) -> String {
+    data_encoding::HEXLOWER.encode(temuku_age::digest::digest(&temuku_age::digest::SHA256, bytes).as_ref())
+}
+
 /// The databases of the Postgres of the backups.
 fn databases() -> String {
     sh("docker exec temuku-pgb-live psql -U postgres -tAc \"select string_agg(datname, ',' order by datname) from pg_database\"")
 }
 
 /// Restores of the backups that `backup` made: one into a new database that the app then uses, one of `postgres`, and the
-/// weekly test on a good and on a changed file. Asset 1 is shop, 2 postgres, 3 shop with one byte changed.
+/// weekly test on a good and on a changed file. Asset 1 is shop, 2 postgres, 3 shop with one byte changed. Each comes with
+/// the SHA-256 of the file as it was uploaded, as the hub keeps it.
 fn restores(t: &Test, identity: &temuku_age::Identity, uploads: &Arc<Mutex<Vec<(String, String)>>>) {
     title("a backup is restored into a new database as its owner, and the weekly test drops its database");
     let mut changed = fs::read("/tmp/uploads/shop.dump.age").unwrap();
     let at = changed.len() - 100;
     changed[at] ^= 1;
-    fs::write("/tmp/uploads/changed.dump.age", changed).unwrap();
+    fs::write("/tmp/uploads/changed.dump.age", &changed).unwrap();
+    let uploaded = |name: &str| sha256(&fs::read(format!("/tmp/uploads/{name}.dump.age")).unwrap());
+    let (shop_sha, postgres_sha, changed_sha) = (uploaded("shop"), uploaded("postgres"), sha256(&changed));
+    let sha_of = |asset: u64| [&shop_sha, &postgres_sha, &changed_sha][asset as usize - 1].clone();
     let mark = "0d".repeat(16);
     let secret = identity.to_secret();
     let ask = std::cell::Cell::new(910);
     let restore = |asset: u64, owner: &str, database: Option<&str>| {
         let (n, from) = (ask.get() + 1, t.hub.mark());
         ask.set(n);
-        let mut body = json!({ "repository": "acme/backups", "asset": asset, "token": "github_pat_e2e_s3cret", "identity": secret.as_str(), "owner": owner, "database": database });
+        let mut body = json!({ "repository": "acme/backups", "asset": asset, "token": "github_pat_e2e_s3cret", "identity": secret.as_str(), "owner": owner, "database": database, "sha256": sha_of(asset) });
         if owner != "postgres" {
             body["mark"] = json!(mark);
         }
@@ -1098,6 +1114,32 @@ fn restores(t: &Test, identity: &temuku_age::Identity, uploads: &Arc<Mutex<Vec<(
     let in_postgres = |sql: &str| sh(&format!("docker exec temuku-pgb-live psql -U postgres -tAc \"{sql}\""));
     let superusers = || in_postgres("select string_agg(rolname, ',' order by rolname) from pg_roles where rolsuper");
     let plain = || sh("grep -rl PGDMP /var/lib/temuku-deployer /tmp --exclude-dir=uploads || true; ls /var/lib/temuku-deployer/backup");
+
+    // Somebody who may write to the repository puts another valid file for the same key in place of each backup: a real
+    // dump of another database, which pg_restore would take, for `postgres` as the superuser. Neither a restore nor the
+    // weekly test gives it to pg_restore, and nothing is made.
+    let mut plain_dump = vec![];
+    sh("docker exec temuku-pgb-live psql -U postgres -qc 'create database planted' -c \"\\c planted\" -c 'create table p (x int)'");
+    let dumped = Command::new("docker").args(["exec", "temuku-pgb-live", "pg_dump", "--format=custom", "-U", "postgres", "-d", "planted"]).output().unwrap();
+    sh("docker exec temuku-pgb-live psql -U postgres -qc 'drop database planted'");
+    assert!(dumped.status.success());
+    plain_dump.extend(dumped.stdout);
+    let mut planted = vec![];
+    temuku_age::encrypt(&identity.recipient(), &plain_dump[..], &mut planted).unwrap();
+    for name in ["postgres", "shop"] {
+        fs::rename(format!("/tmp/uploads/{name}.dump.age"), format!("/tmp/uploads/{name}.kept")).unwrap();
+        fs::write(format!("/tmp/uploads/{name}.dump.age"), &planted).unwrap();
+    }
+    for (asset, owner, database) in [(2, "postgres", Some("postgres_restored_20261219")), (2, "postgres", None), (1, "shop", Some("shop_restored_20261219")), (1, "shop", None)] {
+        let (_, error) = restore(asset, owner, database);
+        assert!(error.as_deref().is_some_and(|e| e.starts_with("The backup file on GitHub is not the one that was uploaded")), "{asset} {database:?}: {error:?}");
+    }
+    assert_eq!(databases(), "postgres,shop,template0,template1", "nothing was made");
+    assert_eq!(plain(), "", "the planted file stayed");
+    for name in ["postgres", "shop"] {
+        fs::rename(format!("/tmp/uploads/{name}.kept"), format!("/tmp/uploads/{name}.dump.age")).unwrap();
+    }
+    println!("     a planted file for the same key never reached pg_restore");
     let from = uploads.lock().unwrap().len();
 
     // Into a new database of shop: as shop, from one redirect that never gets the token.
@@ -1215,8 +1257,15 @@ fn uploads() -> Arc<Mutex<Vec<(String, String)>>> {
             let mut file = fs::File::create(format!("/tmp/uploads/{name}")).unwrap();
             std::io::copy(&mut from.by_ref().take(length), &mut file).unwrap();
             let code = if path.contains("/releases/666/") { "500 Internal Server Error" } else { "201 Created" };
+            // The ids that the downloads above serve.
+            let id = match name.as_str() {
+                "shop.dump.age" => 1,
+                "postgres.dump.age" => 2,
+                _ => 9,
+            };
             kept.lock().unwrap().push((path, auth));
-            let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+            let answer = format!("{{\"id\":{id},\"name\":\"{name}\"}}");
+            let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
         }
     });
     taken

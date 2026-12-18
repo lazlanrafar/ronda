@@ -453,13 +453,14 @@ pub async fn tenant(app: &App, server: i64, slug: String, tenant: Tenant) -> Res
 }
 
 /// Has the deployer dump, encrypt and upload every database of the running Postgres `slug`, and waits for it. The token
-/// in `backup` goes only into the message over the deployer's TLS connection.
-pub async fn backup(app: &App, server: i64, slug: String, backup: Backup) -> Result<Vec<Dumped>, String> {
+/// in `backup` goes only into the message over the deployer's TLS connection. Also returns the other databases that
+/// Postgres has.
+pub async fn backup(app: &App, server: i64, slug: String, backup: Backup) -> Result<(Vec<Dumped>, Vec<String>), String> {
     let ask = Box::new(move |ask| ToDeployer::Backup { ask, app: slug, backup });
     match timeout(BACKUP, asked(app, server, ask).map_err(|e| e.message)?).await {
         // Written by the deployer, which never puts a value into it.
         Ok(Ok(FromDeployer::Backup { error: Some(why), .. })) => Err(deploy::plain(&why)),
-        Ok(Ok(FromDeployer::Backup { dumps, .. })) => Ok(dumps),
+        Ok(Ok(FromDeployer::Backup { dumps, others, .. })) => Ok((dumps, others)),
         Ok(_) => Err("The deployer lost its connection during the backup, or it was busy with other questions.".into()),
         Err(_) => Err(format!("The deployer did not answer within {} hours.", BACKUP.as_secs() / 3600)),
     }
@@ -467,15 +468,16 @@ pub async fn backup(app: &App, server: i64, slug: String, backup: Backup) -> Res
 
 /// Has the deployer restore one backup file in the running Postgres `slug`, and waits for it: the tables it holds. The
 /// token and the private key in `restore` go only into the message over the deployer's TLS connection, and are wiped when
-/// it is dropped.
-pub async fn restore(app: &App, server: i64, slug: String, restore: Restore) -> Result<u64, String> {
+/// it is dropped. The error says whether it is unknown how the restore ended: without an answer, the deployer may still be
+/// at it.
+pub async fn restore(app: &App, server: i64, slug: String, restore: Restore) -> Result<u64, (String, bool)> {
     let ask = Box::new(move |ask| ToDeployer::Restore { ask, app: slug, restore });
-    match timeout(BACKUP, asked(app, server, ask).map_err(|e| e.message)?).await {
+    match timeout(BACKUP, asked(app, server, ask).map_err(|e| (e.message, false))?).await {
         // Written by the deployer, which never puts a value into it.
-        Ok(Ok(FromDeployer::Restore { error: Some(why), .. })) => Err(deploy::plain(&why)),
+        Ok(Ok(FromDeployer::Restore { error: Some(why), .. })) => Err((deploy::plain(&why), false)),
         Ok(Ok(FromDeployer::Restore { tables, .. })) => Ok(tables),
-        Ok(_) => Err("The deployer lost its connection during the restore, or it was busy with other questions.".into()),
-        Err(_) => Err(format!("The deployer did not answer within {} hours.", BACKUP.as_secs() / 3600)),
+        Ok(_) => Err(("The deployer lost its connection during the restore, or it was busy with other questions.".into(), true)),
+        Err(_) => Err((format!("The deployer did not answer within {} hours.", BACKUP.as_secs() / 3600), true)),
     }
 }
 

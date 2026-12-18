@@ -16,6 +16,8 @@ use std::{
     str::FromStr,
 };
 pub use zeroize::Zeroizing;
+/// SHA-256 for the deployer, which checks a downloaded backup file against the one it uploaded, without another crate.
+pub use aws_lc_rs::digest;
 
 mod bech32;
 

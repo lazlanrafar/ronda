@@ -6,7 +6,13 @@ use crate::{
     auth::User,
     deploy, notify, vault, App, Shared,
 };
-use axum::{extract::State, http::StatusCode, Extension, Json};
+use axum::{
+    body,
+    extract::State,
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Extension, Json,
+};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -56,12 +62,12 @@ pub struct NewBackups {
     token: String,
 }
 
-pub async fn save(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<NewBackups>) -> Result<Json<Backups>, ApiError> {
+pub async fn save(State(app): State<Shared>, Extension(user): Extension<User>, Body(mut body): Body<NewBackups>) -> Result<Json<Backups>, ApiError> {
     let repository = body.repository.trim().to_owned();
     if !repository_ok(&repository) {
         return Err(ApiError::bad("invalid_repository", "Write the repository as owner/name, for example acme/backups."));
     }
-    let token = Zeroizing::new(body.token.trim().to_owned());
+    let token = Zeroizing::new(Zeroizing::new(std::mem::take(&mut body.token)).trim().to_owned());
     if !token_ok(&token) {
         return Err(ApiError::bad("invalid_token", "Paste a fine-grained token of GitHub. It starts with github_pat_."));
     }
@@ -91,8 +97,9 @@ pub async fn save(State(app): State<Shared>, Extension(user): Extension<User>, B
     .await
 }
 
-/// The private key as an identity file of age, for an offline copy. Kept as the last download and told.
-pub async fn key(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<Json<Value>, ApiError> {
+/// The private key as an identity file of age, for an offline copy. Kept as the last download and told. The answer is
+/// written once into a buffer that is wiped when it was sent.
+pub async fn key(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<Response, ApiError> {
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
@@ -104,7 +111,15 @@ pub async fn key(State(app): State<Shared>, Extension(user): Extension<User>) ->
         tx.execute("UPDATE settings SET backup_key_read_at = ?, backup_key_read_by = ?", params![now, by])?;
         tell(&tx, &by, "the private key was downloaded", now)?;
         tx.commit()?;
-        Ok(Json(json!({ "identity": *identity.to_file() })))
+        #[derive(Serialize)]
+        struct Key<'a> {
+            identity: &'a str,
+        }
+        let file = identity.to_file();
+        // Room for every byte escaped, so the buffer never moves and leaves a copy behind.
+        let mut out = Zeroizing::new(Vec::with_capacity(2 * file.len() + 32));
+        serde_json::to_writer(&mut *out, &Key { identity: &file }).map_err(|e| ApiError::internal("write the backup key", e))?;
+        Ok(([(header::CONTENT_TYPE, "application/json")], body::Body::from(body::Bytes::from_owner(out))).into_response())
     })
     .await
 }
@@ -149,10 +164,10 @@ const GITHUB: &str = "https://api.github.com";
 pub fn check_github(repository: &str, token: &str) -> Result<(), ApiError> {
     let agent = agent(10);
     let unreachable = |_| ApiError::new(StatusCode::BAD_GATEWAY, "github_unreachable", "GitHub could not be reached from the hub. Try again later.");
-    let bearer = format!("Bearer {token}");
+    let bearer = Zeroizing::new(format!("Bearer {token}"));
     let mut res = agent
         .get(format!("{GITHUB}/repos/{repository}"))
-        .header("authorization", &bearer)
+        .header("authorization", bearer.as_str())
         .header("accept", "application/vnd.github+json")
         .header("x-github-api-version", "2022-11-28")
         .call()
@@ -165,7 +180,7 @@ pub fn check_github(repository: &str, token: &str) -> Result<(), ApiError> {
     // A release without a tag: GitHub refuses it with 422 only to a token that may write, so nothing is made.
     let res = agent
         .post(format!("{GITHUB}/repos/{repository}/releases"))
-        .header("authorization", &bearer)
+        .header("authorization", bearer.as_str())
         .header("accept", "application/vnd.github+json")
         .header("x-github-api-version", "2022-11-28")
         .header("content-type", "application/json")
@@ -195,7 +210,7 @@ pub fn call_github(method: &str, path: &str, token: &str, body: Option<&Value>) 
     fn headers<B>(r: ureq::RequestBuilder<B>, bearer: &str) -> ureq::RequestBuilder<B> {
         r.header("authorization", bearer).header("accept", "application/vnd.github+json").header("x-github-api-version", "2022-11-28")
     }
-    let (agent, url, bearer) = (agent(30), format!("{GITHUB}{path}"), format!("Bearer {token}"));
+    let (agent, url, bearer) = (agent(30), format!("{GITHUB}{path}"), Zeroizing::new(format!("Bearer {token}")));
     let sent = match method {
         "GET" => headers(agent.get(&url), &bearer).call(),
         "DELETE" => headers(agent.delete(&url), &bearer).call(),

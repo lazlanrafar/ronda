@@ -47,6 +47,13 @@ pub struct Backup {
     pub dumps: Vec<Dump>,
 }
 
+impl Drop for Backup {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.token.zeroize();
+    }
+}
+
 impl fmt::Debug for Backup {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "Backup({}, release {}, {} databases)", self.repository, self.release, self.dumps.len())
@@ -84,6 +91,9 @@ pub struct Restore {
     /// `NAME_restored_YYYYMMDD`, or with `_N` for another one of that day. None for the weekly test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
+    /// Hex SHA-256 of the encrypted file as the deployer uploaded it. age proves only that a file is for the key, not who
+    /// made it, and whoever may write to the repository can put another one there: a file that differs is never restored.
+    pub sha256: String,
 }
 
 impl Drop for Restore {
@@ -108,6 +118,11 @@ pub struct Dumped {
     pub bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Of an upload that worked: the id of the file on GitHub and the hex SHA-256 of what was uploaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// A database with an owner role of the same name, and `NAME_read` with SELECT only while `read_password` is there.
@@ -285,11 +300,14 @@ pub enum FromDeployer {
     Docker(Docker),
     /// The answer to `tenant`. `error` says why it did not work, without a value.
     Tenant { ask: u32, error: Option<String> },
-    /// The answer to `backup`: one entry per database, or `error` when none could start.
+    /// The answer to `backup`: one entry per database, or `error` when none could start. `others`: the databases that
+    /// Postgres has besides the templates and those dumped.
     Backup {
         ask: u32,
         #[serde(default)]
         dumps: Vec<Dumped>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        others: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -473,6 +491,8 @@ pub mod check {
             && github_token(&r.token)
             && r.asset > 0
             && r.identity.starts_with("AGE-SECRET-KEY-1")
+            && r.sha256.len() == 64
+            && secret(&r.sha256)
             && r.database.as_deref().is_none_or(into)
             && match postgres {
                 true => r.mark.is_empty(),
@@ -698,7 +718,10 @@ mod tests {
             assert!(!check::backup(&b(bad.clone())), "{bad:?}");
         }
         let ok = b(vec![dump("postgres", "postgres.dump.age")]);
-        for bad in [Backup { token: "ghp_classic".into(), ..ok.clone() }, Backup { token: "github_pat_a\r\nX: y".into(), ..ok.clone() }, Backup { repository: "acme/b/c".into(), ..ok.clone() }, Backup { recipient: "x".into(), ..ok.clone() }] {
+        let changes: [fn(&mut Backup); 4] = [|b| b.token = "ghp_classic".into(), |b| b.token = "github_pat_a\r\nX: y".into(), |b| b.repository = "acme/b/c".into(), |b| b.recipient = "x".into()];
+        for change in changes {
+            let mut bad = ok.clone();
+            change(&mut bad);
             assert!(!check::backup(&bad), "{bad:?}");
         }
         for (good, bad) in [("acme/backups", "acme"), ("my-org/db.backups_2", "acme/.."), ("a/b", "-acme/b"), ("A1/.github", "acme/b?x=1")] {
@@ -712,7 +735,7 @@ mod tests {
             assert!(!check::backup(&owned(database, owner)), "{database} {owner:?}");
         }
         // An older hub's answer reader: an answer without dumps still reads.
-        assert_eq!(serde_json::from_str::<FromDeployer>(r#"{"type":"backup","ask":3,"error":"x"}"#).unwrap(), FromDeployer::Backup { ask: 3, dumps: vec![], error: Some("x".into()) });
+        assert_eq!(serde_json::from_str::<FromDeployer>(r#"{"type":"backup","ask":3,"error":"x"}"#).unwrap(), FromDeployer::Backup { ask: 3, dumps: vec![], others: vec![], error: Some("x".into()) });
     }
 
     #[test]
@@ -725,6 +748,7 @@ mod tests {
             owner: owner.into(),
             mark: mark.into(),
             database: database.map(String::from),
+            sha256: "5e".repeat(32),
         };
         let mark = "0b".repeat(16);
         for good in [r("shop", &mark, Some("shop_restored_20261219")), r("shop", &mark, None), r("postgres", "", Some("postgres_restored_20261219_2")), r("postgres", "", None)] {
@@ -750,6 +774,11 @@ mod tests {
         bad = r("shop", &mark, None);
         bad.asset = 0;
         assert!(!check::restore(&bad));
+        for sha256 in ["5e".repeat(31), "5E".repeat(32), format!("{}g", "5".repeat(63))] {
+            bad = r("shop", &mark, None);
+            bad.sha256 = sha256;
+            assert!(!check::restore(&bad));
+        }
         let asked = ToDeployer::Restore { ask: 1, app: "db".into(), restore: r("shop", &mark, None) };
         let shown = format!("{asked:?}");
         assert!(!shown.contains("github_pat") && !shown.contains("AGE-SECRET"), "{shown}");

@@ -142,7 +142,8 @@ export type Backups = {
 /** kind test: the weekly restore of the newest backup into a temporary database. bytes: encrypted, of a backup. tables: of a test or restore that worked. */
 export type BackupRun = {
   id: string; kind: 'backup' | 'test' | 'restore'; started: number; ended: number | null; outcome: 'running' | 'ok' | 'failed'; message: string; tag: string; by: string | null
-  databases: { database: string; asset: string; bytes: number; error?: string; owner?: string; tables?: number; restored?: string }[]
+  // note: why a database was left out without failing (one Temuku did not make, or a test whose role is gone)
+  databases: { database: string; asset?: string; bytes: number; error?: string; owner?: string; tables?: number; restored?: string; asset_id?: number; sha256?: string; mark?: string; note?: string }[]
 }
 /** A database restored from a backup that no project uses. project: the one whose user owns it, which can use it. */
 export type RestoredDatabase = { id: string; database: string; project: string | null }

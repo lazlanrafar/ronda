@@ -21,11 +21,12 @@ use axum::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
 use temuku_age::Zeroizing;
 use temuku_proto::{
     cron::ymd,
-    deploy::{Backup, Dump, Dumped, Restore},
+    deploy::{check::TEST_DATABASE, Backup, Dump, Dumped, Restore},
 };
 
 const DAY: i64 = 86_400;
@@ -47,10 +48,23 @@ fn date(at: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// `backup/PROJECT-SERVICE-ID/`: the slug is unique on its server only, the id on the hub, and both servers may back up
-/// into one repository. A slug ends in a letter or digit and the id is the last part, so no prefix holds another.
-fn prefix(row: &Row) -> String {
-    format!("backup/{}-{}/", row.slug, row.id)
+/// `backup/KEY8/PROJECT-SERVICE-ID/`: the slug is unique on its server only, the id on the hub, and both servers may back
+/// up into one repository. KEY8, the first 8 characters of the hub's public key after `age1`, keeps the backups of two
+/// hubs on one repository apart, like a reinstalled hub whose ids start again at 1. A slug ends in a letter or digit and
+/// the id is the last part, so no prefix holds another.
+fn prefix(recipient: &str, row: &Row) -> String {
+    format!("backup/{}/{}-{}/", recipient.get(4..12).unwrap_or_default(), row.slug, row.id)
+}
+
+/// The mark of a project role as a backup run keeps it: hashed, because the run is shown and the mark is kept sealed.
+fn hashed(mark: &str) -> String {
+    format!("{:x}", Sha256::digest(mark.as_bytes()))
+}
+
+/// The mark of the role now, when it is the one the backup was made with. Another mark is a role of the same name that a
+/// later project got, which must never own an old project's data.
+fn same_role(app: &App, conn: &Connection, db: i64, role: &str, kept: Option<&str>) -> Result<Option<String>, ApiError> {
+    Ok(tenants::mark_of(app, conn, db, role)?.filter(|mark| kept == Some(hashed(mark).as_str())))
 }
 
 /// `YYYY-MM-DD`, the only tags that retention ever deletes, below the prefix of their own service.
@@ -66,8 +80,8 @@ pub struct Plan {
     row: Row,
     target: Target,
     tag: String,
-    /// Each database, with its owner role when that is not its name.
-    databases: Vec<(String, Option<String>)>,
+    /// Each database, with its owner role when that is not its name, and the hashed mark of that role.
+    databases: Vec<(String, Option<String>, Option<String>)>,
     keep: i64,
     started: i64,
 }
@@ -77,13 +91,17 @@ pub fn begin(app: &App, id: i64, by: Option<&str>) -> Result<Plan, ApiError> {
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let started = app.now();
-    let (row, target, run) = claim(app, &tx, id, "backup", &|row| format!("{}{}", prefix(row), date(started)), by)?;
+    let tag = |row: &Row, target: &Target| format!("{}{}", prefix(&target.recipient, row), date(started));
+    let (row, target, run) = claim(app, &tx, id, "backup", &tag, by)?;
     // A restored copy of `postgres` stays out: only the superuser could dump it.
-    let mut databases = vec![("postgres".to_string(), None)];
+    let mut databases = vec![("postgres".to_string(), None, None)];
     let made = "SELECT name, role FROM tenants WHERE app_id = ? AND name IS NOT NULL AND done >= 1 AND coalesce(role, '') <> 'postgres' ORDER BY name";
-    databases.extend(tx.prepare_cached(made)?.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?);
+    for (name, role) in tx.prepare_cached(made)?.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?.collect::<Result<Vec<_>, _>>()? {
+        let mark = tenants::mark_of(app, &tx, id, role.as_deref().unwrap_or(&name))?.map(|m| hashed(&m));
+        databases.push((name, role, mark));
+    }
     let keep: i64 = tx.query_row("SELECT backup_keep FROM deploy_apps WHERE id = ?", [id], |r| r.get(0))?;
-    let tag = format!("{}{}", prefix(&row), date(started));
+    let tag = tag(&row, &target);
     tx.commit()?;
     deploy::publish(app, &conn, id)?;
     Ok(Plan { id: run, row, target, tag, databases, keep, started })
@@ -91,7 +109,7 @@ pub fn begin(app: &App, id: i64, by: Option<&str>) -> Result<Plan, ApiError> {
 
 /// What every run checks before it starts, then the run noted as started. One at a time per server, so no two dumps or
 /// restores share its disk and line.
-fn claim(app: &App, tx: &Connection, id: i64, kind: &str, tag: &dyn Fn(&Row) -> String, by: Option<&str>) -> Result<(Row, Target, i64), ApiError> {
+fn claim(app: &App, tx: &Connection, id: i64, kind: &str, tag: &dyn Fn(&Row, &Target) -> String, by: Option<&str>) -> Result<(Row, Target, i64), ApiError> {
     let row = deploy::by_id(tx, id)?.ok_or_else(|| ApiError::not_found("This app does not exist. It may have been deleted."))?;
     if row.managed.as_deref() != Some(managed::POSTGRES) {
         return Err(ApiError::conflict("not_postgres", "Only a Postgres that Temuku runs is backed up."));
@@ -111,7 +129,7 @@ fn claim(app: &App, tx: &Connection, id: i64, kind: &str, tag: &dyn Fn(&Row) -> 
         return Err(ApiError::conflict("backup_running", "A backup runs on this server. Try again when it ends."));
     }
     let insert = "INSERT INTO backups (app_id, started, outcome, tag, by, kind) VALUES (?, ?, 'running', ?, ?, ?)";
-    let run = tx.prepare_cached(insert)?.insert(params![id, app.now(), tag(&row), by, kind])?;
+    let run = tx.prepare_cached(insert)?.insert(params![id, app.now(), tag(&row, &target), by, kind])?;
     Ok((row, target, run))
 }
 
@@ -120,21 +138,22 @@ pub async fn run(app: Shared, plan: Plan) {
     let Plan { id, row, target, tag, databases, keep, started } = plan;
     let (repository, token) = (target.repository.clone(), target.token.clone());
     let about = format!("{} on {}", row.title(), date(started));
+    let marks: BTreeMap<String, String> = databases.iter().filter_map(|(d, _, mark)| Some((d.clone(), mark.clone()?))).collect();
     let made = app.blocking(move |app| Ok(release(app, &repository, &token, &tag, &about, &databases, started))).await.unwrap_or_else(|e| Err(e.message));
     let result = match made {
         Ok((release, dumps)) => {
             let backup = Backup { recipient: target.recipient.clone(), repository: target.repository.clone(), release, token: target.token.to_string(), dumps: dumps.clone() };
-            deployer::backup(&app, row.server_id, row.slug.clone(), backup).await.map(|done| (dumps, done))
+            deployer::backup(&app, row.server_id, row.slug.clone(), backup).await.map(|(done, others)| (dumps, done, others))
         }
         Err(e) => Err(e),
     };
-    let _ = app.blocking(move |app| finish(app, id, &row, Some((&target, keep)), result)).await;
+    let _ = app.blocking(move |app| finish(app, id, &row, (&target, keep), result, &marks)).await;
 }
 
 /// Finds or makes the release of the day, and picks a free name for each database in it: `DB.dump.age`, or with the time
 /// of this run for another backup of the same day, so an earlier one of that day is never replaced. An asset that an
 /// upload left unfinished is deleted, because GitHub keeps its name.
-fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, databases: &[(String, Option<String>)], started: i64) -> Result<(u64, Vec<Dump>), String> {
+fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, databases: &[(String, Option<String>, Option<String>)], started: i64) -> Result<(u64, Vec<Dump>), String> {
     let github = |method: &str, path: &str, body: Option<&Value>| (app.github)(method, &format!("/repos/{repository}{path}"), token, body);
     let (status, mut found) = github("GET", &format!("/releases/tags/{tag}"), None)?;
     if status == 404 {
@@ -152,7 +171,7 @@ fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, dat
     let assets = assets_of(&found);
     let time = format!("{:02}{:02}{:02}", started.rem_euclid(DAY) / 3600, started.rem_euclid(3600) / 60, started.rem_euclid(60));
     let mut dumps = Vec::new();
-    for (database, owner) in databases {
+    for (database, owner, _) in databases {
         let first = format!("{database}.dump.age");
         let name = match assets.iter().any(|(_, n, uploaded)| *n == first && *uploaded) {
             true => format!("{database}.{time}.dump.age"),
@@ -183,9 +202,11 @@ fn github_said(status: u16) -> String {
     }
 }
 
-/// Deletes the releases of this service past the newest `keep` days, with their tags. Only tags below its own prefix that
-/// are a date are ever looked at. Returns how many went.
-fn prune(app: &App, target: &Target, prefix: &str, keep: i64) -> Result<usize, String> {
+/// Deletes the releases of this service, with their tags, of each day that has `keep` newer days whose backup worked
+/// (`good`, as the hub noted them). A release is made before the upload, so a day that failed has one too: counting only
+/// the good days keeps failing days from pushing out the good ones, and the newest good day always stays. Only tags below
+/// its own prefix that are a date are ever looked at. Returns how many went.
+fn prune(app: &App, target: &Target, prefix: &str, keep: i64, good: &[String]) -> Result<usize, String> {
     let github = |method: &str, path: &str| (app.github)(method, &format!("/repos/{}{path}", target.repository), &target.token, None);
     let (status, refs) = github("GET", &format!("/git/matching-refs/tags/{prefix}"))?;
     if status != 200 {
@@ -194,8 +215,8 @@ fn prune(app: &App, target: &Target, prefix: &str, keep: i64) -> Result<usize, S
     let mut dates: Vec<&str> = refs.as_array().into_iter().flatten().take(MAX_TAGS).filter_map(|r| r["ref"].as_str()?.strip_prefix("refs/tags/")?.strip_prefix(prefix)).filter(|d| is_date(d)).collect();
     dates.sort_unstable();
     dates.dedup();
-    let old = dates.len().saturating_sub(keep.max(1) as usize);
-    for date in &dates[..old] {
+    let old: Vec<&str> = dates.into_iter().filter(|d| good.iter().filter(|g| g.as_str() > *d).count() >= keep.max(1) as usize).collect();
+    for date in &old {
         let tag = format!("{prefix}{date}");
         let (status, release) = github("GET", &format!("/releases/tags/{tag}"))?;
         match (status, release["id"].as_u64()) {
@@ -212,12 +233,13 @@ fn prune(app: &App, target: &Target, prefix: &str, keep: i64) -> Result<usize, S
             status => return Err(github_said(status)),
         }
     }
-    Ok(old)
+    Ok(old.len())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 struct Database {
     database: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     asset: String,
     #[serde(default)]
     bytes: u64,
@@ -232,6 +254,17 @@ struct Database {
     /// The new database of a restore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restored: Option<String>,
+    /// Of a file that was uploaded: its id on GitHub and the hex SHA-256 that the deployer saw, which a restore checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asset_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    /// The hashed mark of the owner role, for a database of a project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<String>,
+    /// Why a database was left out, which is no failure: one that Temuku does not know, or a test whose role is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 impl Database {
@@ -240,26 +273,43 @@ impl Database {
     }
 }
 
-/// `retention`: where the older backups are deleted after one that worked, and how many days stay.
-fn finish(app: &App, id: i64, row: &Row, retention: Option<(&Target, i64)>, result: Result<(Vec<Dump>, Vec<Dumped>), String>) -> Result<(), ApiError> {
+/// What was asked of the deployer, its answer and the other databases of Postgres, or why there is none.
+type Answered = Result<(Vec<Dump>, Vec<Dumped>, Vec<String>), String>;
+
+/// `target` and `keep`: where the older backups are deleted after one that worked, and how many days stay. `marks`: the
+/// hashed mark of the owner of each database of a project.
+fn finish(app: &App, id: i64, row: &Row, (target, keep): (&Target, i64), result: Answered, marks: &BTreeMap<String, String>) -> Result<(), ApiError> {
     let (databases, mut message) = match result {
-        Ok((asked, done)) => {
-            let databases: Vec<Database> = asked
+        Ok((asked, done, others)) => {
+            let mut databases: Vec<Database> = asked
                 .into_iter()
                 .map(|d| {
                     let got = done.iter().find(|x| x.database == d.database);
                     let error = got.map_or(Some("The deployer did not say what became of it.".into()), |x| x.error.clone().map(|e| deploy::plain(&e)));
-                    Database { bytes: got.map_or(0, |x| x.bytes), database: d.database, asset: d.asset, error, owner: d.owner, tables: None, restored: None }
+                    let uploaded = got.filter(|x| x.error.is_none());
+                    let (asset_id, sha256) = (uploaded.and_then(|x| x.asset_id), uploaded.and_then(|x| x.sha256.clone()));
+                    Database { bytes: got.map_or(0, |x| x.bytes), mark: marks.get(&d.database).cloned(), database: d.database, asset: d.asset, error, owner: d.owner, asset_id, sha256, ..Default::default() }
                 })
                 .collect();
+            // What Postgres has and Temuku did not make is not backed up: said with the run, which still worked.
+            let known = "SELECT 1 FROM tenants WHERE app_id = ? AND name = ?";
+            for name in others.into_iter().take(100) {
+                if name != TEST_DATABASE && !app.conn().prepare_cached(known)?.exists(params![row.id, name])? {
+                    databases.push(Database { database: deploy::plain(&name), note: Some("Not backed up: Temuku did not make this database.".into()), ..Default::default() });
+                }
+            }
             let failed: Vec<String> = databases.iter().filter_map(|d| Some(format!("{}: {}", d.database, d.error.as_ref()?))).collect();
             (databases, failed.join(" "))
         }
         Err(e) => (vec![], e),
     };
-    // Only after a backup that worked, so that failing days never push out the good ones.
-    if let (true, Some((target, keep))) = (message.is_empty(), retention) {
-        if let Err(e) = prune(app, target, &prefix(row), keep) {
+    // Only after a backup that worked, and counting only the days whose backup worked, this one included.
+    if message.is_empty() {
+        let prefix = prefix(&target.recipient, row);
+        let sql = "SELECT tag FROM backups WHERE app_id = ? AND kind = 'backup' AND (outcome = 'ok' OR id = ?)";
+        let tags = app.conn().prepare_cached(sql)?.query_map(params![row.id, id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        let good: Vec<String> = tags.iter().filter_map(|t| t.strip_prefix(&prefix)).filter(|d| is_date(d)).map(str::to_owned).collect();
+        if let Err(e) = prune(app, target, &prefix, keep, &good) {
             message = format!("Older backups could not be deleted: {e}");
         }
     }
@@ -333,13 +383,9 @@ pub fn forget(conn: &Connection, app: i64, now: i64) -> rusqlite::Result<()> {
 
 // ---- schedule
 
-/// Runs as long as the hub. A run that the hub did not see end is over: its answer is lost.
+/// Runs as long as the hub.
 pub async fn schedule(app: Shared) {
-    let _ = app.blocking(|app| {
-        let message = "The hub restarted during the backup. The next one tries again.";
-        app.conn().execute("UPDATE backups SET outcome = 'failed', ended = ?, message = ? WHERE outcome = 'running'", params![app.now(), message])?;
-        Ok(())
-    }).await;
+    let _ = app.blocking(restarted).await;
     let mut every = tokio::time::interval(Duration::from_secs(60));
     loop {
         every.tick().await;
@@ -347,6 +393,16 @@ pub async fn schedule(app: Shared) {
             eprintln!("backups: {}", e.message);
         }
     }
+}
+
+/// A run that the hub did not see end is over: its answer is lost. The database of a restore stays as the hub keeps it,
+/// left over and not ready, because the deployer may have finished it: an admin drops it by its name.
+pub fn restarted(app: &App) -> Result<(), ApiError> {
+    let backup = "The hub restarted during the backup. The next one tries again.";
+    let restore = "The hub restarted during the restore. Its new database is left over: drop it under Other projects when it is not needed.";
+    let sql = "UPDATE backups SET outcome = 'failed', ended = ?, message = CASE kind WHEN 'restore' THEN ? ELSE ? END WHERE outcome = 'running'";
+    app.conn().execute(sql, params![app.now(), restore, backup])?;
+    Ok(())
 }
 
 /// Starts the backups and weekly tests that are due and opens the alert of a database without a backup that worked for 26
@@ -434,20 +490,25 @@ fn due(app: &App) -> Result<(Vec<i64>, Vec<i64>), ApiError> {
 fn refused(app: &App, id: i64, kind: &str, why: &str) -> Result<(), ApiError> {
     let Some(row) = deploy::by_id(&app.conn(), id)? else { return Ok(()) };
     let now = app.now();
-    let tag = format!("{}{}", prefix(&row), date(now));
+    let recipient = backups::load(&app.conn())?.public_key.unwrap_or_default();
+    let tag = format!("{}{}", prefix(&recipient, &row), date(now));
     let run = app.conn().prepare_cached("INSERT INTO backups (app_id, started, outcome, tag, kind) VALUES (?, ?, 'running', ?, ?)")?.insert(params![id, now, tag, kind])?;
     record(app, run, &row, kind, vec![], why.into())
 }
 
 // ---- restores and the weekly test
 
-/// One file to restore: into a new database kept as `tenant`, or for the test into a temporary one.
+/// One file to restore: into a new database kept as `tenant`, or for the test into a temporary one. A test leaves out one
+/// with `skip`, the reason.
 struct Item {
     database: String,
     asset: String,
+    asset_id: u64,
+    sha256: String,
     owner: String,
     mark: String,
     into: Option<(String, i64)>,
+    skip: Option<String>,
 }
 
 /// What a restore or a test needs. The token and the private key are dropped with it.
@@ -457,8 +518,16 @@ pub struct Restoring {
     row: Row,
     target: Target,
     identity: Zeroizing<String>,
-    tag: String,
     items: Vec<Item>,
+}
+
+/// The id on GitHub and the SHA-256 of a file of a backup. Every backup keeps them; without them nothing proves that the
+/// file on GitHub is the one uploaded.
+fn checked(d: &Database) -> Result<(u64, String), ApiError> {
+    match (d.asset_id, &d.sha256) {
+        (Some(id), Some(sha256)) => Ok((id, sha256.clone())),
+        _ => Err(ApiError::conflict("no_checksum", "This backup holds no checksum of its files, so a file on GitHub cannot be told from one put in its place. Back up now and restore the new one.")),
+    }
 }
 
 /// The backup `run` of the app, or its newest one that worked: the release and what it holds.
@@ -471,28 +540,30 @@ fn newest(conn: &Connection, app: i64, run: Option<i64>) -> Result<Option<(Strin
 }
 
 /// The weekly test: each database of the newest backup that worked goes into a temporary database. One whose role is no
-/// longer kept is left out: its project and its data are gone.
+/// longer the one it was backed up with is left out with a note: its project and its data are gone, and a role of the
+/// same name of another project must never own them.
 pub fn begin_test(app: &App, id: i64) -> Result<Restoring, ApiError> {
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let (tag, databases) = newest(&tx, id, None)?.ok_or_else(|| ApiError::conflict("no_backup", "No backup worked yet, so there is nothing to test."))?;
-    let (row, target, run) = claim(app, &tx, id, "test", &|_| tag.clone(), None)?;
+    let (row, target, run) = claim(app, &tx, id, "test", &|_, _| tag.clone(), None)?;
     let mut items = vec![];
-    for d in databases.into_iter().filter(|d| d.error.is_none()) {
+    for d in databases.into_iter().filter(|d| d.error.is_none() && d.note.is_none()) {
+        let (asset_id, sha256) = checked(&d)?;
         let owner = d.owner();
-        let mark = match owner.as_str() {
-            "postgres" => String::new(),
-            role => match tenants::mark_of(app, &tx, id, role)? {
-                Some(mark) => mark,
-                None => continue,
+        let (mark, skip) = match owner.as_str() {
+            "postgres" => (Some(String::new()), None),
+            role => match same_role(app, &tx, id, role, d.mark.as_deref())? {
+                Some(mark) => (Some(mark), None),
+                None => (None, Some(format!("Not tested: the role {role} that owned it was dropped, or its name now belongs to another project."))),
             },
         };
-        items.push(Item { database: d.database, asset: d.asset, owner, mark, into: None });
+        items.push(Item { database: d.database, asset: d.asset, asset_id, sha256, owner, mark: mark.unwrap_or_default(), into: None, skip });
     }
     let identity = backups::identity(app, &tx)?;
     tx.commit()?;
     deploy::publish(app, &conn, id)?;
-    Ok(Restoring { id: run, kind: "test", row, target, identity, tag, items })
+    Ok(Restoring { id: run, kind: "test", row, target, identity, items })
 }
 
 #[derive(Deserialize)]
@@ -512,68 +583,65 @@ pub fn begin_restore(app: &App, user: User, id: &str, asked: &Asked) -> Result<R
     let missing = || ApiError::not_found("This backup holds no file of that database that worked. It may be past the kept backups.");
     let run: i64 = asked.run.parse().map_err(|_| missing())?;
     let (tag, databases) = newest(&tx, row.id, Some(run))?.ok_or_else(missing)?;
-    let d = databases.into_iter().find(|d| d.database == asked.database && d.error.is_none()).ok_or_else(missing)?;
+    let d = databases.into_iter().find(|d| d.database == asked.database && d.error.is_none() && d.note.is_none()).ok_or_else(missing)?;
+    let (asset_id, sha256) = checked(&d)?;
     let owner = d.owner();
     let mark = match owner.as_str() {
         "postgres" => String::new(),
-        role => tenants::mark_of(app, &tx, row.id, role)?.ok_or_else(|| ApiError::conflict("role_gone", &format!("The role {role} that owned this database was dropped, so nothing can own a copy of it.")))?,
+        role => same_role(app, &tx, row.id, role, d.mark.as_deref())?
+            .ok_or_else(|| ApiError::conflict("role_gone", &format!("The role {role} that owned this database was dropped, or its name now belongs to another project, so nothing can own a copy of it.")))?,
     };
     let by = deploy::actor(&tx, user)?;
-    let (row, target, run) = claim(app, &tx, row.id, "restore", &|_| tag.clone(), Some(&by))?;
+    let (row, target, run) = claim(app, &tx, row.id, "restore", &|_, _| tag.clone(), Some(&by))?;
     let name = tenants::restored_name(&tx, row.id, &d.database, &date(app.now()).replace('-', ""))?;
     let tenant = tenants::keep_restored(app, &tx, row.id, &name, &owner, &mark)?;
     deploy::note(&tx, row.server_id, Some(&row.title()), &by, &format!("restore of {} from {tag} into {name} asked", d.database), app.now())?;
     let identity = backups::identity(app, &tx)?;
     tx.commit()?;
     deploy::publish(app, &conn, row.id)?;
-    Ok(Restoring { id: run, kind: "restore", row, target, identity, tag, items: vec![Item { database: d.database, asset: d.asset, owner, mark, into: Some((name, tenant)) }] })
+    let item = Item { database: d.database, asset: d.asset, asset_id, sha256, owner, mark, into: Some((name, tenant)), skip: None };
+    Ok(Restoring { id: run, kind: "restore", row, target, identity, items: vec![item] })
 }
 
-/// One file after the other: its id from GitHub, then the deployer downloads, decrypts and restores it. Every way it ends
-/// is noted; a restored database is kept only when it worked.
+/// One file after the other: the deployer downloads the file by the id that GitHub gave it at the upload, checks it
+/// against the SHA-256 of the upload, decrypts and restores it. Every way it ends is noted; a restored database is kept
+/// when it worked, forgotten when the deployer says it failed, and left over when nobody knows.
 pub async fn restore(app: Shared, plan: Restoring) {
-    let Restoring { id, kind, row, target, identity, tag, items } = plan;
-    let (repository, token, release) = (target.repository.clone(), target.token.clone(), tag.clone());
-    let found = app.blocking(move |app| Ok(files(app, &repository, &token, &release))).await.unwrap_or_else(|e| Err(e.message));
+    let Restoring { id, kind, row, target, identity, items } = plan;
     let (mut databases, mut failed) = (vec![], vec![]);
     for item in items {
-        let result = match found.as_ref().map(|files| files.iter().find(|(_, name)| *name == item.asset)) {
-            Err(e) => Err(e.clone()),
-            Ok(None) => Err(format!("The file {} is not in the release {tag} any more.", item.asset)),
-            Ok(Some((asset, _))) => {
-                let restore = Restore {
-                    repository: target.repository.clone(),
-                    asset: *asset,
-                    token: target.token.to_string(),
-                    identity: identity.to_string(),
-                    owner: item.owner.clone(),
-                    mark: item.mark.clone(),
-                    database: item.into.as_ref().map(|(name, _)| name.clone()),
-                };
-                deployer::restore(&app, row.server_id, row.slug.clone(), restore).await
-            }
+        if let Some(note) = item.skip {
+            databases.push(Database { database: item.database, asset: item.asset, note: Some(note), ..Default::default() });
+            continue;
+        }
+        let restore = Restore {
+            repository: target.repository.clone(),
+            asset: item.asset_id,
+            token: target.token.to_string(),
+            identity: identity.to_string(),
+            owner: item.owner.clone(),
+            mark: item.mark.clone(),
+            database: item.into.as_ref().map(|(name, _)| name.clone()),
+            sha256: item.sha256.clone(),
         };
-        if let Some(&(_, tenant)) = item.into.as_ref() {
-            let ok = result.is_ok();
-            let _ = app.blocking(move |app| Ok(tenants::restored(&app.conn(), tenant, ok)?)).await;
+        let mut result = deployer::restore(&app, row.server_id, row.slug.clone(), restore).await;
+        if let Some((name, tenant)) = item.into.clone() {
+            match &mut result {
+                Err((why, true)) => *why += &format!(" The database {name} is left over: drop it under Other projects when it is not needed."),
+                done => {
+                    let ok = done.is_ok();
+                    let _ = app.blocking(move |app| Ok(tenants::restored(&app.conn(), tenant, ok)?)).await;
+                }
+            }
         }
         let (tables, error) = match result {
             Ok(tables) => (Some(tables), None),
-            Err(e) => (None, Some(e)),
+            Err((e, _)) => (None, Some(e)),
         };
         failed.extend(error.as_ref().map(|e| format!("{}: {e}", item.database)));
-        databases.push(Database { database: item.database, asset: item.asset, bytes: 0, error, owner: None, tables, restored: item.into.map(|(name, _)| name) });
+        databases.push(Database { database: item.database, asset: item.asset, error, tables, restored: item.into.map(|(name, _)| name), ..Default::default() });
     }
     let _ = app.blocking(move |app| record(app, id, &row, kind, databases, failed.join(" "))).await;
-}
-
-/// The files of the release `tag` that are uploaded: id and name.
-fn files(app: &App, repository: &str, token: &str, tag: &str) -> Result<Vec<(u64, String)>, String> {
-    match (app.github)("GET", &format!("/repos/{repository}/releases/tags/{tag}"), token, None)? {
-        (200, found) => Ok(assets_of(&found).into_iter().filter(|(.., uploaded)| *uploaded).map(|(id, name, _)| (id, name)).collect()),
-        (404, _) => Err(format!("The release {tag} is not on GitHub any more. It may be past the kept days.")),
-        (status, _) => Err(github_said(status)),
-    }
 }
 
 // ---- routes

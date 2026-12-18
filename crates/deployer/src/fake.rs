@@ -91,9 +91,10 @@ impl Fake {
                         }
                         continue;
                     }
-                    // psql that counts the tables of a restored database.
+                    // psql that lists the databases, or counts the tables of a restored database.
                     if made_with["AttachStdout"] == true && cmd[0] == "psql" {
-                        let _ = s.write_all(&[&[1, 0, 0, 0][..], &2u32.to_be_bytes(), b"3\n"].concat());
+                        let rows: &[u8] = if cmd.last().is_some_and(|sql| sql.contains("pg_database")) { b"left-alone\nmy-shop\npostgres\n" } else { b"3\n" };
+                        let _ = s.write_all(&[&[1, 0, 0, 0][..], &(rows.len() as u32).to_be_bytes(), rows].concat());
                         continue;
                     }
                     if made_with["AttachStdout"] == true {

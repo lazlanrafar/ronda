@@ -46,7 +46,14 @@
   const KIND: Record<BackupRun['kind'], string> = { backup: '', test: 'Weekly test', restore: 'Restore' }
   const tables = (n = 0) => `${n} ${n === 1 ? 'table' : 'tables'}`
   const said = (r: BackupRun, d: BackupRun['databases'][number]) =>
-    d.error ? `${d.database} failed` : r.kind === 'backup' ? `${d.database} ${bytes(d.bytes)}` : `${d.database}${d.restored ? ` into ${d.restored}` : ''}, ${tables(d.tables)}`
+    d.error
+      ? `${d.database} failed`
+      : d.note
+        ? `${d.database}: ${d.note}`
+        : r.kind === 'backup'
+          ? `${d.database} ${bytes(d.bytes)}`
+          : `${d.database}${d.restored ? ` into ${d.restored}` : ''}, ${tables(d.tables)}`
+  const restorable = (r: BackupRun) => r.databases.filter((d) => !d.error && !d.note)
 
   // One dialog at a time: a file to restore, or a restored database to use.
   let restoring = $state<{ run: BackupRun; database: string } | null>(null)
@@ -123,9 +130,9 @@
               {#if r.by}<span class="text-muted-ink">by {r.by}</span>{/if}
             </div>
             {#if r.databases.length}<p class="text-muted-ink">{r.databases.map((d) => said(r, d)).join(', ')}</p>{/if}
-            {#if r.kind === 'backup' && r.databases.some((d) => !d.error)}
+            {#if r.kind === 'backup' && restorable(r).length}
               <div class="flex flex-wrap gap-2">
-                {#each r.databases.filter((d) => !d.error) as d (d.database)}
+                {#each restorable(r) as d (d.database)}
                   <Button size="sm" variant="ghost" disabled={busy} onclick={() => (restoring = { run: r, database: d.database })}>Restore {d.database}</Button>
                 {/each}
               </div>
