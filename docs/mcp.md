@@ -55,7 +55,7 @@ Ids are those of the web API. `app` is the id of an app.
 | `list_alerts` | `server?`, `open?` | |
 | `list_projects` | `server?` | |
 | `get_project` | `project` | Services, who uses whom, what waits for a deploy |
-| `get_app` | `app` | Settings (also `pre_deploy`, `command` and `restart`), domains, env names, references, waiting changes, what serves, the exit code of a stopped app |
+| `get_app` | `app` | Settings (also `pre_deploy`, `command`, `restart` and the scheduled jobs `cron`), domains, env names, references, waiting changes, what serves, the exit code of a stopped app |
 | `list_deploys` | `app` | The newest 20 |
 | `get_deploy` | `deploy`, `wait?` | Waits up to 50 s for the end |
 | `get_logs` | `app`, `lines?` | At most 500 lines and 64 KB. Values of its env and files that are 6 characters or longer are replaced by `[hidden: KEY]`, see [below](#values-in-logs) |

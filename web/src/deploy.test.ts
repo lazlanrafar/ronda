@@ -82,6 +82,20 @@ test('commands are one argument per line, and retries only go with on failure', 
   expect(fromDraft({ ...toDraft(DEFAULTS), restart: 'on_failure' }).restart).toEqual({ policy: 'on_failure', retries: 3 })
 })
 
+test('scheduled jobs keep their arguments, and empty rows go', () => {
+  const before = { ...DEFAULTS, cron: [{ name: 'nightly', schedule: '0 3 * * *', command: ['sh', '-c', 'rake cleanup'], limit_secs: 600 }] }
+  const draft = toDraft(before)
+  expect(draft.cron).toEqual([{ name: 'nightly', schedule: '0 3 * * *', command: 'sh\n-c\nrake cleanup', limit_secs: 600 }])
+  expect(changes(before, fromDraft(draft))).toEqual({})
+  draft.cron[0]!.command = 'x'
+  expect(before.cron[0]!.command).toEqual(['sh', '-c', 'rake cleanup'])
+  draft.cron.push({ name: ' weekly ', schedule: ' 0  4 * *\t0 ', command: 'backup\n', limit_secs: null }, { name: '', schedule: '', command: '', limit_secs: 3600 })
+  expect(fromDraft(draft).cron).toEqual([
+    { name: 'nightly', schedule: '0 3 * * *', command: ['x'], limit_secs: 600 },
+    { name: 'weekly', schedule: '0 4 * * 0', command: ['backup'], limit_secs: 3600 },
+  ])
+})
+
 test('the image list compares whole parts', () => {
   expect(allowed('ghcr.io/acme/shop', ['ghcr.io/acme/*']) && allowed('ghcr.io/acme/shop', ['x', 'ghcr.io/acme/shop'])).toBe(true)
   for (const entry of ['ghcr.io/acme-evil/*', 'ghcr.io/acme', 'ghcr.io/*', '*', '']) expect(allowed('ghcr.io/acme/shop', [entry])).toBe(false)

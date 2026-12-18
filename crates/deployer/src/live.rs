@@ -74,6 +74,12 @@ impl Outbox {
         self.ring();
     }
 
+    /// What waits for the hub, taken away.
+    #[cfg(test)]
+    pub fn sent(&self) -> Vec<FromDeployer> {
+        lock(&self.0.queue).drain(..).filter_map(|text| serde_json::from_str(&text).ok()).collect()
+    }
+
     fn ring(&self) {
         // A full bell already rings.
         let _ = (&self.0.bell.1).write(&[1]);
@@ -129,6 +135,7 @@ fn take(d: &Arc<Deployer>, streams: &mut Streams, text: &str) {
         Ok(ToDeployer::Run { job, app, action }) => d.run(job, app, action),
         Ok(ToDeployer::Logs { stream, app, tail }) => streams.start(&d.hub, stream, app, tail),
         Ok(ToDeployer::StopLogs { stream }) => streams.stop(stream),
+        Ok(ToDeployer::RunCron { app, name }) => d.cron_now(&app, &name),
         // Without the reason of the parser, which can hold a value.
         Err(_) => {
             eprintln!("the hub sent a message that this version does not know");

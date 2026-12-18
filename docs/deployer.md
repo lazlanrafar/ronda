@@ -4,7 +4,7 @@
 
 ## Rules that must hold
 
-1. The hub never sends a Docker option or a Compose file. It sends typed fields, and the deployer checks each one again with `temuku_proto::deploy::check`. The one command it sends is what an admin wrote as the pre-deploy or start command of an app, as a list of arguments that Docker runs without a shell (a shell only when the list itself is `sh`, `-c`, ...).
+1. The hub never sends a Docker option or a Compose file. It sends typed fields, and the deployer checks each one again with `temuku_proto::deploy::check`. The commands it sends are what an admin wrote as the pre-deploy command, the start command or a scheduled job of an app, as a list of arguments that Docker runs without a shell (a shell only when the list itself is `sh`, `-c`, ...).
 2. No shell and no docker command anywhere in the deployer. It calls the Docker API on its socket.
 3. Which images may run is decided on the server: `TEMUKU_IMAGES` in `/etc/temuku/deployer.env`. The hub reads the list, it cannot change it. An empty list refuses everything. The list limits images, not code: env values and files come from the hub and can change what an image does, inside its container. That code runs on the network shared with Traefik, so whoever controls the hub can also reach every other container on that network, such as databases.
 4. The running version is never touched before the new image is on the disk and its digest is known.
@@ -12,7 +12,7 @@
 6. Only containers, volumes, images and route files that the deployer made are ever changed. For a container, label and name must both fit, because an image can carry any label.
 7. A deploy belongs to the deployer. Losing the hub in the middle does not change how it ends.
 8. The result is stored before anything else happens with it. A failing message or cleanup never turns a good deploy into a failed one.
-9. Env values, files, tokens and registry logins never reach a log, an error or a message. The end of the output of a failed pre-deploy command goes into its message: whole lines only, with every env value and file hidden by the deployer and again by the hub. The one read of env values is `GET .../env` for an admin in the browser; it is noted in the activity, and tokens of MCP, OAuth and CI have no way to it.
+9. Env values, files, tokens and registry logins never reach a log, an error or a message. The end of the output of a failed pre-deploy command goes into its message, and that of a scheduled job into its run: whole lines only, with every env value and file hidden by the deployer and again by the hub. The one read of env values is `GET .../env` for an admin in the browser; it is noted in the activity, and tokens of MCP, OAuth and CI have no way to it.
 
 ## Server
 
@@ -54,7 +54,18 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 - Volumes are named `temuku-APP-NAME`, created with the local driver and no options. One of that name that we did not make is refused, because it could hide a host folder.
 - Files are written by the deployer and mounted read only. No other host path can be mounted.
 - Never sent: ports, privileged, devices, host namespaces, `VolumesFrom`, security options, runtimes, sysctls, entrypoints.
-- `pre_deploy`, `command` and `restart` are left out of the spec when not used, because a deployer before 0.6.1 refuses fields it does not know. The hub refuses a deploy or rollback that uses them with 409 `deployer_outdated` while that server's deployer is older, and fails one that waited when an older deployer connects. Commands: at most 50 arguments of at most 4096 bytes, no NUL, the program first.
+- `pre_deploy`, `command`, `restart` and `cron` are left out of the spec when not used, because a deployer before 0.6.1 refuses fields it does not know. The hub refuses a deploy or rollback that uses them with 409 `deployer_outdated` while that server's deployer is older, and fails one that waited when an older deployer connects. Commands: at most 50 arguments of at most 4096 bytes, no NUL, the program first.
+
+## Scheduled jobs
+
+`cron: [{name, schedule, command, limit_secs}]` in the deploy config, so a rollback brings back the jobs of that version. A change of the jobs alone replaces no container: the next deploy of the same version only gives them to the scheduler. At most 10 per app; `name` like an app name and unique in it; `command` as above and not empty; `limit_secs` 10 to 86400. Checked by the hub and again by the deployer.
+
+- `schedule` is five cron fields in UTC: minute, hour, day of the month, month, day of the week (0 or 7 is Sunday). Numbers with `*`, lists, ranges and steps (`*/15`, `1-5`, `10-50/20`, `5/15` from 5 on); no names like `MON` and no `@daily`. As in classic cron, when both day fields are restricted (neither starts with `*`) a day counts that fits either of them, otherwise it has to fit both. A schedule that never comes within five years, like February 30, is refused. The page shows the next runs in the time of the browser.
+- The deployer keeps the schedule, so it runs while the hub is away. One thread sleeps until the next minute that a job is due, and wakes when a job of the deployer ends, because the jobs may have changed. The minute is written to `apps/NAME/cron.json` before the run starts, so the same minute never runs twice, also after a restart or a reboot. Minutes that pass while the deployer is down are not caught up.
+- A run is the container `temuku-NAME-JOB-cron-JOBNAME` with label `temuku.job=JOB-cron-JOBNAME`: the image of the version that serves, with the env, files, volumes, memory and CPU of its container as Docker has them, the security settings above, no name on the network, restart `no`. It is removed on every path. A deploy leaves it alone, the removal of the app ends it, and so does a start of the deployer, which counts the run as failed.
+- One run of a job at a time. A run that is due, or asked for, while the last one still runs is skipped, and the skip is reported. Exit code 0 is `ok`, any other `failed`, and a run that is not over after `limit_secs` is ended and reported as `time_limit`.
+- Each run is reported when it starts and when it ends, with the end of its output (400 bytes, hidden as above). The last end of each job is in `cron.json` and repeated in the next `hello`, so a run while the hub was away still counts. The hub keeps the newest 20 runs of each job and 200 of an app.
+- The newest end of a job that failed or ran into its time limit opens one `cron` alert for the app, and the next one that works resolves it. A job that is taken out of the app and deployed resolves it too, and so does the removal of the app.
 
 ## Route file
 
@@ -76,6 +87,7 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 
 - First message `hello`. Another protocol number: the hub answers by closing, and shows that the deployer needs an update.
 - `run` with a job id that is finished returns the stored result. One that runs goes on.
+- `run_cron` asks for a run of a scheduled job now; the deployer answers with `cron` messages like for every run. A deployer only sends `cron` when it has jobs, which only a hub that knows them gives it.
 - Logs: at most 4 streams, 500 lines back, 64 KB a second, the rest is dropped and counted. They never hold up a job. A stream shows the newest container of the app, also one that is not healthy yet, and ends with it.
 
 ## Hub
@@ -103,6 +115,8 @@ Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to the
 | `POST /api/deploy/apps/{id}/token` (admin) | `{days}`, 1 to 365 | `{token, expires_at}`, shown once, the old one stops |
 | `DELETE /api/deploy/apps/{id}/token` (admin) | | 204 |
 | `GET /api/deploy/apps/{id}/logs` (admin) | | SSE: `log` with `string[]`, `end` with a reason |
+| `GET /api/deploy/apps/{id}/cron` (admin) | | `CronRuns[]`, one for each saved job |
+| `POST /api/deploy/apps/{id}/cron/{name}/run` (admin) | | 202, the deployer runs it in the version that serves; 409 `cron_running` while a run of the job goes on, `deployer_offline`. Noted in the history |
 | `POST /api/ci/deploy` (`Bearer tmd_...`) | `{tag}` | 202 `CiDeploy`; 429 `too_many_deploys` after 10 new ones in a minute; 409 `stop_waiting` or `rollback_waiting` while a stop or a rollback of a person waits. The same tag while it waits or runs returns that deploy |
 | `GET /api/ci/deploy/{id}?wait=50` (`Bearer tmd_...`) | | `CiDeploy`, as soon as it is finished or after `wait` seconds |
 | `GET /install-deployer.sh`, `GET /download/temuku-deployer-linux-{amd64,arm64}[.sha256]` | | as for the agent |
@@ -126,7 +140,8 @@ type AppConfig = { port: number | null; domains: string[]; blocked_paths: string
   single: boolean; drain_secs: number; stop_secs: number; memory_mb: number | null; milli_cpus: number | null
   volumes: { name: string; path: string }[]; env_keys: string[]; file_paths: string[]
   pre_deploy: string[]; command: string[]   // arguments, no shell. Empty: none, and the command of the image
-  restart: { policy: 'always' } | { policy: 'never' } | { policy: 'on_failure'; retries: number }
+  restart: { policy: 'always' } | { policy: 'never' } | { policy: 'on_failure'; retries: number } // retries only with on_failure
+  cron: { name: string; schedule: string; command: string[]; limit_secs: number }[] // schedule in UTC
   pending: boolean         // changed since the current deploy
   token: { expires_at: number; last_used: number | null } | null }
 type NewApp = { name: string; image: string } & Partial<Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token'>>
@@ -136,4 +151,6 @@ type Deploy = { id: string; kind: 'deploy' | 'rollback' | 'restart' | 'stop' | '
   can_roll_back: boolean }
 type Activity = { id: string; at: number; by: string; app: string | null; what: string }
 type CiDeploy = { id: string; status: Deploy['status']; finished: boolean; message: string }
+type CronRuns = { name: string; next: number[]   // the next 3 runs, unix seconds
+  runs: { started: number; secs: number; outcome: 'running' | 'ok' | 'failed' | 'time_limit' | 'skipped'; exit_code: number | null; log: string }[] } // newest first
 ```

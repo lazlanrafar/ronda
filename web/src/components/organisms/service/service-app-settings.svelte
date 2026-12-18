@@ -9,6 +9,7 @@
   import { go } from '../../../router.svelte'
   import type { AppConfig, AppSettings, Deploy, DeployApp } from '../../../types'
   import ServiceAppFields from './service-app-fields.svelte'
+  import ServiceCronRuns from './service-cron-runs.svelte'
   import ServiceToken from './service-token.svelte'
   import Form from '../../molecules/form.svelte'
   import Modal from '../../molecules/modal.svelte'
@@ -44,6 +45,7 @@
     scale: ['memory_mb', 'milli_cpus'],
     deploy: ['health_path', 'health_secs', 'drain_secs', 'stop_secs', 'single', 'pre_deploy', 'command', 'restart'],
     volumes: ['volumes'],
+    schedule: ['cron'],
   }
   const of = (keys: string[]) => Object.fromEntries(Object.entries(typed).filter(([key]) => keys.includes(key)))
   const save = async (keys: string[]) => {
@@ -121,6 +123,11 @@
   {#snippet fields()}<ServiceAppFields bind:draft part="volumes" />{/snippet}
   {@render part(SECTIONS.volumes, 'Saved. Used from the next deploy.', fields)}
 {/snippet}
+{#snippet schedule()}
+  {#snippet fields()}<ServiceAppFields bind:draft part="schedule" />{/snippet}
+  {@render part(SECTIONS.schedule, 'Saved. Used from the next deploy.', fields)}
+  {#if config.cron.length}<ServiceCronRuns {app} />{/if}
+{/snippet}
 {#snippet token()}<ServiceToken {app} token={config.token} {load} />{/snippet}
 {#snippet danger()}<div><Button variant="danger" onclick={() => (deleting = true)}>Delete service</Button></div>{/snippet}
 
@@ -130,6 +137,7 @@
     { id: 'network', title: 'Networking', icon: 'network', note: 'How visitors and other services reach it.', find: 'domain port path certificate host', body: network },
     { id: 'scale', title: 'Scale', icon: 'cpu', note: 'The most it may use. Empty means no limit.', find: 'memory ram cpu limit', body: scale },
     { id: 'deploy', title: 'Deploy', icon: 'deploy', note: 'How a new version takes over.', find: 'health check seconds drain stop single version pre-deploy migration start command restart', body: deploys },
+    { id: 'schedule', title: 'Schedule', icon: 'process', note: 'Commands that run on a schedule, like cron. Times are in UTC.', find: 'cron job scheduled task timer backup', body: schedule },
     { id: 'volumes', title: 'Volumes', icon: 'volume', note: 'Folders that survive a deploy. Temuku never deletes one.', find: 'folder data storage', body: volumes },
     { id: 'actions', title: 'GitHub Actions', icon: 'lock', note: 'A token that can deploy this one service and read how its deploys went. Nothing else.', find: 'token ci', body: token },
     { id: 'danger', title: 'Danger', icon: 'alert', note: 'The service stops, and its domains, variables, files and history are gone. Volumes stay on the server.', find: 'delete remove', body: danger },

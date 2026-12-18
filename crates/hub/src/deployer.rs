@@ -3,7 +3,7 @@
 use crate::{
     api::{self, ApiError},
     auth::{self, User},
-    deploy, lock, App, Shared,
+    cron, deploy, lock, App, Shared,
 };
 use axum::{
     extract::{
@@ -54,6 +54,7 @@ enum Tell {
     /// Look again: at the queue, and for log streams that nobody reads any more.
     Wake,
     Logs { app: String, to: mpsc::Sender<Lines> },
+    Cron { app: String, name: String },
 }
 
 pub enum Lines {
@@ -156,7 +157,7 @@ async fn greet(app: &Shared, hash: [u8; 32], server: i64, ws: &mut WebSocket, te
 
 /// Takes in what happened while there was no connection.
 fn welcome(app: &App, server: i64, text: &str) -> Result<(), ApiError> {
-    let Ok(FromDeployer::Hello { mut images, mut apps, mut results, .. }) = serde_json::from_str(text) else {
+    let Ok(FromDeployer::Hello { mut images, mut apps, mut results, mut cron, .. }) = serde_json::from_str(text) else {
         return Err(ApiError::bad("invalid_hello", "not a hello"));
     };
     images.retain(|i| i.len() <= 210 && !i.contains(char::is_control));
@@ -169,6 +170,10 @@ fn welcome(app: &App, server: i64, text: &str) -> Result<(), ApiError> {
     deploy::skip_used_jobs(&app.conn(), highest)?;
     for result in results {
         deploy::done(app, server, result)?;
+    }
+    cron.truncate(10 * deploy::MAX_APPS);
+    for run in cron {
+        cron::record(app, server, run)?;
     }
     deploy::states(app, server, &apps, true)
 }
@@ -261,6 +266,11 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
                             return;
                         }
                     }
+                    Some(Tell::Cron { app, name }) => {
+                        if !say(ws, &ToDeployer::RunCron { app, name }).await {
+                            return;
+                        }
+                    }
                     // Closed together with `ended`, which knows why.
                     None => {}
                 }
@@ -281,7 +291,8 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
             _ => return,
         };
         let Ok(message) = serde_json::from_str::<FromDeployer>(&text) else { return };
-        if let FromDeployer::Log { .. } = message {
+        // A job every minute in every app would be more than other changes.
+        if let FromDeployer::Log { .. } | FromDeployer::Cron(_) = message {
             log_bytes += text.len();
             log_messages += 1;
         } else {
@@ -309,6 +320,7 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
                 look = true;
                 app.blocking(move |app| deploy::done(app, server, result)).await
             }
+            FromDeployer::Cron(run) => app.blocking(move |app| cron::record(app, server, run)).await,
             FromDeployer::Apps { mut apps } => {
                 apps.truncate(2 * deploy::MAX_APPS);
                 app.blocking(move |app| deploy::states(app, server, &apps, false)).await
@@ -381,6 +393,12 @@ impl Drop for Window {
         self.lines.close();
         let _ = self.tell.try_send(Tell::Wake);
     }
+}
+
+/// A run of a scheduled job now. The deployer reports it like the others.
+pub fn run_cron(app: &App, server: i64, slug: String, name: String) -> Result<(), ApiError> {
+    let tell = lock(&app.deployers).get(&server).map(|link| link.tell.clone()).ok_or_else(offline)?;
+    tell.try_send(Tell::Cron { app: slug, name }).map_err(|_| offline())
 }
 
 pub fn open_logs(app: &App, user: User, id: &str) -> Result<Window, ApiError> {

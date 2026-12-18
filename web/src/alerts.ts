@@ -9,6 +9,7 @@ export const ALERTS: Record<AlertKind, [label: string, icon: IconName]> = {
   disk_soon: ['SSD full soon', 'disk'],
   offline: ['Offline', 'server'],
   app: ['App down', 'coolify'],
+  cron: ['Job failed', 'process'],
 }
 
 /** Minutes, as the hub takes them. */

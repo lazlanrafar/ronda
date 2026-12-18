@@ -9,7 +9,7 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-use temuku_proto::deploy::{JobResult, Restart, Step};
+use temuku_proto::deploy::{CronJob, JobResult, Restart, Step};
 
 /// A field that a later version adds is empty in the files of this one.
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
@@ -43,6 +43,9 @@ pub struct Version {
     /// Given back to it when a failed deploy starts it again.
     #[serde(default)]
     pub restart: Restart,
+    /// Its scheduled jobs, which run while it serves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cron: Vec<CronJob>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

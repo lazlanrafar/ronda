@@ -46,9 +46,10 @@ test('highest meter and alerts', () => {
     'SSD 90% used, limit 85%',
     'Offline',
   ])
-  expect(openAlerts([server('a', { alerts: ['app', 'disk_soon'], apps_down: ['shop / api', 'blog / web'], disk_full_days: 5 })]).map((a) => a.text)).toEqual([
+  expect(openAlerts([server('a', { alerts: ['app', 'cron', 'disk_soon'], apps_down: ['shop / api', 'blog / web'], disk_full_days: 5 })]).map((a) => a.text)).toEqual([
     'Down: shop / api',
     'Down: blog / web',
+    'A scheduled job failed',
     'SSD full in about 5 days',
   ])
 })

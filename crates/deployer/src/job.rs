@@ -2,6 +2,7 @@
 //! Every step is in `state.json` before it starts. What Docker or Traefik cannot tell is asked again, never guessed.
 use crate::{
     config::Config,
+    cron::Cron,
     docker::{self, Create, Endpoint, HostConfig, LogConfig, LogLimits, Mount, Networking, RestartPolicy},
     live::Outbox,
     login, route,
@@ -45,6 +46,7 @@ pub struct Deployer {
     pulls: (Mutex<usize>, Condvar),
     /// One switch at a time, so that two apps cannot take the same domain at the same moment.
     switch: Mutex<()>,
+    pub cron: Cron,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -52,7 +54,7 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Asks until Docker answers.
-fn certain<T>(what: &str, mut ask: impl FnMut() -> docker::Result<T>) -> docker::Result<T> {
+pub fn certain<T>(what: &str, mut ask: impl FnMut() -> docker::Result<T>) -> docker::Result<T> {
     let mut said = false;
     loop {
         match ask() {
@@ -74,7 +76,7 @@ fn text(e: docker::Error) -> String {
 
 impl Deployer {
     pub fn new(cfg: Config, hub: Outbox) -> Self {
-        Self { cfg, hub, running: Mutex::default(), pulls: Default::default(), switch: Mutex::default() }
+        Self { cfg, hub, running: Mutex::default(), pulls: Default::default(), switch: Mutex::default(), cron: Cron::default() }
     }
 
     /// Finishes or undoes what a crash or a reboot left, while the connection to the hub is already up.
@@ -167,6 +169,8 @@ impl Deployer {
         // Over, although the old version may still have to stop.
         lock(&self.running).remove(&result.job);
         self.hub.wake();
+        // Its scheduled jobs may have changed.
+        self.cron.wake();
         eprintln!("job {}: {}", result.job, result.message);
         self.hub.send(&FromDeployer::Done(result));
     }
@@ -235,6 +239,7 @@ impl Deployer {
             single: spec.single || !spec.volumes.is_empty(),
             domains: spec.domains.clone(),
             restart: spec.restart,
+            cron: spec.cron.clone(),
         };
         let current = match &state.current {
             Some(c) => docker::find(app, c.job).map_err(text)?,
@@ -243,8 +248,10 @@ impl Deployer {
         let routed = spec.domains.is_empty() || route::read(cfg, app).is_ok_and(|f| f.is_some());
         let runs = current.as_ref().is_some_and(|c| c.state == "running" || c.state == "restarting");
         let up = current.as_ref().is_some_and(|c| c.state == "running" && !c.status.contains("(unhealthy)"));
-        if let Some(c) = state.current.clone().filter(|c| up && routed && c.digest == version.digest && c.spec == print) {
-            // Nothing to replace, but a domain may lead here by now.
+        if let Some(c) = state.current.as_mut().filter(|c| up && routed && c.digest == version.digest && c.spec == print) {
+            // Nothing to replace, but a domain may lead here by now, and the scheduled jobs are not part of the container.
+            c.cron = version.cron;
+            let c = c.clone();
             return Ok(self.certificates(state, app, &c, spec));
         }
 
@@ -483,7 +490,9 @@ impl Deployer {
         let failed = state.last.as_ref().filter(|l| !l.ok).map(|l| l.job.to_string());
         let useless = |c: &&docker::Listed| {
             let job = c.label(docker::JOB);
-            c.label(docker::APP) == Some(app) && job != current.as_deref() && (current.is_some() || job == failed.as_deref())
+            // A scheduled job may still run; the deployer removes those when it starts.
+            let cron = job.is_some_and(|j| j.contains(crate::cron::LABEL));
+            c.label(docker::APP) == Some(app) && job != current.as_deref() && (current.is_some() || job == failed.as_deref()) && !cron
         };
         for c in docker::ours().unwrap_or_default().iter().filter(useless) {
             match docker::remove(&c.id) {
@@ -565,26 +574,42 @@ impl Deployer {
     }
 
     fn container(&self, app: &str, version: &Version, spec: &Spec, mounts: Vec<Mount>) -> Create {
-        let labels = [(docker::APP, app), (docker::JOB, &version.job.to_string()), (docker::MANAGED, "true"), ("traefik.enable", "false")];
+        let memory = spec.memory_mb.unwrap_or(0) as u64 * 1024 * 1024;
+        let host = self.host(spec.restart.into(), memory, spec.milli_cpus.unwrap_or(0) as u64 * 1_000_000, mounts);
+        let mut create = self.create(app, &version.job.to_string(), version, host, true);
+        create.cmd = spec.command.clone();
+        create.env = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        create
+    }
+
+    /// A container of a version, without a command or env. `alias`: others on the network reach it by the name of the app.
+    pub fn create(&self, app: &str, job: &str, version: &Version, host_config: HostConfig, alias: bool) -> Create {
+        let labels = [(docker::APP, app), (docker::JOB, job), (docker::MANAGED, "true"), ("traefik.enable", "false")];
+        let aliases = if alias { vec![app.into()] } else { vec![] };
         Create {
             image: format!("{}@{}", version.image, version.digest),
-            cmd: spec.command.clone(),
-            env: spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+            cmd: vec![],
+            env: vec![],
             labels: labels.map(|(k, v)| (k.to_string(), v.to_string())).into(),
-            stop_timeout: spec.stop_secs,
-            host_config: HostConfig {
-                network_mode: self.cfg.network.clone(),
-                restart_policy: spec.restart.into(),
-                memory: spec.memory_mb.unwrap_or(0) as u64 * 1024 * 1024,
-                nano_cpus: spec.milli_cpus.unwrap_or(0) as u64 * 1_000_000,
-                pids_limit: 2048,
-                cap_drop: ["ALL"],
-                cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "NET_BIND_SERVICE", "SETGID", "SETUID"],
-                security_opt: ["no-new-privileges"],
-                log_config: LogConfig { r#type: "json-file", config: LogLimits { max_size: "10m", max_file: "3" } },
-                mounts,
-            },
-            networking_config: Networking { endpoints_config: BTreeMap::from([(self.cfg.network.clone(), Endpoint { aliases: vec![app.into()] })]) },
+            stop_timeout: version.stop_secs,
+            host_config,
+            networking_config: Networking { endpoints_config: BTreeMap::from([(self.cfg.network.clone(), Endpoint { aliases })]) },
+        }
+    }
+
+    /// Everything but the limits and mounts is set by us, never by the hub.
+    pub fn host(&self, restart_policy: RestartPolicy, memory: u64, nano_cpus: u64, mounts: Vec<Mount>) -> HostConfig {
+        HostConfig {
+            network_mode: self.cfg.network.clone(),
+            restart_policy,
+            memory,
+            nano_cpus,
+            pids_limit: 2048,
+            cap_drop: ["ALL"],
+            cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "NET_BIND_SERVICE", "SETGID", "SETUID"],
+            security_opt: ["no-new-privileges"],
+            log_config: LogConfig { r#type: "json-file", config: LogLimits { max_size: "10m", max_file: "3" } },
+            mounts,
         }
     }
 
@@ -706,7 +731,7 @@ impl Deployer {
         for image in std::mem::take(&mut state.images) {
             self.drop_image(app, state, &image);
         }
-        for left in ["files", "route.old", "failed.log"] {
+        for left in ["files", "route.old", "failed.log", "cron.json"] {
             let path = folder.path.join(left);
             let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
         }
@@ -723,6 +748,7 @@ impl Deployer {
             results: states.filter_map(|s| s.last).collect(),
             running: lock(&self.running).iter().copied().collect(),
             apps: self.apps(),
+            cron: self.cron_results(),
         }
     }
 
@@ -783,15 +809,25 @@ fn old_route(folder: &Folder) -> std::io::Result<Option<String>> {
     fs::read_to_string(folder.path.join("route.old")).map(|t| t.strip_prefix('+').map(str::to_string))
 }
 
-/// The container of a pre-deploy command, found by label and name like every container of ours.
+/// The container of a pre-deploy command.
 fn remove_pre(app: &str, job: i64) -> docker::Result<()> {
-    let label = format!("{job}-pre");
-    docker::ours()?.iter().filter(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&label)).try_for_each(|c| docker::remove(&c.id))
+    remove_labelled(app, &format!("{job}-pre"))
 }
 
-/// The last whole lines that a container wrote, short enough that the message still says what serves. Env values and files
-/// are hidden here for the log of the deployer, and again by the hub, which knows more values.
+/// Found by label and name like every container of ours, never by its name alone.
+pub fn remove_labelled(app: &str, job: &str) -> docker::Result<()> {
+    docker::ours()?.iter().filter(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(job)).try_for_each(|c| docker::remove(&c.id))
+}
+
+/// The end of the output of a failed pre-deploy command, short enough that the message still says what serves.
 fn tail(name: &str, spec: &Spec) -> String {
+    let text = last_lines(name, spec.env.values().chain(spec.files.iter().map(|f| &f.content)));
+    if text.is_empty() { text } else { format!(" Its output ends with: {text}") }
+}
+
+/// The last whole lines that a container wrote, at most 400 bytes. Env values and files are hidden here for the log of the
+/// deployer, and again by the hub, which knows more values.
+pub fn last_lines<'a>(name: &str, secrets: impl Iterator<Item = &'a String>) -> String {
     let mut raw = vec![];
     if let Ok((log, _)) = docker::logs(name, 10, false) {
         let _ = log.take(16 * 1024).read_to_end(&mut raw);
@@ -807,10 +843,10 @@ fn tail(name: &str, spec: &Spec) -> String {
         lines.insert(0, line);
     }
     let mut text = lines.join(" / ");
-    for secret in spec.env.values().chain(spec.files.iter().map(|f| &f.content)).filter(|v| v.len() >= 6) {
+    for secret in secrets.filter(|v| v.len() >= 6) {
         text = text.replace(secret.as_str(), "[hidden]");
     }
-    if text.is_empty() { text } else { format!(" Its output ends with: {text}") }
+    text
 }
 
 /// Only on the server: a log can hold secrets, so it never goes into a message.
@@ -824,7 +860,8 @@ fn keep_log(folder: &Folder, name: &str) {
 
 /// Tag and digest are compared on their own. A new Rust version may hash differently: that costs one needless deploy.
 fn fingerprint(spec: &Spec) -> u64 {
-    let same = Spec { tag: String::new(), digest: None, ..spec.clone() };
+    // Scheduled jobs run beside the container, so changing them replaces nothing.
+    let same = Spec { tag: String::new(), digest: None, cron: vec![], ..spec.clone() };
     let mut h = DefaultHasher::new();
     serde_json::to_vec(&same).unwrap_or_default().hash(&mut h);
     h.finish()
@@ -893,6 +930,9 @@ fn allowed(cfg: &Config, app: &str, s: &Spec) -> Result<(), String> {
     }
     if !check::command(&s.pre_deploy) || !check::command(&s.command) || !check::restart(s.restart) {
         return no("A command or the restart policy");
+    }
+    if !check::cron(&s.cron) {
+        return no("A scheduled job");
     }
     if s.env.len() > 500 || !s.env.iter().all(|(k, v)| check::env_key(k) && !v.contains('\0')) {
         return no("An environment variable");
@@ -969,6 +1009,10 @@ mod tests {
             ("pre_deploy", json!(vec!["a"; 51])),
             ("restart", json!({ "policy": "on_failure", "retries": 0 })),
             ("restart", json!({ "policy": "on_failure", "retries": 1000 })),
+            ("cron", json!([{ "name": "../x", "schedule": "* * * * *", "command": ["x"], "limit_secs": 60 }])),
+            ("cron", json!([{ "name": "x", "schedule": "* * * * * *", "command": ["x"], "limit_secs": 60 }])),
+            ("cron", json!([{ "name": "x", "schedule": "* * * * *", "command": [], "limit_secs": 60 }])),
+            ("cron", json!([{ "name": "x", "schedule": "* * * * *", "command": ["x"], "limit_secs": 100_000 }])),
         ] {
             let e = allowed(&cfg, "shop", &spec(&[(key, bad.clone())])).expect_err(&format!("{key}: {bad}"));
             assert!(!e.contains("s3cret"));
@@ -980,7 +1024,7 @@ mod tests {
     fn the_container_is_closed_by_default_and_unchanged_specs_are_seen() {
         let d = Deployer::new(config(&[]).unwrap(), Outbox::new().unwrap());
         let s = spec(&[("memory_mb", json!(64)), ("milli_cpus", json!(500))]);
-        let version = Version { job: 7, image: s.image.clone(), tag: s.tag.clone(), digest: "sha256:0".into(), spec: 0, stop_secs: 30, single: true, domains: vec![], restart: Restart::Always };
+        let version = Version { job: 7, image: s.image.clone(), tag: s.tag.clone(), digest: "sha256:0".into(), spec: 0, stop_secs: 30, single: true, domains: vec![], restart: Restart::Always, cron: vec![] };
         let v = serde_json::to_value(d.container("shop", &version, &s, vec![])).unwrap();
         let h = &v["HostConfig"];
         assert_eq!((&v["Image"], &h["CapDrop"], &h["SecurityOpt"]), (&json!("ghcr.io/acme/shop@sha256:0"), &json!(["ALL"]), &json!(["no-new-privileges"])));
@@ -1005,7 +1049,7 @@ mod tests {
 
     fn second_with(fake: &Fake, more: &[(&str, Value)]) -> JobResult {
         let d = &fake.deployer;
-        let version = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always };
+        let version = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always, cron: vec![] };
         Folder::lock(&d.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
         let digest = format!("sha256:{}", "0".repeat(64));
         let spec = spec(&[&[("tag", json!("v2")), ("digest", json!(digest)), ("domains", json!([])), ("health_path", json!(null))], more].concat());
@@ -1077,9 +1121,23 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_jobs_change_without_a_new_container() {
+        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        assert!(second(&fake, &[]).ok);
+        let jobs = json!([{ "name": "nightly", "schedule": "0 3 * * *", "command": ["rake", "cleanup"], "limit_secs": 600 }]);
+        let digest = format!("sha256:{}", "0".repeat(64));
+        let s = spec(&[("tag", json!("v2")), ("digest", json!(digest)), ("domains", json!([])), ("health_path", json!(null)), ("cron", jobs.clone())]);
+        fake.deployer.work(3, "shop", Action::Deploy(Box::new(s)));
+        let state = state::load(&fake.deployer.cfg.state.join("apps/shop")).unwrap();
+        assert!(state.last.unwrap().message.contains("already runs like this"));
+        let current = state.current.unwrap();
+        assert_eq!((current.job, serde_json::to_value(&current.cron).unwrap()), (2, jobs));
+    }
+
+    #[test]
     fn a_stopped_app_says_how_it_ended() {
         let fake = Fake::start(vec![container(1, "temuku-shop-1", "exited", "Exited (1) 5 seconds ago")], |_| None);
-        let version = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Never };
+        let version = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Never, cron: vec![] };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
         assert_eq!(fake.deployer.apps(), [AppState { app: "shop".into(), status: AppStatus::Stopped, job: Some(1), exit_code: Some(1) }]);
     }

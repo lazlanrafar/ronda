@@ -12,6 +12,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
+    time::Duration,
 };
 
 thread_local!(static SOCKET: RefCell<PathBuf> = RefCell::default());
@@ -21,8 +22,13 @@ pub fn socket() -> PathBuf {
     SOCKET.with_borrow(Clone::clone)
 }
 
+/// For a thread that a test starts.
+pub fn set_socket(path: PathBuf) {
+    SOCKET.set(path);
+}
+
 pub struct Fake {
-    pub deployer: Deployer,
+    pub deployer: Arc<Deployer>,
     pub root: PathBuf,
     /// As Docker lists them.
     pub containers: Arc<Mutex<Vec<Value>>>,
@@ -61,6 +67,11 @@ impl Fake {
                     Some(why) => (500, json!({ "message": why })),
                     None => answer(&mut all.lock().unwrap(), &asked, &body),
                 };
+                // A command that does not end: the answer starts, and its end never comes.
+                if code == 0 {
+                    thread::spawn(move || write!(s, "HTTP/1.0 200 X\r\n\r\n").map(|()| thread::sleep(Duration::from_secs(3))));
+                    continue;
+                }
                 // A log comes in the frames of Docker.
                 let body = match answer {
                     Value::String(log) => [&[1, 0, 0, 0][..], &(log.len() as u32).to_be_bytes(), log.as_bytes()].concat(),
@@ -72,7 +83,7 @@ impl Fake {
         let path = |p: &str| root.join(p).display().to_string();
         // Nothing listens on port 1, so every route counts as gone.
         let cfg = config(&[("TEMUKU_STATE", &path("state")), ("TEMUKU_ROUTES", &path("proxy/dynamic")), ("TEMUKU_PROXY", "http://127.0.0.1:1")]).unwrap();
-        Self { deployer: Deployer::new(cfg, Outbox::new().unwrap()), root, containers }
+        Self { deployer: Arc::new(Deployer::new(cfg, Outbox::new().unwrap())), root, containers }
     }
 
     /// Name and state of the container of a job.
@@ -103,7 +114,7 @@ fn answer(all: &mut Vec<Value>, asked: &str, body: &[u8]) -> (u16, Value) {
             let labels = &body["Labels"];
             // Cmd and RestartPolicy only for the tests to look at: Docker does not list them.
             let (cmd, restart) = (&body["Cmd"], &body["HostConfig"]["RestartPolicy"]);
-            all.push(json!({ "Id": format!("id-{}", labels[docker::JOB].as_str().unwrap()), "Names": [name], "State": "created", "Status": "Created", "Labels": labels, "Cmd": cmd, "RestartPolicy": restart }));
+            all.push(json!({ "Id": format!("id-{}", labels[docker::JOB].as_str().unwrap()), "Names": [name], "State": "created", "Status": "Created", "Labels": labels, "Cmd": cmd, "RestartPolicy": restart, "Body": body }));
             return (201, Value::Null);
         }
         ("GET" | "DELETE", ["images", ..]) => return (200, json!({})),
@@ -118,6 +129,7 @@ fn answer(all: &mut Vec<Value>, asked: &str, body: &[u8]) -> (u16, Value) {
         ("POST", ["stop"]) => all[i]["State"] = json!("exited"),
         ("POST", ["rename"]) => all[i]["Names"] = json!([name]),
         ("POST", ["update"]) => {}
+        ("POST", ["wait"]) if all[i]["Cmd"][0] == "sleep" => return (0, Value::Null),
         // A command `false` fails, like the program of that name.
         ("POST", ["wait"]) => {
             all[i]["State"] = json!("exited");
@@ -126,7 +138,9 @@ fn answer(all: &mut Vec<Value>, asked: &str, body: &[u8]) -> (u16, Value) {
         ("GET", ["logs"]) => return (200, json!(format!("migrating\nthe password is s3cret-value\n{}\nfailed\n", "x".repeat(400)))),
         ("GET", ["json"]) => {
             let state = json!({ "Running": all[i]["State"] == "running", "Restarting": false, "ExitCode": 0, "StartedAt": "", "Health": { "Status": "healthy" } });
-            return (200, json!({ "RestartCount": 0, "State": state, "NetworkSettings": { "Networks": {} } }));
+            let body = &all[i]["Body"];
+            let (config, host) = (json!({ "Env": body["Env"] }), body.get("HostConfig").cloned().unwrap_or(json!({})));
+            return (200, json!({ "RestartCount": 0, "State": state, "NetworkSettings": { "Networks": {} }, "Config": config, "HostConfig": host }));
         }
         _ => return (400, json!({ "message": asked })),
     }

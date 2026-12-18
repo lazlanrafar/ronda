@@ -409,6 +409,22 @@ CREATE INDEX deploy_activity_by ON deploy_activity (server_id, by, app, id);
 ","
 -- How the container of a stopped app ended, as its deployer says.
 ALTER TABLE deploy_apps ADD COLUMN exit_code INTEGER;
+","
+-- The runs of scheduled jobs as the deployer reports them, the newest few of each job.
+CREATE TABLE cron_runs (
+  id INTEGER PRIMARY KEY,
+  app_id INTEGER NOT NULL REFERENCES deploy_apps(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  started INTEGER NOT NULL,
+  secs INTEGER NOT NULL,
+  -- running, ok, failed, time_limit or skipped
+  outcome TEXT NOT NULL,
+  exit_code INTEGER,
+  log TEXT NOT NULL,
+  UNIQUE (app_id, name, started)
+);
+-- Open while the newest end of one of its jobs failed.
+ALTER TABLE deploy_apps ADD COLUMN cron_alert INTEGER;
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

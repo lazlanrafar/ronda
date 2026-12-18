@@ -4,6 +4,7 @@ mod api;
 mod apps;
 mod auth;
 mod connections;
+mod cron;
 mod db;
 mod deploy;
 mod deploy_api;

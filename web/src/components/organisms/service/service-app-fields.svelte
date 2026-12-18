@@ -7,7 +7,7 @@
   import NativeSelect from '../../atoms/native-select.svelte'
 
   /** basic: what a new app needs. The rest belongs to one section of the settings each. */
-  let { draft = $bindable(), part }: { draft: Draft; part: 'basic' | 'paths' | 'deploy' | 'scale' | 'volumes' } = $props()
+  let { draft = $bindable(), part }: { draft: Draft; part: 'basic' | 'paths' | 'deploy' | 'scale' | 'volumes' | 'schedule' } = $props()
 </script>
 
 {#snippet note(text: string)}<span class="text-muted-ink text-xs">{text}</span>{/snippet}
@@ -98,6 +98,37 @@
       <Input type="number" min="0.05" step="0.05" placeholder="No limit" bind:value={draft.cpus} />
     </label>
   </div>
+{:else if part === 'schedule'}
+  <fieldset class="grid min-w-0 gap-3">
+    <legend class="sr-only">Scheduled jobs</legend>
+    {#each draft.cron as job, i (job)}
+      <div class="grid gap-3 rounded-lg border p-3">
+        <div class="grid gap-3 sm:grid-cols-[1fr_1fr_8rem_auto] sm:items-end">
+          <label class="grid content-start gap-1">
+            <span>Name</span>
+            <Input bind:value={job.name} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="a-z, 0-9 and dashes inside" maxlength={40} placeholder="nightly" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          </label>
+          <label class="grid content-start gap-1">
+            <span>Schedule (UTC)</span>
+            <Input bind:value={job.schedule} required maxlength={100} placeholder="0 3 * * *" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          </label>
+          <label class="grid content-start gap-1">
+            <span>Time limit (s)</span>
+            <Input type="number" min="10" max="86400" step="1" required bind:value={job.limit_secs} />
+          </label>
+          <Button type="button" aria-label="Remove job {i + 1}" onclick={() => draft.cron.splice(i, 1)}>Remove</Button>
+        </div>
+        <label class="grid gap-1">
+          <span>Command</span>
+          <Textarea rows={2} bind:value={job.command} required placeholder={'npm\nrun\ncleanup'} autocapitalize="off" spellcheck="false"></Textarea>
+        </label>
+      </div>
+    {/each}
+    {#if draft.cron.length < 10}
+      <Button type="button" class="justify-self-start" onclick={() => draft.cron.push({ name: '', schedule: '', command: '', limit_secs: 3600 })}><Icon name="plus" />Add job</Button>
+    {/if}
+    {@render note('Each job runs in a short-lived container of the version that serves, with its variables, files and volumes. The schedule is five cron fields in UTC: minute, hour, day of the month, month, day of the week. A run that is due while the last one still runs is skipped, and one over its time limit is ended. A failed run opens an alert. One argument per line, no shell.')}
+  </fieldset>
 {:else}
   <fieldset class="grid min-w-0 gap-2">
     <legend class="sr-only">Volumes</legend>

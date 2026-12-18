@@ -1,4 +1,4 @@
-import type { AppConfig, AppSettings, Deploy, DeployApp, Restart } from './types'
+import type { AppConfig, AppSettings, CronRun, Deploy, DeployApp, Restart } from './types'
 
 type Look = [text: string, tone: '' | 'ok' | 'warn' | 'bad']
 
@@ -15,6 +15,13 @@ export const DEPLOY_STATUS: Record<Deploy['status'], Look> = {
   succeeded: ['Done', 'ok'],
   failed: ['Failed', 'bad'],
   superseded: ['Replaced by a newer one', ''],
+}
+export const CRON_OUTCOME: Record<CronRun['outcome'], Look> = {
+  running: ['Running', ''],
+  ok: ['Done', 'ok'],
+  failed: ['Failed', 'bad'],
+  time_limit: ['Ended at time limit', 'bad'],
+  skipped: ['Skipped', 'warn'],
 }
 export const KINDS: Record<Deploy['kind'], string> = { deploy: 'Deploy', rollback: 'Roll back to', restart: 'Restart', stop: 'Stop', start: 'Start', remove: 'Remove' }
 const STEPS: [Deploy['step'], string][] = [
@@ -52,11 +59,12 @@ export type Draft = Pick<AppSettings, 'port' | 'single' | 'memory_mb' | 'volumes
   domains: string; blocked_paths: string; health_path: string; cpus: number | null
   health_secs: number | null; drain_secs: number | null; stop_secs: number | null
   pre_deploy: string; command: string; restart: Restart['policy']; retries: number | null
+  cron: { name: string; schedule: string; command: string; limit_secs: number | null }[]
 }
 
 export const DEFAULTS: AppSettings = {
   port: null, domains: [], blocked_paths: [], health_path: null, health_secs: 60, single: false, drain_secs: 10, stop_secs: 30, memory_mb: null, milli_cpus: null, volumes: [],
-  pre_deploy: [], command: [], restart: { policy: 'always' },
+  pre_deploy: [], command: [], restart: { policy: 'always' }, cron: [],
 }
 
 export function settingsOf(c: AppConfig): AppSettings {
@@ -75,6 +83,7 @@ export const toDraft = ({ milli_cpus, restart, ...c }: AppSettings): Draft => ({
   health_path: c.health_path ?? '',
   cpus: milli_cpus === null ? null : milli_cpus / 1000,
   volumes: c.volumes.map((v) => ({ ...v })),
+  cron: c.cron.map((j) => ({ ...j, command: j.command.join('\n') })),
 })
 
 const words = (text: string) => [...new Set(text.split(/[\s,]+/).filter(Boolean))]
@@ -95,6 +104,9 @@ export const fromDraft = ({ cpus, retries, restart, ...d }: Draft): AppSettings 
   stop_secs: d.stop_secs ?? DEFAULTS.stop_secs,
   milli_cpus: cpus === null ? null : Math.round(cpus * 1000),
   volumes: d.volumes.map((v) => ({ name: v.name.trim(), path: v.path.trim() })).filter((v) => v.name || v.path),
+  cron: d.cron
+    .map((j) => ({ name: j.name.trim(), schedule: j.schedule.trim().replace(/\s+/g, ' '), command: args(j.command), limit_secs: j.limit_secs ?? 3600 }))
+    .filter((j) => j.name || j.schedule || j.command.length),
 })
 
 /** New values from outside, without losing what is typed: a field that differs from `before` stays. */

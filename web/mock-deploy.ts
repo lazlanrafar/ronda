@@ -369,6 +369,15 @@ export function deployMock(hooks: Hooks) {
     }
     const project = await projectRoute(req, url, body)
     if (project) return project
+    const [, cronOf, runNow] = url.pathname.match(/^\/api\/deploy\/apps\/([^/]+)\/cron(?:\/([^/]+)\/run)?$/) ?? []
+    if (cronOf) {
+      const a = apps.find((x) => x.id === cronOf && hooks.sees(x.server_id))
+      if (!a) return fail(404, 'not_found', 'This app does not exist. It may have been deleted.')
+      if (!admin) return only()
+      if (runNow) return new Response(null, { status: 202 })
+      const hour = Math.ceil(now() / 3600) * 3600
+      return Response.json(a.settings.cron.map((j) => ({ name: j.name, next: [hour, hour + 3600, hour + 7200], runs: [] })))
+    }
     const [, id, sub] = url.pathname.match(/^\/api\/deploy\/apps\/([^/]+)(?:\/(\w+))?$/) ?? []
     if (!id) return null
     const a = apps.find((x) => x.id === id && hooks.sees(x.server_id))

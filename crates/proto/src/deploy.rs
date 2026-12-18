@@ -15,6 +15,8 @@ pub enum ToDeployer {
     Run { job: i64, app: String, action: Action },
     Logs { stream: u32, app: String, tail: u32 },
     StopLogs { stream: u32 },
+    /// A scheduled job of the version that serves, now. Skipped while it runs.
+    RunCron { app: String, name: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -63,13 +65,28 @@ pub struct Spec {
     pub command: Vec<String>,
     #[serde(default, skip_serializing_if = "Restart::is_always")]
     pub restart: Restart,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cron: Vec<CronJob>,
 }
 
 impl Spec {
     /// Whether it needs a deployer of 0.6.1 or later.
     pub fn uses_new_fields(&self) -> bool {
-        !self.pre_deploy.is_empty() || !self.command.is_empty() || !self.restart.is_always()
+        !self.pre_deploy.is_empty() || !self.command.is_empty() || !self.restart.is_always() || !self.cron.is_empty()
     }
+}
+
+/// A command that runs on a schedule in a container of the version that serves, like `crontab`, but in UTC.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CronJob {
+    pub name: String,
+    /// Five fields, see `crate::cron`.
+    pub schedule: String,
+    /// Arguments, no shell.
+    pub command: Vec<String>,
+    /// The container is ended after this long.
+    pub limit_secs: u32,
 }
 
 /// When Docker starts the container again after it ended. A container that the deployer stops never comes back by itself.
@@ -115,12 +132,51 @@ pub struct Volume {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromDeployer {
     /// The first message. `results` holds the last finished job of every app, in case the hub missed it.
-    Hello { protocol: u32, version: String, images: Vec<String>, apps: Vec<AppState>, results: Vec<JobResult>, running: Vec<i64> },
+    Hello {
+        protocol: u32,
+        version: String,
+        images: Vec<String>,
+        apps: Vec<AppState>,
+        results: Vec<JobResult>,
+        running: Vec<i64>,
+        /// The last run of every scheduled job that ended, in case the hub missed it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cron: Vec<CronRun>,
+    },
     Step { job: i64, step: Step },
     Done(JobResult),
     Apps { apps: Vec<AppState> },
     Log { stream: u32, lines: Vec<String> },
     LogEnd { stream: u32, reason: String },
+    /// When a run starts, ends or is skipped. Only a deployer with scheduled jobs sends it.
+    Cron(CronRun),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct CronRun {
+    pub app: String,
+    pub name: String,
+    /// Unix seconds. With app and name it is the same run when it is sent again.
+    pub started: i64,
+    pub secs: u32,
+    pub outcome: CronOutcome,
+    pub exit_code: Option<i64>,
+    /// The end of its output with values hidden, or why it did not run. Plain English or the app's own words.
+    pub log: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CronOutcome {
+    Running,
+    /// Exit code 0.
+    Ok,
+    /// Another exit code, or it could not start.
+    Failed,
+    /// The container was ended.
+    TimeLimit,
+    /// The run before was still going, or the job is not in the version that serves.
+    Skipped,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +314,17 @@ pub mod check {
         !matches!(r, super::Restart::OnFailure { retries } if !(1..=100).contains(&retries))
     }
 
+    /// At most 10 jobs, each with its own name, a schedule that comes, a command and 10 seconds to 24 hours.
+    pub fn cron(jobs: &[super::CronJob]) -> bool {
+        let mut names: Vec<&String> = jobs.iter().map(|j| &j.name).collect();
+        names.sort();
+        names.dedup();
+        let schedule = |s: &str| s.len() <= 100 && crate::cron::Schedule::parse(s).is_some_and(|s| s.next(0).is_some());
+        jobs.len() <= 10
+            && names.len() == jobs.len()
+            && jobs.iter().all(|j| name(&j.name) && schedule(&j.schedule) && !j.command.is_empty() && command(&j.command) && (10..=86_400).contains(&j.limit_secs))
+    }
+
     pub fn allowed(image_name: &str, entry: &str) -> bool {
         image(image_name)
             && match entry.strip_suffix("/*") {
@@ -327,7 +394,7 @@ mod tests {
         let spec: Spec = serde_json::from_str(old).unwrap();
         assert_eq!(serde_json::to_string(&spec).unwrap(), old, "byte for byte");
         assert!(!spec.uses_new_fields());
-        for (key, value) in [("pre_deploy", json!(["rake", "db:migrate"])), ("command", json!(["sh", "-c", "exec web"])), ("restart", json!({ "policy": "on_failure", "retries": 3 })), ("restart", json!({ "policy": "never" }))] {
+        for (key, value) in [("pre_deploy", json!(["rake", "db:migrate"])), ("command", json!(["sh", "-c", "exec web"])), ("restart", json!({ "policy": "on_failure", "retries": 3 })), ("restart", json!({ "policy": "never" })), ("cron", json!([{ "name": "nightly", "schedule": "0 3 * * *", "command": ["rake", "cleanup"], "limit_secs": 600 }]))] {
             let mut json: serde_json::Value = serde_json::from_str(old).unwrap();
             json[key] = value.clone();
             let spec: Spec = serde_json::from_value(json).unwrap();
@@ -344,5 +411,29 @@ mod tests {
         assert!(!command(&args(&[""])) && !command(&args(&["a\0b"])) && !command(&vec!["a".into(); 51]) && !command(&["a".repeat(4097)]));
         assert!(restart(Restart::Always) && restart(Restart::Never) && restart(Restart::OnFailure { retries: 1 }) && restart(Restart::OnFailure { retries: 100 }));
         assert!(!restart(Restart::OnFailure { retries: 0 }) && !restart(Restart::OnFailure { retries: 101 }));
+    }
+
+    #[test]
+    fn scheduled_jobs_stay_within_bounds() {
+        let job = |name: &str, schedule: &str, command: &[&str], limit_secs| CronJob { name: name.into(), schedule: schedule.into(), command: command.iter().map(|s| s.to_string()).collect(), limit_secs };
+        let good = job("nightly", "0 3 * * *", &["rake", "cleanup"], 600);
+        assert!(cron(&[]) && cron(std::slice::from_ref(&good)) && cron(&[job("a", "* * * * *", &["true"], 10), job("b", "*/5 * * * 1-5", &["sh", "-c", "x"], 86_400)]));
+        for bad in [
+            job("Nightly", "0 3 * * *", &["x"], 600),
+            job("", "0 3 * * *", &["x"], 600),
+            job("nightly", "0 3 * *", &["x"], 600),
+            job("nightly", "0 0 30 2 *", &["x"], 600),
+            job("nightly", &format!("{} 3 * * *", (0..50).map(|n| n.to_string()).collect::<Vec<_>>().join(",")), &["x"], 600),
+            job("nightly", "0 3 * * *", &[], 600),
+            job("nightly", "0 3 * * *", &[""], 600),
+            job("nightly", "0 3 * * *", &["a\0b"], 600),
+            job("nightly", "0 3 * * *", &["x"], 9),
+            job("nightly", "0 3 * * *", &["x"], 86_401),
+        ] {
+            assert!(!cron(std::slice::from_ref(&bad)), "{bad:?}");
+        }
+        assert!(!cron(&[good.clone(), good.clone()]), "names are unique");
+        assert!(!cron(&(0..11).map(|i| job(&format!("j{i}"), "* * * * *", &["x"], 60)).collect::<Vec<_>>()));
+        assert!(serde_json::from_value::<CronJob>(json!({ "name": "a", "schedule": "* * * * *", "command": ["x"], "limit_secs": 60, "user": "root" })).is_err());
     }
 }

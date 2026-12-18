@@ -2,7 +2,7 @@
 use crate::{
     alerts, apps,
     auth::{self, User},
-    connections, db, deploy, deploy_api, deployer, disk,
+    connections, cron, db, deploy, deploy_api, deployer, disk,
     live::{self, Viewer},
     mcp, monitor, notify, oauth, projects, projects_api, proposals, users, App, Shared, VERSION,
 };
@@ -214,6 +214,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/deploy/apps/{app}/action", post(deploy_api::action))
         .route("/api/deploy/apps/{app}/token", post(deploy_api::set_token).delete(deploy_api::delete_token))
         .route("/api/deploy/apps/{app}/logs", get(deployer::logs))
+        .route("/api/deploy/apps/{app}/cron", get(cron::runs))
+        .route("/api/deploy/apps/{app}/cron/{name}/run", post(cron::run))
         .route("/api/proposals", get(proposals::list))
         .route("/api/proposals/{id}", get(proposals::get))
         .route("/api/proposals/{id}/approve", post(proposals::approve))

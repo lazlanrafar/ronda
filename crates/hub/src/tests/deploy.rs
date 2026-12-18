@@ -673,24 +673,26 @@ async fn a_rollback_brings_everything_back() {
     let path = format!("/api/deploy/apps/{id}");
     let mut ws = connect(addr, &token);
     hub.json("PUT", &format!("{path}/env"), json!({ "set": { "MODE": "old" } })).await;
-    let old = json!({ "pre_deploy": ["rake", "db:migrate"], "command": ["web", "--old"], "restart": { "policy": "on_failure", "retries": 3 } });
+    let jobs = json!([{ "name": "nightly", "schedule": "0 3 * * *", "command": ["rake", "cleanup"], "limit_secs": 600 }]);
+    let old = json!({ "pre_deploy": ["rake", "db:migrate"], "command": ["web", "--old"], "restart": { "policy": "on_failure", "retries": 3 }, "cron": jobs });
     hub.json("PATCH", &path, old.clone()).await;
     let first = ask(&hub, &id, json!({ "tag": "v1" })).await;
     let before = hear(&mut ws);
     assert_eq!((&before["action"]["pre_deploy"], &before["action"]["command"], &before["action"]["restart"]), (&old["pre_deploy"], &old["command"], &old["restart"]));
+    assert_eq!(before["action"]["cron"], jobs);
     say(&mut ws, done(&first, true));
     until(&hub, &id, "/current/id", first.clone()).await;
     let cannot = hub.call("POST", &format!("{path}/deploys"), json!({ "rollback_to": first })).await;
     assert_eq!(code(cannot).await, "cannot_roll_back", "it serves already");
 
     hub.json("PUT", &format!("{path}/env"), json!({ "set": { "MODE": "new" } })).await;
-    let new = json!({ "port": 4000, "domains": ["new.example.com"], "memory_mb": 256, "pre_deploy": [], "command": ["web", "--new"], "restart": { "policy": "always" } });
+    let new = json!({ "port": 4000, "domains": ["new.example.com"], "memory_mb": 256, "pre_deploy": [], "command": ["web", "--new"], "restart": { "policy": "always" }, "cron": [] });
     let seen = hub.json("PATCH", &path, new).await;
     assert_eq!(seen["config"]["pending"], true);
     let second = ask(&hub, &id, json!({ "tag": "v2" })).await;
     let run = hear(&mut ws);
     assert_eq!((&run["action"]["env"], &run["action"]["command"]), (&json!({ "MODE": "new" }), &json!(["web", "--new"])));
-    assert!(run["action"].get("pre_deploy").is_none() && run["action"].get("restart").is_none(), "left out when not used: {run}");
+    assert!(["pre_deploy", "restart", "cron"].iter().all(|k| run["action"].get(k).is_none()), "left out when not used: {run}");
     say(&mut ws, done(&second, true));
     let seen = until(&hub, &id, "/current/id", second.clone()).await;
     assert_eq!(seen["config"]["pending"], false);
@@ -713,6 +715,7 @@ async fn a_rollback_brings_everything_back() {
     assert_eq!((&seen["current"]["kind"], &seen["current"]["tag"], &seen["config"]["pending"]), (&json!("rollback"), &json!("v1"), &json!(false)));
     assert_eq!((&seen["config"]["tag"], &seen["config"]["port"], &seen["config"]["domains"]), (&json!("v1"), &json!(3000), &json!(["shop.example.com"])));
     assert_eq!((&seen["config"]["pre_deploy"], &seen["config"]["command"], &seen["config"]["restart"]), (&old["pre_deploy"], &old["command"], &old["restart"]));
+    assert_eq!(seen["config"]["cron"], jobs, "the jobs of that version are back");
     assert_eq!(hub.json("GET", &format!("{path}/env"), json!(null)).await["env"], json!({ "MODE": "old" }));
 
     // Its old domain belongs to somebody else by now.
@@ -752,6 +755,10 @@ async fn an_old_deployer_gets_no_command_and_a_stopped_app_says_how_it_ended() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     hub.json("PATCH", &path, json!({ "command": ["web", "--token=s3cret-arg"] })).await;
+    let jobs = json!([{ "name": "nightly", "schedule": "0 3 * * *", "command": ["rake", "cleanup"], "limit_secs": 600 }]);
+    hub.json("PATCH", &path, json!({ "command": [], "cron": jobs })).await;
+    assert_eq!(code(hub.call("POST", &format!("{path}/deploys"), json!({ "tag": "v1" })).await).await, "deployer_outdated", "scheduled jobs too");
+    hub.json("PATCH", &path, json!({ "command": ["web", "--token=s3cret-arg"], "cron": [] })).await;
     let res = hub.call("POST", &format!("{path}/deploys"), json!({ "tag": "v1" })).await;
     assert_eq!(res.status(), 409);
     let body = read(res).await;
@@ -822,6 +829,16 @@ async fn hostile_input_is_refused() {
         json!({ "restart": { "policy": "on_failure" } }),
         json!({ "restart": { "policy": "on_failure", "retries": 0 } }),
         json!({ "restart": { "policy": "on_failure", "retries": 101 } }),
+        json!({ "restart": { "policy": "never", "retries": 3 } }),
+        json!({ "restart": { "policy": "always", "retries": 3 } }),
+        json!({ "cron": "0 3 * * * rake" }),
+        json!({ "cron": [{ "name": "x", "schedule": "* * * *", "command": ["x"], "limit_secs": 60 }] }),
+        json!({ "cron": [{ "name": "x", "schedule": "0 0 30 2 *", "command": ["x"], "limit_secs": 60 }] }),
+        json!({ "cron": [{ "name": "x", "schedule": "* * * * *", "command": ["x"], "limit_secs": 5 }] }),
+        json!({ "cron": [{ "name": "x", "schedule": "* * * * *", "command": "x", "limit_secs": 60 }] }),
+        json!({ "cron": [{ "name": "X Y", "schedule": "* * * * *", "command": ["x"], "limit_secs": 60 }] }),
+        json!({ "cron": [{ "name": "x", "schedule": "* * * * *", "command": ["x"], "limit_secs": 60, "user": "root" }] }),
+        json!({ "cron": (0..11).map(|i| json!({ "name": format!("j{i}"), "schedule": "* * * * *", "command": ["x"], "limit_secs": 60 })).collect::<Vec<_>>() }),
     ] {
         let mut body = config.clone();
         body["name"] = json!("x");
@@ -1127,4 +1144,92 @@ async fn failed_deploys_do_not_push_out_what_worked() {
     ask(&hub, &app, json!({ "tag": "v3" })).await;
     assert_eq!(count(&hub, "SELECT count(*) FROM deploys"), 202, "the last 200, and what can be brought back");
     ask(&hub, &app, json!({ "rollback_to": good[0] })).await;
+}
+
+/// The runs of the app's jobs, once `ready` holds.
+async fn cron_until(hub: &Hub, id: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..200 {
+        let jobs = hub.json("GET", &format!("/api/deploy/apps/{id}/cron"), Value::Null).await;
+        if ready(&jobs[0]) {
+            return jobs[0].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the runs never got there: {}", hub.json("GET", &format!("/api/deploy/apps/{id}/cron"), Value::Null).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_jobs_report_their_runs_and_alert_until_one_works() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = server(&hub).await;
+    let id = app_on(&hub, &server, "shop").await;
+    let path = format!("/api/deploy/apps/{id}");
+    let mut ws = connect(addr, &token);
+    hub.json("PUT", &format!("{path}/env"), json!({ "set": { "TOKEN": SECRET } })).await;
+    let jobs = json!([{ "name": "nightly", "schedule": "0 3 * * *", "command": ["rake", "cleanup"], "limit_secs": 600 }]);
+    hub.json("PATCH", &path, json!({ "cron": jobs })).await;
+    let job = ask(&hub, &id, json!({ "tag": "v1" })).await;
+    assert_eq!(hear(&mut ws)["action"]["cron"], jobs);
+    say(&mut ws, done(&job, true));
+    until(&hub, &id, "/current/id", job.clone()).await;
+
+    let shown = cron_until(&hub, &id, |j| j["name"] == "nightly").await;
+    let next: Vec<i64> = shown["next"].as_array().unwrap().iter().map(|t| t.as_i64().unwrap()).collect();
+    assert!(next.len() == 3 && next.iter().all(|t| t % 86_400 == 3 * 3600) && next.windows(2).all(|w| w[1] - w[0] == 86_400), "at 03:00 UTC: {next:?}");
+    assert_eq!(shown["runs"], json!([]));
+
+    let run = |started: i64, outcome: &str, code: Value, log: &str| {
+        json!({ "type": "cron", "app": "p-shop", "name": "nightly", "started": started, "secs": 2, "outcome": outcome, "exit_code": code, "log": log })
+    };
+    let open = |hub: &Hub| count(hub, "SELECT count(*) FROM alerts WHERE kind = 'cron' AND resolved_at IS NULL");
+    say(&mut ws, run(1000, "running", Value::Null, ""));
+    cron_until(&hub, &id, |j| j["runs"][0]["outcome"] == "running").await;
+    say(&mut ws, run(1000, "failed", json!(3), &format!("connecting with {SECRET} / refused")));
+    let shown = cron_until(&hub, &id, |j| j["runs"][0]["outcome"] == "failed").await;
+    assert_eq!((shown["runs"].as_array().unwrap().len(), &shown["runs"][0]["exit_code"]), (1, &json!(3)), "the end of the same run");
+    let log = shown["runs"][0]["log"].as_str().unwrap();
+    assert!(log.contains("refused") && !log.contains(SECRET), "{log}");
+    assert_eq!(open(&hub), 1);
+    let message: String = hub.app.conn().query_row("SELECT message FROM alerts WHERE kind = 'cron'", [], |r| r.get(0)).unwrap();
+    assert!(message.ends_with("p/shop: the scheduled job nightly failed with exit code 3."), "{message}");
+
+    // Said again by a deployer that connects, then skipped: nothing changes.
+    say(&mut ws, run(1000, "failed", json!(3), "another text"));
+    say(&mut ws, run(1060, "skipped", Value::Null, "The run before was still going."));
+    let shown = cron_until(&hub, &id, |j| j["runs"][0]["outcome"] == "skipped").await;
+    assert_eq!((shown["runs"][1]["log"].as_str().unwrap(), open(&hub)), (log, 1));
+    say(&mut ws, run(2000, "time_limit", Value::Null, ""));
+    cron_until(&hub, &id, |j| j["runs"][0]["outcome"] == "time_limit").await;
+    assert_eq!(open(&hub), 1, "one alert for the app");
+    say(&mut ws, run(3000, "ok", json!(0), "done"));
+    cron_until(&hub, &id, |j| j["runs"][0]["outcome"] == "ok").await;
+    assert_eq!(open(&hub), 0, "resolved by the next run that works");
+
+    for i in 0..25 {
+        say(&mut ws, run(4000 + i, "ok", json!(0), ""));
+    }
+    let shown = cron_until(&hub, &id, |j| j["runs"][0]["started"] == 4024).await;
+    let started: Vec<i64> = shown["runs"].as_array().unwrap().iter().map(|r| r["started"].as_i64().unwrap()).collect();
+    assert_eq!(started, (4005..4025).rev().collect::<Vec<_>>(), "the newest 20");
+    assert_eq!(count(&hub, "SELECT count(*) FROM cron_runs"), 20);
+
+    let now = format!("{path}/cron/nightly/run");
+    assert_eq!(hub.call("POST", &now, Value::Null).await.status(), 202);
+    assert_eq!(hear(&mut ws), json!({ "type": "run_cron", "app": "p-shop", "name": "nightly" }));
+    say(&mut ws, run(hub.app.now(), "running", Value::Null, ""));
+    cron_until(&hub, &id, |j| j["runs"][0]["outcome"] == "running").await;
+    assert_eq!(code(hub.call("POST", &now, Value::Null).await).await, "cron_running");
+    assert_eq!(hub.call("POST", &format!("{path}/cron/weekly/run"), Value::Null).await.status(), 404);
+
+    // A job that is taken out fails no more.
+    say(&mut ws, run(hub.app.now() + 1, "failed", json!(1), ""));
+    cron_until(&hub, &id, |j| j["runs"][0]["outcome"] == "failed").await;
+    assert_eq!(open(&hub), 1);
+    hub.json("PATCH", &path, json!({ "cron": [] })).await;
+    let job = ask(&hub, &id, json!({ "tag": "v2" })).await;
+    assert!(hear(&mut ws)["action"].get("cron").is_none());
+    say(&mut ws, done(&job, true));
+    until(&hub, &id, "/current/id", job.clone()).await;
+    assert_eq!(open(&hub), 0);
 }

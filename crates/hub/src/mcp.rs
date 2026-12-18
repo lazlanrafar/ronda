@@ -86,7 +86,8 @@ macro_rules! settings {
         "volumes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["name","path"],"properties":{"name":{"type":"string"},"path":{"type":"string"}}}},
         "pre_deploy":{"type":"array","items":{"type":"string"},"maxItems":50,"description":"Runs once in a container of the new version before it starts, like migrations. Arguments, no shell: [\"sh\",\"-c\",\"...\"] for one. Failing fails the deploy, the old version keeps serving. Empty: none"},
         "command":{"type":"array","items":{"type":"string"},"maxItems":50,"description":"Replaces the CMD of the image. Arguments, no shell. Empty: that of the image"},
-        "restart":{"type":"object","additionalProperties":false,"required":["policy"],"description":"When Docker starts the app again after it ended. on_failure needs retries, 1 to 100","properties":{"policy":{"enum":["always","on_failure","never"]},"retries":{"type":"integer","minimum":1,"maximum":100}}}"#
+        "restart":{"type":"object","additionalProperties":false,"required":["policy"],"description":"When Docker starts the app again after it ended. on_failure needs retries, 1 to 100","properties":{"policy":{"enum":["always","on_failure","never"]},"retries":{"type":"integer","minimum":1,"maximum":100}}},
+        "cron":{"type":"array","maxItems":10,"description":"Scheduled jobs. Each runs in a short-lived container of the version that serves, with its env, files and volumes; one run at a time, a run that is due while the last one goes on is skipped. A failed run opens an alert. The whole list replaces the old one","items":{"type":"object","additionalProperties":false,"required":["name","schedule","command","limit_secs"],"properties":{"name":{"type":"string","description":"Lowercase letters, digits and dashes, unique in the app"},"schedule":{"type":"string","description":"Five cron fields in UTC, numbers only: minute hour day-of-month month day-of-week, like 0 3 * * *"},"command":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50,"description":"Arguments, no shell: [\"sh\",\"-c\",\"...\"] for one"},"limit_secs":{"type":"integer","minimum":10,"maximum":86400,"description":"The container is ended after this long"}}}}"#
     };
 }
 
@@ -501,7 +502,7 @@ fn get_app(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value
         out["note"] = "Only an admin's connection sees the settings.".into();
         return Ok(out);
     }
-    let settings = ["port", "tag", "blocked_paths", "health_path", "health_secs", "single", "drain_secs", "stop_secs", "memory_mb", "milli_cpus", "volumes", "pre_deploy", "command", "restart"];
+    let settings = ["port", "tag", "blocked_paths", "health_path", "health_secs", "single", "drain_secs", "stop_secs", "memory_mb", "milli_cpus", "volumes", "pre_deploy", "command", "restart", "cron"];
     out["settings"] = pick(config, &settings);
     (out["env_names"], out["file_paths"]) = (config["env_keys"].clone(), config["file_paths"].clone());
     let reference = |r: &Value| {

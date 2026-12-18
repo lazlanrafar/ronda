@@ -1,4 +1,5 @@
 mod config;
+mod cron;
 mod docker;
 #[cfg(test)]
 mod fake;
@@ -25,6 +26,7 @@ fn start() -> Result<(), String> {
     eprintln!("temuku-deployer {VERSION} started for {url}, images: {}", if cfg.images.is_empty() { "none".into() } else { cfg.images.join(", ") });
     let deployer = Arc::new(job::Deployer::new(cfg, hub));
     deployer.recover();
+    deployer.schedule();
     temuku_link::stay(&url, &token, &live::DOOR, "connection to the hub", |ws, tcp| live::follow(ws, tcp, &deployer))
 }
 

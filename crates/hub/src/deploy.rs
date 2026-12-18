@@ -14,7 +14,7 @@ use rusqlite::{params, types::Type, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
-use temuku_proto::deploy::{check, Action, AppState, AppStatus, JobResult, MountedFile, Restart, Spec, Step, ToDeployer, Volume};
+use temuku_proto::deploy::{check, Action, AppState, AppStatus, CronJob, JobResult, MountedFile, Restart, Spec, Step, ToDeployer, Volume};
 
 /// Waiting this long without a deployer, or running this long, ends in `failed`.
 const MAX_WAIT: i64 = 15 * 60;
@@ -47,6 +47,7 @@ pub struct Config {
     pre_deploy: Vec<String>,
     command: Vec<String>,
     restart: Restart,
+    pub cron: Vec<CronJob>,
 }
 
 impl Default for Config {
@@ -66,6 +67,7 @@ impl Default for Config {
             pre_deploy: Vec::new(),
             command: Vec::new(),
             restart: Restart::Always,
+            cron: Vec::new(),
         }
     }
 }
@@ -73,6 +75,10 @@ impl Default for Config {
 impl Config {
     /// This config with some fields replaced. `files` are the paths of the app's files.
     pub fn with(&self, changes: Map<String, Value>, files: &[String]) -> Result<Config, ApiError> {
+        // Serde would drop them without a word.
+        if changes.get("restart").is_some_and(|r| r.get("retries").is_some() && r["policy"] != "on_failure") {
+            return Err(ApiError::bad("invalid_config", "Retries go only with the restart policy on_failure."));
+        }
         let mut all = serde_json::to_value(self).map_err(|e| ApiError::internal("config", e))?;
         all.as_object_mut().expect("a struct is an object").extend(changes);
         let mut new: Config = serde_json::from_value(all).map_err(|e| ApiError::bad("invalid_body", format!("The request body is not valid: {e}.")))?;
@@ -128,6 +134,9 @@ impl Config {
         }
         if !check::restart(self.restart) {
             return bad("Use 1 to 100 retries.");
+        }
+        if !check::cron(&self.cron) {
+            return bad("Use at most 10 scheduled jobs, each with its own name like nightly, five cron fields that come true, a command and a time limit of 10 to 86400 seconds.");
         }
         Ok(())
     }
@@ -237,6 +246,11 @@ pub fn find_by_token(conn: &Connection, hash: &[u8; 32], now: i64) -> Result<Row
 
 fn by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Row>> {
     conn.prepare_cached(&format!("{APPS} WHERE a.id = ?"))?.query_row([id], row).optional()
+}
+
+/// The app by the name that its deployer knows.
+pub fn by_slug(conn: &Connection, server: i64, slug: &str) -> rusqlite::Result<Option<Row>> {
+    conn.prepare_cached(&format!("{APPS} WHERE a.server_id = ? AND a.slug = ?"))?.query_row(params![server, slug], row).optional()
 }
 
 /// The apps of one server, or of every server the viewer may see.
@@ -385,21 +399,22 @@ pub fn need_deployer(conn: &Connection, server: i64) -> Result<(), ApiError> {
     }
 }
 
-/// The first version of the deployer that takes a pre-deploy command, a start command and a restart policy.
+/// The first version of the deployer that takes a pre-deploy command, a start command, a restart policy and scheduled jobs.
 const NEW_FIELDS_SINCE: &str = "0.6.1";
 
 /// An older deployer would refuse the whole spec. Unknown until the deployer said hello, and asked again before it runs.
 fn fits(conn: &Connection, server: i64, spec: &Spec) -> Result<(), ApiError> {
-    if !spec.uses_new_fields() {
-        return Ok(());
-    }
-    let version: Option<String> = conn.prepare_cached("SELECT version FROM deployers WHERE server_id = ?")?.query_row([server], |r| r.get(0)).optional()?.flatten();
-    // One of the same version as the hub is built from the same source.
-    let old = version.is_some_and(|v| monitor::older(&v, NEW_FIELDS_SINCE) && monitor::older(&v, crate::VERSION));
-    match old {
-        true => Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for a pre-deploy command, a start command or a restart policy. Update it with its install command, or take those settings out.")),
+    match spec.uses_new_fields() && outdated(conn, server)? {
+        true => Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for a pre-deploy command, a start command, a restart policy or scheduled jobs. Update it with its install command, or take those settings out.")),
         false => Ok(()),
     }
+}
+
+/// Whether the deployer of the server is known to be older than the new fields.
+pub fn outdated(conn: &Connection, server: i64) -> Result<bool, ApiError> {
+    let version: Option<String> = conn.prepare_cached("SELECT version FROM deployers WHERE server_id = ?")?.query_row([server], |r| r.get(0)).optional()?.flatten();
+    // One of the same version as the hub is built from the same source.
+    Ok(version.is_some_and(|v| monitor::older(&v, NEW_FIELDS_SINCE) && monitor::older(&v, crate::VERSION)))
 }
 
 pub fn check_image(image: &str) -> Result<(), ApiError> {
@@ -721,6 +736,7 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
         pre_deploy: config.pre_deploy,
         command: config.command,
         restart: config.restart,
+        cron: config.cron,
     };
     // References can make it larger than what was saved.
     if monitor::to_json(&spec)?.len() > MAX_SPEC {
@@ -973,6 +989,12 @@ fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bo
     }
     let row = by_id(&tx, app_id)?.ok_or_else(no_app)?;
     let (title, project) = (row.title(), row.project_id);
+    // Its scheduled jobs are those of the version that serves now.
+    match (result.ok, kind.as_str()) {
+        (true, "deploy" | "rollback") => drop(crate::cron::evaluate(&tx, &row, app.now())?),
+        (true, "remove") => crate::cron::forget(&tx, app_id, app.now())?,
+        _ => {}
+    }
     // Seen before the rows go, so that browsers hear of a removal as the last deploy of the app.
     let last = view_one(&tx, row, false)?;
     if result.ok && kind == "remove" {

@@ -16,7 +16,7 @@ use std::{
     thread::{self, sleep},
     time::{Duration, Instant},
 };
-use temuku_proto::deploy::{FromDeployer, JobResult};
+use temuku_proto::deploy::{CronOutcome, CronRun, FromDeployer, JobResult};
 use tungstenite::{accept, Error, Message};
 
 #[path = "../src/web.rs"]
@@ -391,6 +391,15 @@ fn main() {
         Some("inside") => {}
         // A pre-deploy command that works.
         Some("ok") => exit(0),
+        // A scheduled job that says an env value, which must not reach the hub, and one that never ends.
+        Some("cron") => {
+            println!("tick {}", env::var("SECRET").unwrap_or_default());
+            exit(0)
+        }
+        Some("sleep") => {
+            sleep(Duration::from_secs(3600));
+            exit(0)
+        }
         _ => {
             eprintln!("Use scripts/test-deployer.sh");
             exit(2);
@@ -498,6 +507,50 @@ fn main() {
         t.bad("cmd", json_with(json_with(fails, "pre_deploy", json!(["/e2e", "app"])), "health_secs", json!(5)), "did not end within 5 seconds");
         assert!(none_left());
         assert_eq!(t.one("cmd", "cmd.test", &[201]), 201, "the old version still serves");
+    }
+
+    if want("cron") {
+        title("scheduled jobs");
+        let jobs = json!([
+            { "name": "tick", "schedule": "* * * * *", "command": ["/e2e", "cron"], "limit_secs": 10 },
+            { "name": "slow", "schedule": "* * * * *", "command": ["/e2e", "sleep"], "limit_secs": 70 },
+        ]);
+        let from = t.hub.mark();
+        t.good("cron", json_with(t.spec("v1", "cron.test", 201), "cron", jobs));
+        let run = |what: &str, from: usize, secs: u64, f: &dyn Fn(&CronRun) -> bool| {
+            t.hub.wait(what, from, secs, |m| if let FromDeployer::Cron(r) = m { f(r).then(|| r.clone()) } else { None }).1
+        };
+        let tick = run("a run of tick", from, 70, &|r| r.name == "tick" && r.outcome == CronOutcome::Ok);
+        println!("     tick: {} in {} s, says {:?}", tick.started, tick.secs, tick.log);
+        assert!(tick.log == "tick [hidden]" && tick.exit_code == Some(0), "the env value is hidden: {tick:?}");
+        let skipped = run("a skipped run of slow", from, 80, &|r| r.name == "slow" && r.outcome == CronOutcome::Skipped);
+        let ended = run("slow at its time limit", from, 150, &|r| r.name == "slow" && r.outcome == CronOutcome::TimeLimit);
+        println!("     slow: skipped at {}, ended after {} s", skipped.started, ended.secs);
+        assert!(ended.secs >= 70 && ended.secs < 80, "{ended:?}");
+        assert_eq!(sh("docker ps -aq --filter name=-cron- --filter status=exited | wc -l"), "0", "an ended run leaves nothing");
+
+        let mark = t.hub.mark();
+        t.hub.send(json!({ "type": "run_cron", "app": "cron", "name": "tick" }));
+        run("tick now", mark, 20, &|r| r.name == "tick" && r.outcome == CronOutcome::Ok);
+
+        // A restart right after a run: the same minute does not run again, and the run that was going counts as failed.
+        let mark = t.hub.mark();
+        let last = run("the next tick", mark, 70, &|r| r.name == "tick" && r.outcome == CronOutcome::Ok);
+        t.kill();
+        t.revive();
+        let mark = t.hub.mark();
+        let cut = run("slow cut off", mark, 30, &|r| r.name == "slow" && r.outcome == CronOutcome::Failed);
+        assert!(cut.log.contains("restarted"), "{cut:?}");
+        let next = run("a tick after the restart", mark, 70, &|r| r.name == "tick" && r.outcome == CronOutcome::Running);
+        assert!(next.started / 60 > last.started / 60, "minute {} ran twice", last.started / 60);
+        let ticks: Vec<i64> = t.hub.seen.lock().unwrap().iter().filter_map(|(_, m)| match m {
+            FromDeployer::Cron(r) if r.name == "tick" && r.outcome == CronOutcome::Running => Some(r.started),
+            _ => None,
+        }).collect();
+        println!("     tick ran at {ticks:?}");
+
+        t.good("cron", json!({ "do": "remove" }));
+        until("no run is left", 20, || sh("docker ps -aq --filter name=-cron- | wc -l") == "0");
     }
 
     if want("bad") {

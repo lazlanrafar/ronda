@@ -335,6 +335,54 @@ pub fn inspect(name: &str) -> Result<Option<Container>> {
     }
 }
 
+/// What a container of ours was made with: a scheduled job runs beside it with the same.
+pub struct Setup {
+    pub env: Vec<String>,
+    pub memory: u64,
+    pub nano_cpus: u64,
+    pub mounts: Vec<Mount>,
+}
+
+pub fn setup(id: &str) -> Result<Setup> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Seen {
+        config: SeenConfig,
+        host_config: SeenHost,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct SeenConfig {
+        env: Option<Vec<String>>,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(rename_all = "PascalCase", default)]
+    struct SeenHost {
+        memory: u64,
+        nano_cpus: u64,
+        mounts: Option<Vec<SeenMount>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct SeenMount {
+        r#type: String,
+        source: String,
+        target: String,
+        #[serde(default)]
+        read_only: bool,
+    }
+    let seen: Seen = get(&format!("/containers/{id}/json"))?;
+    // Only the two kinds that we make.
+    let kind = |t: &str| match t {
+        "volume" => Some("volume"),
+        "bind" => Some("bind"),
+        _ => None,
+    };
+    let mounts = seen.host_config.mounts.unwrap_or_default().into_iter();
+    let mounts = mounts.filter_map(|m| Some(Mount { r#type: kind(&m.r#type)?, source: m.source, target: m.target, read_only: m.read_only }));
+    Ok(Setup { env: seen.config.env.unwrap_or_default(), memory: seen.host_config.memory, nano_cpus: seen.host_config.nano_cpus, mounts: mounts.collect() })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Listed {

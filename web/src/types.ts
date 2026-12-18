@@ -26,7 +26,7 @@ export type Report = {
 }
 export type Thresholds = { cpu: number; mem: number; disk: number; offline_secs: number }
 export type Status = 'pending' | 'online' | 'offline'
-export type AlertKind = 'cpu' | 'mem' | 'disk' | 'disk_soon' | 'offline' | 'app'
+export type AlertKind = 'cpu' | 'mem' | 'disk' | 'disk_soon' | 'offline' | 'app' | 'cron'
 export type ServerSummary = {
   id: string; name: string; status: Status; last_seen: number | null; created_at: number
   agent_version: string | null; outdated: boolean
@@ -108,10 +108,16 @@ export type AppConfig = {
   single: boolean; drain_secs: number; stop_secs: number; memory_mb: number | null; milli_cpus: number | null
   volumes: { name: string; path: string }[]; env_keys: string[]; file_paths: string[]
   pre_deploy: string[]; command: string[]; restart: Restart // commands are arguments, no shell
+  cron: CronJob[]
   pending: boolean // changed since the current deploy
   token: { expires_at: number; last_used: number | null } | null
 }
 export type Restart = { policy: 'always' } | { policy: 'never' } | { policy: 'on_failure'; retries: number }
+/** schedule: five cron fields in UTC. The container is ended after limit_secs. */
+export type CronJob = { name: string; schedule: string; command: string[]; limit_secs: number }
+/** GET /deploy/apps/:id/cron, for each saved job. next: unix seconds. runs: newest first. */
+export type CronRuns = { name: string; next: number[]; runs: CronRun[] }
+export type CronRun = { started: number; secs: number; outcome: 'running' | 'ok' | 'failed' | 'time_limit' | 'skipped'; exit_code: number | null; log: string }
 /** What the settings form changes. Env, files and the token have their own routes. */
 export type AppSettings = Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token' | 'tag' | 'refs' | 'changes'>
 export type NewApp = { name: string; image: string; tag?: string; x?: number; y?: number } & Partial<AppSettings>
