@@ -115,6 +115,7 @@ export function openAlerts(servers: ServerSummary[]): { id: string; name: string
       .flatMap((kind) => {
         if (kind === 'app') return s.apps_down.map((app) => `Down: ${app}`)
         if (kind === 'cron') return 'A scheduled job failed'
+        if (kind === 'backup') return 'A backup failed'
         if (kind === 'disk_soon') return `SSD ${forecast(s)?.text.toLowerCase() ?? 'full soon'}`
         const m = meters(s).find((m) => m.key === kind)
         return m?.share ? `${m.label} ${m.share.used}% used, limit ${m.limit}%` : 'Offline'

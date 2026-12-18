@@ -1,6 +1,6 @@
 //! Routes, errors and request rules. The contract is docs/contract.md.
 use crate::{
-    alerts, apps, backups,
+    alerts, apps, backup_runs, backups,
     auth::{self, User},
     connections, cron, db, deploy, deploy_api, deployer, disk,
     live::{self, Viewer},
@@ -222,6 +222,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/deploy/apps/{app}/logs", get(deployer::logs))
         .route("/api/deploy/apps/{app}/cron", get(cron::runs))
         .route("/api/deploy/apps/{app}/cron/{name}/run", post(cron::run))
+        .route("/api/deploy/apps/{app}/backups", get(backup_runs::get).patch(backup_runs::update).post(backup_runs::start))
         .route("/api/proposals", get(proposals::list))
         .route("/api/proposals/{id}", get(proposals::get))
         .route("/api/proposals/{id}/approve", post(proposals::approve))

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves the rules of docs/deployer.md with a real Docker and a real Traefik, in a container of its own.
-# Everything it makes is named temuku-deployer-test and is removed at the end. ONLY=load,crash runs a part,
+# Everything it makes is named temuku-deployer-test and is removed at the end. ONLY=load,crash runs a part (also backup),
 # HOGS=12 keeps the processor busy meanwhile, like a slow server.
 set -eu
 cd "$(dirname "$0")/.."
@@ -19,7 +19,8 @@ docker rm -fv $NAME >/dev/null 2>&1 || true
 echo "==> building"
 docker run --rm --name $NAME -v "$PWD:/src:ro" -v $NAME:/build -v "$work:/out" -w /src -e CARGO_TARGET_DIR=/build/target -e CARGO_HOME=/build/cargo rust:1-alpine sh -ec '
 	apk add -q --no-cache musl-dev cmake make perl
-	cargo build -q --release --locked -p temuku-deployer --bin temuku-deployer --example e2e
+	# --features e2e lets TEMUKU_E2E_UPLOADS send backups to the plain HTTP server of the test; a release has no such way.
+	cargo build -q --release --locked -p temuku-deployer --features e2e --bin temuku-deployer --example e2e
 	cp /build/target/release/temuku-deployer /build/target/release/examples/e2e /out/'
 ls -l "$work"
 

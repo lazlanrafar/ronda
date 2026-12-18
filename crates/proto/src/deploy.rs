@@ -23,6 +23,49 @@ pub enum ToDeployer {
     /// The database and roles of one project in a Postgres that Temuku runs, made, changed or dropped by psql in its
     /// running container. Answered with `tenant`. Only a hub that knows the answer asks.
     Tenant { ask: u32, app: String, tenant: Tenant },
+    /// pg_dump of each database of a Postgres that Temuku runs, in its running container, encrypted for `recipient` and
+    /// uploaded to one GitHub release. Answered with `backup`. Only a hub that knows the answer asks.
+    Backup { ask: u32, app: String, backup: Backup },
+}
+
+/// The hub made the release; the deployer only uploads to it. The token is for this one job: the deployer keeps it in
+/// memory and sends it only to uploads.github.com.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Backup {
+    /// `age1...`, the public key of the hub's backup key pair.
+    pub recipient: String,
+    /// `owner/name`.
+    pub repository: String,
+    /// The id of the release on GitHub.
+    pub release: u64,
+    pub token: String,
+    pub dumps: Vec<Dump>,
+}
+
+impl fmt::Debug for Backup {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Backup({}, release {}, {} databases)", self.repository, self.release, self.dumps.len())
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Dump {
+    /// `postgres`, or the database of a project, which is dumped as its owner role.
+    pub database: String,
+    /// `DATABASE.dump.age`, or `DATABASE.HHMMSS.dump.age` for another backup of the same day.
+    pub asset: String,
+}
+
+/// What became of one database. `error` says why it failed, without a value.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Dumped {
+    pub database: String,
+    /// Of the encrypted file.
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A database with an owner role of the same name, and `NAME_read` with SELECT only while `read_password` is there.
@@ -194,6 +237,14 @@ pub enum FromDeployer {
     Docker(Docker),
     /// The answer to `tenant`. `error` says why it did not work, without a value.
     Tenant { ask: u32, error: Option<String> },
+    /// The answer to `backup`: one entry per database, or `error` when none could start.
+    Backup {
+        ask: u32,
+        #[serde(default)]
+        dumps: Vec<Dumped>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 /// Holds no secret and no user name: of a login only whether the server has one.
@@ -337,6 +388,33 @@ pub mod check {
             }
     }
 
+    /// `owner/name` as GitHub allows them. Checked before it becomes part of a URL.
+    pub fn repository(text: &str) -> bool {
+        let Some((owner, name)) = text.split_once('/') else { return false };
+        let owner_ok = (1..=39).contains(&owner.len()) && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !owner.starts_with('-') && !owner.ends_with('-');
+        let name_ok = (1..=100).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && name != "." && name != "..";
+        owner_ok && name_ok
+    }
+
+    /// Only a fine-grained token: a classic one opens every repository of its owner. Safe in an HTTP header.
+    pub fn github_token(token: &str) -> bool {
+        token.len() <= 255 && token.strip_prefix("github_pat_").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    }
+
+    /// `postgres` or the database of a project, each once, each with an asset of its own name that is safe in a URL.
+    pub fn backup(b: &super::Backup) -> bool {
+        let asset = |d: &super::Dump| {
+            let middle = d.asset.strip_prefix(&d.database).and_then(|a| a.strip_suffix(".dump.age"));
+            middle.is_some_and(|m| m.is_empty() || (m.len() == 7 && m.starts_with('.') && m[1..].bytes().all(|b| b.is_ascii_digit())))
+        };
+        let mut seen = std::collections::HashSet::new();
+        repository(&b.repository)
+            && github_token(&b.token)
+            && b.recipient.starts_with("age1")
+            && (1..=100).contains(&b.dumps.len())
+            && b.dumps.iter().all(|d| (d.database == "postgres" || tenant_name(&d.database)) && asset(d) && seen.insert(&d.database))
+    }
+
     /// `ghcr.io/acme/shop`: a registry host and one to five path parts, no tag. The short Docker Hub form is not taken.
     pub fn image(s: &str) -> bool {
         let mut parts = s.split('/');
@@ -477,6 +555,36 @@ mod tests {
         assert!(registry("ghcr.io") && registry("localhost:5000") && !registry("ghcr.io/acme") && !registry("nginx") && !registry(""));
         assert!(digest(&format!("sha256:{}", "0a".repeat(32))));
         assert!(!digest("sha256:0a") && !digest(&format!("sha256:{}", "0A".repeat(32))));
+    }
+
+    #[test]
+    fn a_backup_names_only_safe_databases_assets_and_tokens() {
+        let dump = |database: &str, asset: &str| Dump { database: database.into(), asset: asset.into() };
+        let b = |dumps: Vec<Dump>| Backup { recipient: "age1abc".into(), repository: "acme/backups".into(), release: 7, token: "github_pat_11A_b".into(), dumps };
+        assert!(check::backup(&b(vec![dump("postgres", "postgres.dump.age"), dump("shop-2", "shop-2.031500.dump.age")])));
+        for bad in [
+            vec![],
+            vec![dump("template1", "template1.dump.age")],
+            vec![dump("shop", "shop-2.dump.age")],
+            vec![dump("shop", "shop.dump")],
+            vec![dump("shop", "shop.1.dump.age")],
+            vec![dump("shop", "shop.03150a.dump.age")],
+            vec![dump("shop", "shop.dump.age?x=1")],
+            vec![dump("../x", "../x.dump.age")],
+            vec![dump("shop", "shop.dump.age"), dump("shop", "shop.010101.dump.age")],
+        ] {
+            assert!(!check::backup(&b(bad.clone())), "{bad:?}");
+        }
+        let ok = b(vec![dump("postgres", "postgres.dump.age")]);
+        for bad in [Backup { token: "ghp_classic".into(), ..ok.clone() }, Backup { token: "github_pat_a\r\nX: y".into(), ..ok.clone() }, Backup { repository: "acme/b/c".into(), ..ok.clone() }, Backup { recipient: "x".into(), ..ok.clone() }] {
+            assert!(!check::backup(&bad), "{bad:?}");
+        }
+        for (good, bad) in [("acme/backups", "acme"), ("my-org/db.backups_2", "acme/.."), ("a/b", "-acme/b"), ("A1/.github", "acme/b?x=1")] {
+            assert!(repository(good) && !repository(bad), "{good} {bad}");
+        }
+        assert!(!format!("{:?}", ToDeployer::Backup { ask: 1, app: "db".into(), backup: ok }).contains("github_pat"));
+        // An older hub's answer reader: an answer without dumps still reads.
+        assert_eq!(serde_json::from_str::<FromDeployer>(r#"{"type":"backup","ask":3,"error":"x"}"#).unwrap(), FromDeployer::Backup { ask: 3, dumps: vec![], error: Some("x".into()) });
     }
 
     #[test]

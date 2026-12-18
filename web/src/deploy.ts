@@ -1,4 +1,4 @@
-import type { AppConfig, AppSettings, CronRun, Deploy, DeployApp, DeployerDocker, Restart } from './types'
+import type { AppConfig, AppSettings, BackupRun, CronRun, Deploy, DeployApp, DeployerDocker, Restart } from './types'
 
 type Look = [text: string, tone: '' | 'ok' | 'warn' | 'bad']
 
@@ -23,6 +23,7 @@ export const CRON_OUTCOME: Record<CronRun['outcome'], Look> = {
   time_limit: ['Ended at time limit', 'bad'],
   skipped: ['Skipped', 'warn'],
 }
+export const BACKUP_OUTCOME: Record<BackupRun['outcome'], Look> = { running: ['Running', ''], ok: ['Done', 'ok'], failed: ['Failed', 'bad'] }
 export const KINDS: Record<Deploy['kind'], string> = { deploy: 'Deploy', rollback: 'Roll back to', restart: 'Restart', stop: 'Stop', start: 'Start', remove: 'Remove' }
 const STEPS: [Deploy['step'], string][] = [
   ['pulling', 'Get the image'],

@@ -85,14 +85,20 @@ fn number(text: &str) -> Option<u32> {
     text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse().ok())?
 }
 
-/// Month and day of the month of a day counted from 1970, after Howard Hinnant's `civil_from_days`.
 fn civil(day: i64) -> (i64, i64) {
+    let (_, month, day) = ymd(day);
+    (month, day)
+}
+
+/// Year, month and day of the month of a day counted from 1970, after Howard Hinnant's `civil_from_days`.
+pub fn ymd(day: i64) -> (i64, i64, i64) {
     let z = day + 719_468;
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    (if mp < 10 { mp + 3 } else { mp - 9 }, doy - (153 * mp + 2) / 5 + 1)
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (z.div_euclid(146_097) * 400 + yoe + i64::from(month <= 2), month, doy - (153 * mp + 2) / 5 + 1)
 }
 
 #[cfg(test)]
@@ -123,6 +129,9 @@ mod tests {
             assert!(y.is_some(), "day {day} is {m}/{d}");
         }
         assert_eq!(civil(at(2028, 2, 29, 0, 0) / 1440), (2, 29));
+        for (y, m, d) in [(1970, 1, 1), (2026, 12, 19), (2027, 1, 1), (2027, 2, 28), (2028, 2, 29), (2100, 3, 1)] {
+            assert_eq!(ymd(at(y, m, d, 0, 0) / 1440), (y, m, d));
+        }
     }
 
     #[test]

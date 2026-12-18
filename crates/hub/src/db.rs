@@ -466,6 +466,30 @@ ALTER TABLE settings ADD COLUMN backup_recipient TEXT NOT NULL DEFAULT '';
 -- The last download of the identity.
 ALTER TABLE settings ADD COLUMN backup_key_read_at INTEGER;
 ALTER TABLE settings ADD COLUMN backup_key_read_by TEXT;
+","
+-- Daily backups of a Postgres that Temuku runs: on unless turned off, the newest `backup_keep` days are kept on GitHub.
+ALTER TABLE deploy_apps ADD COLUMN backup_off INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE deploy_apps ADD COLUMN backup_keep INTEGER NOT NULL DEFAULT 14;
+-- Since when backups are due: set when they are turned on, or first seen on with backup settings.
+ALTER TABLE deploy_apps ADD COLUMN backup_since INTEGER;
+-- Open while the last backup failed or none worked for 26 hours.
+ALTER TABLE deploy_apps ADD COLUMN backup_alert INTEGER;
+CREATE TABLE backups (
+  id INTEGER PRIMARY KEY,
+  app_id INTEGER NOT NULL REFERENCES deploy_apps(id) ON DELETE CASCADE,
+  started INTEGER NOT NULL,
+  ended INTEGER,
+  -- running, ok or failed
+  outcome TEXT NOT NULL,
+  -- Why it failed, in plain English, never a value.
+  message TEXT NOT NULL DEFAULT '',
+  -- The GitHub release, and [{database, asset, bytes, error}].
+  tag TEXT NOT NULL,
+  databases TEXT NOT NULL DEFAULT '[]',
+  -- Who asked; NULL for the daily one.
+  by TEXT
+);
+CREATE INDEX backups_of_app ON backups (app_id, started);
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

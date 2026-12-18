@@ -513,9 +513,9 @@ pub fn remove(name: &str) -> Result<()> {
     }
 }
 
-/// Runs a command in a running container without a shell and waits at most `limit` for its exit code. Its output stays
-/// in the container: it could hold a secret. `env` is given to the command only, `input` is its stdin.
-pub fn exec(name: &str, cmd: &[String], env: &[String], input: Option<&[u8]>, limit: Duration) -> Result<i64> {
+/// Makes an exec of `cmd` in the running container `name`, without a shell, and returns its id. `env` is given to the
+/// command only.
+fn new_exec(name: &str, cmd: &[String], env: &[String], stdin: bool, output: bool) -> Result<String> {
     #[derive(Serialize)]
     #[serde(rename_all = "PascalCase")]
     struct New<'a> {
@@ -530,34 +530,26 @@ pub fn exec(name: &str, cmd: &[String], env: &[String], input: Option<&[u8]>, li
     struct Made {
         id: String,
     }
+    let new = New { cmd, env, attach_stdin: stdin, attach_stdout: output, attach_stderr: output };
+    let made: Made = json(open("POST", &format!("/containers/{name}/exec"), "", Some(bytes(&new)?), QUICK)?)?;
+    // An id of Docker, not of the hub, but it goes into a path.
+    if !made.id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(Error::Unreachable("an exec id that cannot be used".into()));
+    }
+    Ok(made.id)
+}
+
+/// Waits at most `limit` for the end of an exec and returns its exit code.
+fn exit_code(id: &str, limit: Duration) -> Result<i64> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct Seen {
         running: bool,
         exit_code: Option<i64>,
     }
-    let new = New { cmd, env, attach_stdin: input.is_some(), attach_stdout: false, attach_stderr: false };
-    let made: Made = json(open("POST", &format!("/containers/{name}/exec"), "", Some(bytes(&new)?), QUICK)?)?;
-    // An id of Docker, not of the hub, but it goes into a path.
-    if !made.id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(Error::Unreachable("an exec id that cannot be used".into()));
-    }
-    let start = format!("/exec/{}/start", made.id);
-    match input {
-        // Docker takes stdin only on a connection it upgrades. Closing our side is the end of the input.
-        Some(input) => {
-            let mut answer = open("POST", &start, "Connection: Upgrade\r\nUpgrade: tcp\r\n", Some(br#"{"Detach":false,"Tty":false}"#.to_vec()), limit)?;
-            let s = answer.body.get_mut();
-            s.write_all(input)?;
-            s.shutdown(std::net::Shutdown::Write)?;
-            // Nothing is attached but stdin, so this only waits until Docker lets go.
-            std::io::copy(&mut answer.body.take(64 * 1024), &mut std::io::sink())?;
-        }
-        None => send("POST", &start, Some(br#"{"Detach":true}"#.to_vec()), QUICK).map(drop)?,
-    }
     let until = Instant::now() + limit;
     loop {
-        let seen: Seen = get(&format!("/exec/{}/json", made.id))?;
+        let seen: Seen = get(&format!("/exec/{id}/json"))?;
         if !seen.running {
             return Ok(seen.exit_code.unwrap_or(-1));
         }
@@ -566,6 +558,58 @@ pub fn exec(name: &str, cmd: &[String], env: &[String], input: Option<&[u8]>, li
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Docker takes stdin and gives output only on a connection that it upgrades.
+const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: tcp\r\n";
+
+/// Runs a command in a running container without a shell and waits at most `limit` for its exit code. Its output stays
+/// in the container: it could hold a secret. `env` is given to the command only, `input` is its stdin.
+pub fn exec(name: &str, cmd: &[String], env: &[String], input: Option<&[u8]>, limit: Duration) -> Result<i64> {
+    let id = new_exec(name, cmd, env, input.is_some(), false)?;
+    let start = format!("/exec/{id}/start");
+    match input {
+        // Closing our side is the end of the input.
+        Some(input) => {
+            let mut answer = open("POST", &start, UPGRADE, Some(br#"{"Detach":false,"Tty":false}"#.to_vec()), limit)?;
+            let s = answer.body.get_mut();
+            s.write_all(input)?;
+            s.shutdown(std::net::Shutdown::Write)?;
+            // Nothing is attached but stdin, so this only waits until Docker lets go.
+            std::io::copy(&mut answer.body.take(64 * 1024), &mut std::io::sink())?;
+        }
+        None => send("POST", &start, Some(br#"{"Detach":true}"#.to_vec()), QUICK).map(drop)?,
+    }
+    exit_code(&id, limit)
+}
+
+/// The stdout of a command in a running container, as it comes, for a dump that never sits in memory or on a disk.
+/// Dropping it closes the connection, which ends a command that still writes.
+pub struct Output {
+    id: String,
+    frames: Frames<UnixStream>,
+}
+
+impl Read for Output {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.frames.read(buf)
+    }
+}
+
+impl Output {
+    /// Once stdout ended: the exit code, and the start of stderr for the reason of a failure.
+    pub fn end(self) -> Result<(i64, String)> {
+        let said = clean(&String::from_utf8_lossy(self.frames.stderr.as_deref().unwrap_or_default()));
+        Ok((exit_code(&self.id, QUICK)?, said))
+    }
+}
+
+/// Runs a command in a running container without a shell and streams its stdout. A stream that is silent for `silence`
+/// ends with an error.
+pub fn exec_output(name: &str, cmd: &[String], silence: Duration) -> Result<Output> {
+    let id = new_exec(name, cmd, &[], false, true)?;
+    let answer = open("POST", &format!("/exec/{id}/start"), UPGRADE, Some(br#"{"Detach":false,"Tty":false}"#.to_vec()), silence)?;
+    Ok(Output { id, frames: Frames { from: answer.body, left: 0, kind: 1, stderr: Some(Vec::new()) } })
 }
 
 // ---- volumes
@@ -637,13 +681,17 @@ pub fn logs(name: &str, tail: u32, follow: bool) -> Result<(impl Read, UnixStrea
         // A quiet app is not an error.
         handle.set_read_timeout(None)?;
     }
-    Ok((Frames { from: answer.body, left: 0 }, handle))
+    Ok((Frames { from: answer.body, left: 0, kind: 1, stderr: None }, handle))
 }
 
 /// Takes out the 8 byte headers that Docker puts between the pieces of stdout and stderr.
 struct Frames<R> {
     from: BufReader<R>,
     left: usize,
+    /// Of the current piece: 1 stdout, 2 stderr.
+    kind: u8,
+    /// When set, stderr goes here, its first 1 KB, instead of into the output.
+    stderr: Option<Vec<u8>>,
 }
 
 impl<R: Read> Read for Frames<R> {
@@ -660,11 +708,21 @@ impl<R: Read> Read for Frames<R> {
                     Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
                     other => other?,
                 }
-                self.left = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+                (self.kind, self.left) = (header[0], u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize);
                 continue;
             }
             if done > 0 && self.from.buffer().is_empty() {
                 break;
+            }
+            if let (2, Some(kept)) = (self.kind, self.stderr.as_mut()) {
+                let mut piece = [0; 512];
+                let n = self.from.read(&mut piece[..self.left.min(512)])?;
+                if n == 0 {
+                    break;
+                }
+                self.left -= n;
+                kept.extend_from_slice(&piece[..n.min(1024usize.saturating_sub(kept.len()))]);
+                continue;
             }
             let max = (buf.len() - done).min(self.left);
             let n = self.from.read(&mut buf[done..done + max])?;
@@ -697,13 +755,29 @@ mod tests {
             raw.extend((part.len() as u32).to_be_bytes());
             raw.extend(part.as_bytes());
         }
-        let mut all = Frames { from: BufReader::new(&raw[..]), left: 0 };
+        let mut all = Frames { from: BufReader::new(&raw[..]), left: 0, kind: 1, stderr: None };
         let mut buf = [0; 64];
         assert_eq!(all.read(&mut buf).unwrap(), 12, "one read takes every piece that is here");
         assert_eq!(&buf[..12], b"hello\nworld\n");
         let mut text = String::new();
-        Frames { from: BufReader::with_capacity(9, &raw[..]), left: 0 }.read_to_string(&mut text).unwrap();
+        Frames { from: BufReader::with_capacity(9, &raw[..]), left: 0, kind: 1, stderr: None }.read_to_string(&mut text).unwrap();
         assert_eq!(text, "hello\nworld\n");
+    }
+
+    #[test]
+    fn stderr_can_be_kept_apart() {
+        let mut raw = Vec::new();
+        for (kind, part) in [(1, "dump "), (2, "pg_dump: warning\n"), (1, "data"), (2, &"e".repeat(2000))] {
+            raw.extend([kind, 0, 0, 0]);
+            raw.extend((part.len() as u32).to_be_bytes());
+            raw.extend(part.as_bytes());
+        }
+        let mut split = Frames { from: BufReader::with_capacity(7, &raw[..]), left: 0, kind: 1, stderr: Some(vec![]) };
+        let mut out = String::new();
+        split.read_to_string(&mut out).unwrap();
+        let kept = split.stderr.unwrap();
+        assert_eq!((out.as_str(), kept.len()), ("dump data", 1024));
+        assert!(kept.starts_with(b"pg_dump: warning\neee"));
     }
 
     #[test]

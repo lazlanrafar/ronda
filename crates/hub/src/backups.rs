@@ -4,7 +4,7 @@
 use crate::{
     api::{ApiError, Body},
     auth::User,
-    deploy, notify, vault, Shared,
+    deploy, notify, vault, App, Shared,
 };
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use rusqlite::{params, Connection};
@@ -48,18 +48,7 @@ pub async fn get(State(app): State<Shared>) -> Result<Json<Backups>, ApiError> {
     app.blocking(|app| Ok(Json(load(&app.conn())?))).await
 }
 
-/// `owner/name` as GitHub allows them. Checked before it becomes part of a URL.
-fn repository_ok(text: &str) -> bool {
-    let Some((owner, name)) = text.split_once('/') else { return false };
-    let owner_ok = (1..=39).contains(&owner.len()) && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !owner.starts_with('-') && !owner.ends_with('-');
-    let name_ok = (1..=100).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && name != "." && name != "..";
-    owner_ok && name_ok
-}
-
-/// Only a fine-grained token: a classic one opens every repository of its owner.
-fn token_ok(token: &str) -> bool {
-    token.len() <= 255 && token.strip_prefix("github_pat_").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-}
+use temuku_proto::deploy::check::{github_token as token_ok, repository as repository_ok};
 
 #[derive(Deserialize)]
 pub struct NewBackups {
@@ -120,6 +109,23 @@ pub async fn key(State(app): State<Shared>, Extension(user): Extension<User>) ->
     .await
 }
 
+/// Where a backup goes, once the settings are saved. The token stays in memory and goes only to GitHub and, for one job,
+/// to the deployer that uploads.
+pub struct Target {
+    pub repository: String,
+    pub token: Zeroizing<String>,
+    pub recipient: String,
+}
+
+pub fn target(app: &App, conn: &Connection) -> Result<Option<Target>, ApiError> {
+    let (repository, sealed, recipient): (String, Option<Vec<u8>>, String) =
+        conn.query_row("SELECT backup_repository, backup_token, backup_recipient FROM settings", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let Some(sealed) = sealed.filter(|_| !repository.is_empty() && !recipient.is_empty()) else { return Ok(None) };
+    let plain = Zeroizing::new(vault::open(app, conn, TOKEN, &sealed)?);
+    let token = Zeroizing::new(std::str::from_utf8(&plain).map_err(|_| ApiError::internal("read the backup token", "it is damaged"))?.to_owned());
+    Ok(Some(Target { repository, token, recipient }))
+}
+
 /// `what` holds names, never a value.
 fn tell(conn: &Connection, by: &str, what: &str, now: i64) -> rusqlite::Result<usize> {
     let message = format!("Backups: {what} (by {by})");
@@ -133,14 +139,7 @@ const GITHUB: &str = "https://api.github.com";
 /// Asks GitHub whether the token reaches the repository, may write to it and whether it is private. The token goes
 /// only to api.github.com over TLS, without redirects; GitHub's answers are never shown or logged.
 pub fn check_github(repository: &str, token: &str) -> Result<(), ApiError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(10)))
-        .http_status_as_error(false)
-        .https_only(true)
-        .max_redirects(0)
-        .user_agent("temuku")
-        .build()
-        .into();
+    let agent = agent(10);
     let unreachable = |_| ApiError::new(StatusCode::BAD_GATEWAY, "github_unreachable", "GitHub could not be reached from the hub. Try again later.");
     let bearer = format!("Bearer {token}");
     let mut res = agent
@@ -165,6 +164,38 @@ pub fn check_github(repository: &str, token: &str) -> Result<(), ApiError> {
         .send("{}")
         .map_err(unreachable)?;
     judge_write(repository, res.status().as_u16(), limited(&res))
+}
+
+fn agent(secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(secs)))
+        .http_status_as_error(false)
+        .https_only(true)
+        .max_redirects(0)
+        .user_agent("temuku")
+        .build()
+        .into()
+}
+
+/// `call_github`, or a fake one in the tests.
+pub type GitHub = Box<dyn Fn(&str, &str, &str, Option<&Value>) -> Result<(u16, Value), String> + Send + Sync>;
+
+/// One call of the GitHub API for the backups: the release of a day, its assets, old releases and their tags. Metadata
+/// only, the dumps go from the server to GitHub. As above: api.github.com only, TLS, no redirects. Returns the status and
+/// the JSON answer (Null when there is none), which the caller reads and never shows.
+pub fn call_github(method: &str, path: &str, token: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
+    fn headers<B>(r: ureq::RequestBuilder<B>, bearer: &str) -> ureq::RequestBuilder<B> {
+        r.header("authorization", bearer).header("accept", "application/vnd.github+json").header("x-github-api-version", "2022-11-28")
+    }
+    let (agent, url, bearer) = (agent(30), format!("{GITHUB}{path}"), format!("Bearer {token}"));
+    let sent = match method {
+        "GET" => headers(agent.get(&url), &bearer).call(),
+        "DELETE" => headers(agent.delete(&url), &bearer).call(),
+        _ => headers(agent.post(&url), &bearer).header("content-type", "application/json").send(body.map(Value::to_string).unwrap_or_default()),
+    };
+    let mut res = sent.map_err(|_| "GitHub could not be reached from the hub.".to_string())?;
+    let body = res.body_mut().with_config().limit(4 << 20).read_to_string().ok().and_then(|b| serde_json::from_str(&b).ok()).unwrap_or(Value::Null);
+    Ok((res.status().as_u16(), body))
 }
 
 fn limited<B>(res: &ureq::http::Response<B>) -> bool {

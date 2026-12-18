@@ -3,6 +3,7 @@ mod alerts;
 mod api;
 mod apps;
 mod auth;
+mod backup_runs;
 mod backups;
 mod connections;
 mod cron;
@@ -80,6 +81,8 @@ pub struct App {
     pub telegram_api: String,
     /// `backups::check_github`; the tests put in their own, so that they never call GitHub.
     pub check_repository: fn(&str, &str) -> Result<(), ApiError>,
+    /// `backups::call_github`; the tests put in a GitHub of their own.
+    pub github: backups::GitHub,
     /// The time the tests set; 0 is the real one.
     #[cfg(test)]
     pub clock: std::sync::atomic::AtomicI64,
@@ -108,6 +111,7 @@ impl App {
             started,
             telegram_api: "https://api.telegram.org".into(),
             check_repository: backups::check_github,
+            github: Box::new(backups::call_github),
             #[cfg(test)]
             clock: Default::default(),
         }))
@@ -258,6 +262,7 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
     spawn_background(&app)?;
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(16).enable_all().build()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(app.config.listen).await?;
+        tokio::spawn(backup_runs::schedule(app.clone()));
         println!("temuku-hub {VERSION} listens on {}", listener.local_addr()?);
         let mut stopping = app.stopping.subscribe();
         let server = axum::serve(listener, api::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>())

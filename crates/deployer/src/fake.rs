@@ -72,11 +72,22 @@ impl Fake {
                 let asked = first.trim_end().trim_end_matches(" HTTP/1.0").replacen("/v1.44", "", 1);
                 let refused = fails(&asked);
                 if asked.starts_with("POST /containers/") && asked.ends_with("/exec") && refused.is_none() {
-                    made.lock().unwrap().push((serde_json::from_slice(&body).unwrap(), String::new()));
+                    made.lock().unwrap().push((serde_json::from_slice::<Value>(&body).unwrap(), String::new()));
                 }
                 // Like Docker: what comes after the answer is the stdin of the command, until our side closes.
                 if upgrade {
                     let _ = write!(s, "HTTP/1.0 101 UPGRADED\r\n\r\n");
+                    // A dump comes in the frames of Docker; a database named `broken` gets an error on stderr instead.
+                    let made_with: Value = made.lock().unwrap().last().map(|(b, _)| b.clone()).unwrap_or_default();
+                    if made_with["AttachStdout"] == true {
+                        let db = made_with["Cmd"].as_array().unwrap().iter().find_map(|a| a.as_str()?.strip_prefix("--dbname=")).unwrap_or_default().to_string();
+                        let (kind, text) = match db.as_str() {
+                            "broken" => (2, "pg_dump: error: database \"broken\" does not exist\n".to_string()),
+                            _ => (1, format!("PGDMP {db} ").repeat(1000)),
+                        };
+                        let _ = s.write_all(&[&[kind, 0, 0, 0][..], &(text.len() as u32).to_be_bytes(), text.as_bytes()].concat());
+                        continue;
+                    }
                     let mut input = String::new();
                     from.read_to_string(&mut input).unwrap();
                     made.lock().unwrap().last_mut().unwrap().1 = input;
@@ -169,7 +180,8 @@ fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, asked: &str, body: &[u8
         ("POST", ["update"]) => {}
         ("POST", ["exec"]) => {
             let cmd = serde_json::from_slice::<Value>(body).unwrap()["Cmd"].clone();
-            return (201, json!({ "Id": format!("exec{}", i64::from(cmd[0] == "false")) }));
+            let fails = cmd[0] == "false" || cmd.as_array().unwrap().iter().any(|a| a == "--dbname=broken");
+            return (201, json!({ "Id": format!("exec{}", i64::from(fails)) }));
         }
         ("POST", ["wait"]) if all[i]["Cmd"][0] == "sleep" => return (0, Value::Null),
         // A command `false` fails, like the program of that name.

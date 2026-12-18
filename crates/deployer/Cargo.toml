@@ -8,11 +8,17 @@ repository.workspace = true
 [dependencies]
 temuku-link.workspace = true
 temuku-proto.workspace = true
+temuku-age.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 data-encoding = "2"
+
+[features]
+# Only for scripts/test-deployer.sh: TEMUKU_E2E_UPLOADS sends backups to a local plain HTTP server instead of
+# uploads.github.com. A release is built without it and never reads that variable.
+e2e = []
 
 [dev-dependencies]
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }

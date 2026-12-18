@@ -252,7 +252,7 @@ pub fn find_by_token(conn: &Connection, hash: &[u8; 32], now: i64) -> Result<Row
         .ok_or_else(|| ApiError::unauthorized("invalid_token", "The deploy token is unknown, revoked or expired. Create a new one on the page of the app."))
 }
 
-fn by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Row>> {
+pub fn by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Row>> {
     conn.prepare_cached(&format!("{APPS} WHERE a.id = ?"))?.query_row([id], row).optional()
 }
 
@@ -1014,7 +1014,10 @@ fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bo
     // Its scheduled jobs are those of the version that serves now.
     match (result.ok, kind.as_str()) {
         (true, "deploy" | "rollback") => drop(crate::cron::evaluate(&tx, &row, app.now())?),
-        (true, "remove") => crate::cron::forget(&tx, app_id, app.now())?,
+        (true, "remove") => {
+            crate::cron::forget(&tx, app_id, app.now())?;
+            crate::backup_runs::forget(&tx, app_id, app.now())?;
+        }
         _ => {}
     }
     // Seen before the rows go, so that browsers hear of a removal as the last deploy of the app.

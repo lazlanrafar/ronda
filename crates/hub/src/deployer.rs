@@ -21,7 +21,7 @@ use futures_util::stream::{self, Stream};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use std::{collections::HashMap, convert::Infallible, time::Duration};
-use temuku_proto::deploy::{Docker, FromDeployer, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
+use temuku_proto::deploy::{Backup, Docker, Dumped, FromDeployer, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
 use tokio::{
     sync::{
         mpsc::{self, error::TrySendError},
@@ -50,6 +50,8 @@ const LOOK: Duration = Duration::from_secs(15);
 const TENANT: Duration = Duration::from_secs(90);
 /// An image can take a while to remove. Beyond this the browser hears that the cleanup goes on.
 const CLEANUP: Duration = Duration::from_secs(60);
+/// pg_dump and the upload of every database of a large Postgres on a slow line.
+const BACKUP: Duration = Duration::from_secs(6 * 3600);
 
 /// Dropping it ends the connection. `replaced` says that another one took its place.
 pub struct Link {
@@ -341,7 +343,7 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
                 app.blocking(move |app| deploy::done(app, server, result)).await
             }
             FromDeployer::Cron(run) => app.blocking(move |app| cron::record(app, server, run)).await,
-            FromDeployer::Docker(Docker { ask, .. }) | FromDeployer::Tenant { ask, .. } => {
+            FromDeployer::Docker(Docker { ask, .. }) | FromDeployer::Tenant { ask, .. } | FromDeployer::Backup { ask, .. } => {
                 if let Some(to) = asks.remove(&ask) {
                     let _ = to.send(message);
                 }
@@ -447,6 +449,19 @@ pub async fn tenant(app: &App, server: i64, slug: String, tenant: Tenant) -> Res
         Ok(Ok(FromDeployer::Tenant { error: Some(why), .. })) => Err(ApiError::conflict("database_refused", &why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(400).collect::<String>())),
         Ok(_) => Err(busy()),
         Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deployer_slow", "The deployer did not answer in time. The database may still be busy: try again in a minute.")),
+    }
+}
+
+/// Has the deployer dump, encrypt and upload every database of the running Postgres `slug`, and waits for it. The token
+/// in `backup` goes only into the message over the deployer's TLS connection.
+pub async fn backup(app: &App, server: i64, slug: String, backup: Backup) -> Result<Vec<Dumped>, String> {
+    let ask = Box::new(move |ask| ToDeployer::Backup { ask, app: slug, backup });
+    match timeout(BACKUP, asked(app, server, ask).map_err(|e| e.message)?).await {
+        // Written by the deployer, which never puts a value into it.
+        Ok(Ok(FromDeployer::Backup { error: Some(why), .. })) => Err(deploy::plain(&why)),
+        Ok(Ok(FromDeployer::Backup { dumps, .. })) => Ok(dumps),
+        Ok(_) => Err("The deployer lost its connection during the backup, or it was busy with other questions.".into()),
+        Err(_) => Err(format!("The deployer did not answer within {} hours.", BACKUP.as_secs() / 3600)),
     }
 }
 

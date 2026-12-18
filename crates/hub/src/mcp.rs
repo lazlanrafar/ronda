@@ -5,7 +5,7 @@ use crate::{
     api::{self, parse_id, same_origin, with_body, ApiError},
     auth::{self, Place, Queue},
     connections::{self, Caller, Right, Slot},
-    backups, deploy, deploy_api,
+    backup_runs, backups, deploy, deploy_api,
     deploy_api::Order,
     deployer::{self, Lines},
     disk, monitor, oauth, projects, proposals, redact, App, Shared, VERSION,
@@ -181,8 +181,8 @@ const TOOLS: &[Tool] = &[
         name: "get_backups",
         right: Right::Read,
         acts: false,
-        about: "Where the backups go: whether a GitHub repository is connected, which one, and the public age key that encrypts them. Never a token or a private key.",
-        schema: NOTHING,
+        about: "Where the backups go: whether a GitHub repository is connected, which one, and the public age key that encrypts them. Never a token or a private key. With app, a Postgres that Temuku runs: whether its daily backups are on, how many days are kept and its recent backups.",
+        schema: object!(id!("app", "Optional: a Postgres that Temuku runs, from list_projects"); ""),
         run: Run::Now(get_backups),
     },
     Tool {
@@ -524,9 +524,14 @@ fn get_app(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value
     Ok(out)
 }
 
-fn get_backups(app: &App, caller: &Caller, _: &Args, _: &Mark) -> Result<Value, ApiError> {
+fn get_backups(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Value, ApiError> {
     if !caller.user.admin {
         return Ok(json!({ "note": "Only an admin's connection sees where the backups go." }));
+    }
+    if !text(args, "app").is_empty() {
+        let view = json_of(backup_runs::view(app, caller.user, text(args, "app"))?)?;
+        let runs: Vec<Value> = view["runs"].as_array().into_iter().flatten().take(10).map(|r| pick(r, &["started", "ended", "outcome", "message", "tag", "databases"])).collect();
+        return Ok(json!({ "on": view["on"], "keep_days": view["keep"], "next": view["next"], "backups": runs }));
     }
     let backups = backups::load(&app.conn())?;
     Ok(json!({ "set": backups.set, "repository": backups.repository, "public_key": backups.public_key }))

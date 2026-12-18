@@ -176,8 +176,20 @@ pub fn connect(hub: &str, token: &str, door: &Door) -> Result<(Socket, TcpStream
     }
 }
 
+/// TLS to port 443 of `host`, which must show a certificate for that name from the same public roots as the hub: for a
+/// program that sends a secret to one known host. `timeout` holds for each read and write.
+pub fn https(host: &str, timeout: Duration) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
+    let tcp = (host, 443)
+        .to_socket_addrs()?
+        .find_map(|a| TcpStream::connect_timeout(&a, IO_TIMEOUT).ok())
+        .ok_or_else(|| io::Error::other(format!("cannot reach {host}")))?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+    tls(host.to_string(), tcp).map_err(|(End::Lost(e) | End::Refused(e))| io::Error::other(e))
+}
+
 /// The same public roots as the https reports.
-fn tls(host: String, tcp: Metered) -> Result<StreamOwned<ClientConnection, Metered>, End> {
+fn tls<S: Read + Write>(host: String, tcp: S) -> Result<StreamOwned<ClientConnection, S>, End> {
     let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()

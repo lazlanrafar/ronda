@@ -58,7 +58,7 @@ Ids are those of the web API. `app` is the id of an app.
 | `get_app` | `app` | Settings (also `pre_deploy`, `command`, `restart` and the scheduled jobs `cron`), domains, env names, references, waiting changes, what serves, the exit code of a stopped app |
 | `list_deploys` | `app` | The newest 20 |
 | `get_deploy` | `deploy`, `wait?` | Waits up to 50 s for the end |
-| `get_backups` | | For an admin's connection: `set`, `repository` and `public_key`. Never the token or the private key |
+| `get_backups` | `app?` | For an admin's connection: `set`, `repository` and `public_key`. Never the token or the private key. With `app`, a Postgres that Temuku runs: `on`, `keep_days`, `next` and its newest 10 backups |
 | `get_logs` | `app`, `lines?` | At most 500 lines and 64 KB. Values of its env and files that are 6 characters or longer are replaced by `[hidden: KEY]`, see [below](#values-in-logs) |
 | `deploy_app` | `app`, `tag` | Answers at once with the id. Says when saved changes go along |
 | `rollback_app` | `app`, `deploy` | |

@@ -26,7 +26,7 @@ export type Report = {
 }
 export type Thresholds = { cpu: number; mem: number; disk: number; offline_secs: number }
 export type Status = 'pending' | 'online' | 'offline'
-export type AlertKind = 'cpu' | 'mem' | 'disk' | 'disk_soon' | 'offline' | 'app' | 'cron'
+export type AlertKind = 'cpu' | 'mem' | 'disk' | 'disk_soon' | 'offline' | 'app' | 'cron' | 'backup'
 export type ServerSummary = {
   id: string; name: string; status: Status; last_seen: number | null; created_at: number
   agent_version: string | null; outdated: boolean
@@ -132,6 +132,12 @@ export type CronJob = { name: string; schedule: string; command: string[]; limit
 /** GET /deploy/apps/:id/cron, for each saved job. next: unix seconds. runs: newest first. */
 export type CronRuns = { name: string; next: number[]; runs: CronRun[] }
 export type CronRun = { started: number; secs: number; outcome: 'running' | 'ok' | 'failed' | 'time_limit' | 'skipped'; exit_code: number | null; log: string }
+/** GET /deploy/apps/:id/backups, for a Postgres that Temuku runs. Daily at 03:00 UTC; next: unix seconds while on. runs: newest first. */
+export type Backups = { available: boolean; repository: string | null; on: boolean; keep: number; next: number | null; runs: BackupRun[] }
+export type BackupRun = {
+  id: string; started: number; ended: number | null; outcome: 'running' | 'ok' | 'failed'; message: string; tag: string; by: string | null
+  databases: { database: string; asset: string; bytes: number; error?: string }[] // bytes: encrypted
+}
 /** What the settings form changes. Env, files and the token have their own routes. */
 export type AppSettings = Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token' | 'tag' | 'refs' | 'changes' | 'address'>
 export type NewApp = { name: string; image: string; tag?: string; x?: number; y?: number } & Partial<AppSettings>

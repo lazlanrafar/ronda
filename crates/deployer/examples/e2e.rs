@@ -229,6 +229,8 @@ fn deployer() -> Child {
             ("TEMUKU_ROUTES", ROUTES),
             ("TEMUKU_NETWORK", "coolify"),
             ("TEMUKU_CERT_RESOLVER", "letsencrypt"),
+            // Only the e2e build reads it: backups go to the fake GitHub of `uploads`.
+            ("TEMUKU_E2E_UPLOADS", "127.0.0.1:8091"),
         ])
         .stderr(log.try_clone().unwrap())
         .stdout(log)
@@ -810,15 +812,7 @@ fn main() {
         for image in ["postgres:18-alpine", "redis:8-alpine"] {
             sh(&format!("docker tag {image} localhost:5000/library/{image} && docker push -q localhost:5000/library/{image}"));
         }
-        // What the hub makes in crates/hub/src/managed.rs.
-        let postgres = |password: &str| {
-            json!({ "image": "localhost:5000/library/postgres", "tag": "18-alpine", "digest": null, "port": 5432, "domains": [], "blocked_paths": [],
-                "env": { "POSTGRES_USER": "postgres", "POSTGRES_DB": "postgres", "POSTGRES_PASSWORD": password },
-                "files": [{ "path": "/etc/temuku/password.sql", "content": "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\nSET search_path = pg_catalog, pg_temp;\n\\getenv password POSTGRES_PASSWORD\nALTER ROLE postgres PASSWORD :'password';\n" }],
-                "volumes": [{ "name": "data", "path": "/var/lib/postgresql" }], "health_path": null, "health_secs": 120, "single": true, "drain_secs": 0, "stop_secs": 60, "memory_mb": 512, "milli_cpus": null,
-                "health_cmd": ["pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"],
-                "after_start": ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres", "-f", "/etc/temuku/password.sql"] })
-        };
+        let postgres = postgres_spec;
         let redis = |password: &str| {
             json!({ "image": "localhost:5000/library/redis", "tag": "8-alpine", "digest": null, "port": 6379, "domains": [], "blocked_paths": [],
                 "env": { "REDISCLI_AUTH": password }, "files": [{ "path": "/etc/temuku/redis.conf", "content": format!("appendonly yes\nrequirepass {password}\n") }],
@@ -965,6 +959,65 @@ fn main() {
         sh("docker volume rm temuku-db-data");
     }
 
+    if want("backup") {
+        title("backups go encrypted from the server to GitHub, and nothing of them stays on the disk");
+        sh("docker tag postgres:18-alpine localhost:5000/library/postgres:18-alpine && docker push -q localhost:5000/library/postgres:18-alpine");
+        t.good("pgb", postgres_spec("s3cret-backup"));
+        sh("docker exec temuku-pgb-live psql -U postgres -qc 'create table t (x int); insert into t values (42)'");
+        let (n, from) = (900, t.hub.mark());
+        t.hub.send(json!({ "type": "tenant", "ask": n, "app": "pgb", "tenant": { "name": "shop", "password": "a".repeat(48), "mark": "0d".repeat(16) } }));
+        assert_eq!(t.hub.wait("tenant", from, 120, |m| if let FromDeployer::Tenant { ask, error } = m { (*ask == n).then(|| error.clone()) } else { None }).1, None);
+        sh("docker exec temuku-pgb-live psql -U shop -d shop -qc \"create table s (y text); insert into s values ('kept-in-shop')\"");
+
+        let uploads = uploads();
+        let identity = temuku_age::Identity::generate().unwrap();
+        fs::write("/tmp/backup-key.txt", identity.to_file().as_bytes()).unwrap();
+        let backup = |ask: u32, release: u64, dumps: Value| {
+            let from = t.hub.mark();
+            let body = json!({ "recipient": identity.recipient().to_string(), "repository": "acme/backups", "release": release, "token": "github_pat_e2e_s3cret", "dumps": dumps });
+            t.hub.send(json!({ "type": "backup", "ask": ask, "app": "pgb", "backup": body }));
+            t.hub.wait("backup", from, 300, |m| if let FromDeployer::Backup { ask: a, dumps, error } = m { (*a == ask).then(|| (dumps.clone(), error.clone())) } else { None }).1
+        };
+        // A dump starts with PGDMP; encrypted, it never shows.
+        let left = || sh("find /var/lib/temuku-deployer/backup -type f; grep -rl PGDMP /var/lib/temuku-deployer /tmp --exclude-dir=uploads || true");
+
+        let (dumps, error) = backup(901, 7, json!([{ "database": "postgres", "asset": "postgres.dump.age" }, { "database": "shop", "asset": "shop.dump.age" }]));
+        assert_eq!(error, None);
+        assert!(dumps.iter().all(|d| d.error.is_none() && d.bytes > 0), "{dumps:?}");
+        let taken = uploads.lock().unwrap().clone();
+        assert_eq!(taken.iter().map(|(p, a)| (p.as_str(), a.as_str())).collect::<Vec<_>>(), [
+            ("/repos/acme/backups/releases/7/assets?name=postgres.dump.age", "Bearer github_pat_e2e_s3cret"),
+            ("/repos/acme/backups/releases/7/assets?name=shop.dump.age", "Bearer github_pat_e2e_s3cret"),
+        ]);
+        assert_eq!(fs::metadata("/tmp/uploads/shop.dump.age").unwrap().len(), dumps[1].bytes);
+        assert!(!fs::read("/tmp/uploads/shop.dump.age").unwrap().windows(5).any(|w| w == b"PGDMP"), "the upload is not encrypted");
+        assert_eq!(left(), "", "a backup file stayed after a success");
+        // The age CLI opens them, and pg_restore reads what each holds.
+        let restored = sh("docker run --rm -v /tmp/uploads:/u -v /tmp/backup-key.txt:/k.txt:ro localhost:5000/library/postgres:18-alpine sh -ec '
+            apk add -q age >/dev/null
+            for d in postgres shop; do age -d -i /k.txt -o /u/$d.dump /u/$d.dump.age; done
+            pg_restore --list /u/postgres.dump | grep -c \"TABLE public t\"
+            pg_restore --list /u/shop.dump | grep -c \"TABLE public s\"
+            pg_restore -f - --data-only /u/shop.dump | grep -c kept-in-shop'");
+        assert_eq!(restored, "1\n1\n1");
+        println!("     {} and {} bytes, opened by age and read by pg_restore", dumps[0].bytes, dumps[1].bytes);
+
+        // A database that is not there and an upload that GitHub refuses fail with a reason, and leave nothing either.
+        let (dumps, _) = backup(902, 666, json!([{ "database": "nothere", "asset": "nothere.dump.age" }, { "database": "shop", "asset": "shop.120000.dump.age" }]));
+        let errors: Vec<String> = dumps.iter().map(|d| d.error.clone().unwrap_or_default()).collect();
+        assert!(errors[0].starts_with("pg_dump of nothere ended with exit code 1.") && errors[0].contains("nothere"), "{errors:?}");
+        assert_eq!(errors[1], "GitHub answered the upload with HTTP 500.");
+        assert_eq!(left(), "", "a backup file stayed after a failure");
+        // A file left by a deployer that died is gone after its start.
+        fs::write("/var/lib/temuku-deployer/backup/dump.age", "left").unwrap();
+        let from = t.hub.mark();
+        t.kill();
+        t.revive();
+        t.hub.wait("hello", from, 20, |m| matches!(m, FromDeployer::Hello { .. }).then_some(()));
+        assert_eq!(left(), "", "a leftover stayed after a start");
+        t.good("pgb", json!({ "do": "remove", "data": true }));
+    }
+
     for mut h in hogs {
         let _ = h.kill();
         let _ = h.wait();
@@ -995,6 +1048,54 @@ fn main() {
     t.kill();
     println!("\nAll passed.");
     exit(0)
+}
+
+/// A Postgres as the hub makes it in crates/hub/src/managed.rs.
+fn postgres_spec(password: &str) -> Value {
+    json!({ "image": "localhost:5000/library/postgres", "tag": "18-alpine", "digest": null, "port": 5432, "domains": [], "blocked_paths": [],
+        "env": { "POSTGRES_USER": "postgres", "POSTGRES_DB": "postgres", "POSTGRES_PASSWORD": password },
+        "files": [{ "path": "/etc/temuku/password.sql", "content": "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\nSET search_path = pg_catalog, pg_temp;\n\\getenv password POSTGRES_PASSWORD\nALTER ROLE postgres PASSWORD :'password';\n" }],
+        "volumes": [{ "name": "data", "path": "/var/lib/postgresql" }], "health_path": null, "health_secs": 120, "single": true, "drain_secs": 0, "stop_secs": 60, "memory_mb": 512, "milli_cpus": null,
+        "health_cmd": ["pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"],
+        "after_start": ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres", "-f", "/etc/temuku/password.sql"] })
+}
+
+/// A GitHub for the uploads of backups on 127.0.0.1:8091, plain HTTP, as `TEMUKU_E2E_UPLOADS` of the e2e build says. Keeps
+/// each file in /tmp/uploads and returns the path and the authorization of each upload. Release 666 refuses with 500.
+fn uploads() -> Arc<Mutex<Vec<(String, String)>>> {
+    let taken = Arc::new(Mutex::new(vec![]));
+    let listener = TcpListener::bind("127.0.0.1:8091").unwrap();
+    fs::create_dir_all("/tmp/uploads").unwrap();
+    let kept = taken.clone();
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut from = std::io::BufReader::new(s.try_clone().unwrap());
+            let (mut first, mut auth, mut length) = (String::new(), String::new(), 0u64);
+            std::io::BufRead::read_line(&mut from, &mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut from, &mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(v) = line.strip_prefix("Authorization: ") {
+                    auth = v.into();
+                }
+                if let Some(n) = line.strip_prefix("Content-Length: ") {
+                    length = n.parse().unwrap();
+                }
+            }
+            let path = first.split(' ').nth(1).unwrap().to_string();
+            let name = path.rsplit("name=").next().unwrap().to_string();
+            let mut file = fs::File::create(format!("/tmp/uploads/{name}")).unwrap();
+            std::io::copy(&mut from.by_ref().take(length), &mut file).unwrap();
+            let code = if path.contains("/releases/666/") { "500 Internal Server Error" } else { "201 Created" };
+            kept.lock().unwrap().push((path, auth));
+            let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+        }
+    });
+    taken
 }
 
 fn json_with(mut v: Value, key: &str, value: Value) -> Value {
