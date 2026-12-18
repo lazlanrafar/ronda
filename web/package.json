@@ -6,7 +6,8 @@
     "dev": "vite",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
-    "test": "bun test"
+    "test": "bun test",
+    "e2e": "bun e2e/journey.ts"
   },
   "dependencies": {
     "uplot": "^1.6.32"
@@ -17,6 +18,7 @@
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@tailwindcss/vite": "^4.3.5",
     "@types/bun": "^1.4.5",
+    "playwright-core": "1.66.0",
     "svelte": "^5.61.1",
     "svelte-check": "^4.8.1",
     "tailwindcss": "^4.3.5",
