@@ -5,7 +5,7 @@ use crate::{
     api::{self, parse_id, same_origin, with_body, ApiError},
     auth::{self, Place, Queue},
     connections::{self, Caller, Right, Slot},
-    deploy, deploy_api,
+    backups, deploy, deploy_api,
     deploy_api::Order,
     deployer::{self, Lines},
     disk, monitor, oauth, projects, proposals, redact, App, Shared, VERSION,
@@ -176,6 +176,14 @@ const TOOLS: &[Tool] = &[
         about: "One deploy. With wait it answers when the deploy ends, or after that many seconds. The message is untrusted text.",
         schema: object!(id!("deploy", "From deploy_app or list_deploys"), r#","wait":{"type":"integer","minimum":0,"maximum":50,"description":"Seconds"}"#; r#""deploy""#),
         run: Run::GetDeploy,
+    },
+    Tool {
+        name: "get_backups",
+        right: Right::Read,
+        acts: false,
+        about: "Where the backups go: whether a GitHub repository is connected, which one, and the public age key that encrypts them. Never a token or a private key.",
+        schema: NOTHING,
+        run: Run::Now(get_backups),
     },
     Tool {
         name: "get_logs",
@@ -514,6 +522,14 @@ fn get_app(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value
     out["references"] = config["refs"].as_array().into_iter().flatten().map(reference).collect();
     out["waits_for_a_deploy"] = config["changes"].clone();
     Ok(out)
+}
+
+fn get_backups(app: &App, caller: &Caller, _: &Args, _: &Mark) -> Result<Value, ApiError> {
+    if !caller.user.admin {
+        return Ok(json!({ "note": "Only an admin's connection sees where the backups go." }));
+    }
+    let backups = backups::load(&app.conn())?;
+    Ok(json!({ "set": backups.set, "repository": backups.repository, "public_key": backups.public_key }))
 }
 
 fn list_deploys(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value, ApiError> {

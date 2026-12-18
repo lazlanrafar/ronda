@@ -71,7 +71,7 @@ fn every_tool_has_its_right_and_a_closed_input() {
         }
     }
     let by = |right: Right| mcp::tools().into_iter().filter(|t| t.1 == right).map(|t| t.0).collect::<Vec<_>>();
-    assert_eq!(by(Right::Read), ["list_servers", "get_server", "get_storage", "list_alerts", "list_projects", "get_project", "get_app", "list_deploys", "get_deploy"]);
+    assert_eq!(by(Right::Read), ["list_servers", "get_server", "get_storage", "list_alerts", "list_projects", "get_project", "get_app", "list_deploys", "get_deploy", "get_backups"]);
     assert_eq!(by(Right::Logs), ["get_logs"]);
     assert_eq!(by(Right::Deploy), ["deploy_app", "rollback_app", "restart_app"]);
     assert_eq!(by(Right::Propose), ["propose_change", "get_proposal"]);
@@ -124,7 +124,7 @@ async fn both_styles_of_the_protocol() {
     assert_eq!((&found["resultType"], &found["supportedVersions"][0]), (&json!("complete"), &json!("2026-07-28")));
     assert!(found["ttlMs"].is_u64() && found["cacheScope"] == "public" && found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "temuku");
     let list = read(ask("tools/list", None, &[NOW, ("mcp-method", "tools/list")]).await).await["result"].clone();
-    assert_eq!((&list["resultType"], &list["cacheScope"], list["tools"].as_array().unwrap().len()), (&json!("complete"), &json!("private"), 15));
+    assert_eq!((&list["resultType"], &list["cacheScope"], list["tools"].as_array().unwrap().len()), (&json!("complete"), &json!("private"), 16));
     let called = read(ask("tools/call", Some("list_servers"), &[NOW, ("mcp-method", "tools/call"), ("mcp-name", "list_servers")]).await).await;
     assert_eq!((&called["id"], &called["result"]["resultType"], &called["result"]["isError"]), (&json!("a"), &json!("complete"), &json!(false)));
     let gone = ask("nothing", None, &[NOW, ("mcp-method", "nothing")]).await;
@@ -282,7 +282,7 @@ async fn who_may_have_which_connection() {
     for missing in [&id, "999", "x"] {
         assert_eq!(viewer.call("DELETE", &format!("/api/connections/{missing}"), Value::Null).await.status(), 404);
     }
-    assert_eq!(tools(&hub, token).await.len(), 9);
+    assert_eq!(tools(&hub, token).await.len(), 10);
     assert!(viewer.json("GET", "/api/connections", Value::Null).await[0]["last_used"].is_i64());
     assert_eq!(hub.call("DELETE", &format!("/api/connections/{}", shown["id"].as_str().unwrap()), Value::Null).await.status(), 204);
     assert_eq!(hub.send(request(token, "{}")).await.status(), 401);
@@ -304,7 +304,7 @@ async fn rights_end_at_once() {
     let (user, second) = hub.join("second", "admin", &[], &[]).await;
     let (_, token) = connection(&second, "agent", ALL, Value::Null).await;
     let (_, reader) = connection(&second, "reader", &["read"], Value::Null).await;
-    assert_eq!((tools(&hub, &token).await.len(), tools(&hub, &reader).await.len()), (15, 9));
+    assert_eq!((tools(&hub, &token).await.len(), tools(&hub, &reader).await.len()), (16, 10));
     let acts: [(&str, Value); 6] = [
         ("get_logs", json!({ "app": app })),
         ("deploy_app", json!({ "app": app, "tag": "v1" })),
@@ -320,7 +320,7 @@ async fn rights_end_at_once() {
 
     // No longer an admin: the same token only reads, and only what a viewer sees.
     hub.json("PATCH", &format!("/api/users/{user}"), json!({ "role": "viewer" })).await;
-    assert_eq!(tools(&hub, &token).await.len(), 9);
+    assert_eq!(tools(&hub, &token).await.len(), 10);
     for (name, args) in &acts {
         assert_eq!(fails(&hub, &token, name, args.clone()).await, "not_allowed", "{name}");
     }
@@ -332,7 +332,7 @@ async fn rights_end_at_once() {
 
     let at = now();
     hub.clock(at + 30 * 86400 - 60);
-    assert_eq!(tools(&hub, &token).await.len(), 9);
+    assert_eq!(tools(&hub, &token).await.len(), 10);
     hub.clock(at + 30 * 86400 + 60);
     assert_eq!(hub.send(request(&token, "{}")).await.status(), 401);
     hub.clock(at);

@@ -55,6 +55,9 @@ The response carries no instructions.
 | `GET /api/settings` (admin) | | `Settings` |
 | `PUT /api/settings` (admin) | `{telegram_token?, webhook_url?, telegram_chat_id, ping_url}`; an omitted token or webhook is kept, an empty one clears it | `Settings` |
 | `POST /api/settings/test-telegram`, `POST /api/settings/test-webhook` (admin) | | 204 |
+| `GET /api/settings/backups` (admin) | | `BackupSettings` |
+| `PUT /api/settings/backups` (admin) | `{repository, token}`: `owner/name` and a fine-grained token (`github_pat_...`) of that repository with Contents read and write | `BackupSettings`. 400 `invalid_repository`, `invalid_token`, `github_token_refused`, `repository_not_found`, `public_repository`, `missing_rights`, `repository_moved`; 502 `github_unreachable`, `github_busy`, `github_failed`. Nothing is saved on an error |
+| `POST /api/settings/backups/key` (admin) | | `{identity}`: the private key as an age identity file (`AGE-SECRET-KEY-1...`). Recorded as the last download and told on Telegram and the webhook; 409 `backups_not_set` |
 | `POST /api/mute` (admin) | `{minutes}` as above, for every server | `Settings` |
 | `GET /api/users` (admin) | | `User[]`, by username |
 | `POST /api/users` (admin) | `{username, role, group_ids, server_ids}` | `Invited`; the link is shown once and works once, for 7 days; 409 `username_taken` |
@@ -79,6 +82,9 @@ type User = { id: string; username: string; email: string | null; role: Role; st
   link_expires_at: number | null }          // of an unused link
 type Invited = { user: User; link: string } // https://hub/welcome#TOKEN
 type ServerGroup = { id: string; name: string; server_ids: string[]; user_ids: string[] }
+type BackupSettings = { set: boolean; repository: string | null
+  public_key: string | null // age1..., made with the first repository and kept when the repository changes
+  key_downloaded_at: number | null; key_downloaded_by: string | null }
 ```
 
 ## Rules
@@ -96,7 +102,8 @@ type ServerGroup = { id: string; name: string; server_ids: string[]; user_ids: s
 - SSD forecast: from the hourly averages since the last clear drop (a cleanup), at most 14 days, at least 3 days. `disk_soon` opens at 7 days or less and resolves at 10 or more; it stays closed while `disk` is open.
 - Alert log: every alert, kept 90 days. Mute holds messages back, not the log. When a mute ends, alerts that are still open are sent; those that opened and ended inside it never are.
 - Growth: the first scan of each day is kept for 30 days and compared with the newest scan. Unchanged items are left out, and so are folders found in only one of the two: agents send only their largest.
-- Messages go to Telegram and to the webhook, each with its own retries. The webhook body is `{"content", "allowed_mentions": {"parse": []}}` for Discord, `{"text"}` for Slack, else `{"event": "opened" | "resolved" | "test", "kind", "server", "subject", "message", "at"}`. Other events: `deploy` ([deployer.md](deployer.md)) and `connection` ([mcp.md](mcp.md)). It must be http(s), gets no redirects and 10 s. Alerts go first and are never left out. Of the others one goes out every 5 seconds on each channel, and at most 50 of one person or program for one app wait there. What is more stands in the history only.
+- Backups go encrypted with age (X25519, `crates/age`) to releases of one private GitHub repository. At save the hub asks api.github.com (TLS, no redirects, 10 s) for the repository with the token: it must be found and private. Then it posts a release without a tag, which GitHub refuses with 422 only to a token that may write, so nothing is made. GitHub's answers are never shown or logged. The first save makes the key pair; both keys and the token are sealed like env values, and only the public key, the repository and the last key download are shown.
+- Messages go to Telegram and to the webhook, each with its own retries. The webhook body is `{"content", "allowed_mentions": {"parse": []}}` for Discord, `{"text"}` for Slack, else `{"event": "opened" | "resolved" | "test", "kind", "server", "subject", "message", "at"}`. Other events: `deploy` ([deployer.md](deployer.md)), `connection` ([mcp.md](mcp.md)) and `backup` (a repository saved, the private key downloaded). It must be http(s), gets no redirects and 10 s. Alerts go first and are never left out. Of the others one goes out every 5 seconds on each channel, and at most 50 of one person or program for one app wait there. What is more stands in the history only.
 - Failed logins: 10 in 15 minutes per address, 100 in total. A browser that logged in before (cookie `temuku_device`, one year, void after a password reset) is counted on its own when it logs in as the same user, so strangers cannot lock anyone out and a viewer cannot use it to guess the password of somebody else. During an attack a new browser may have to wait 15 minutes; invitations and reset links work all the time. A wrong username and a wrong password give the same answer in the same time. Restarting the hub clears the counts.
 - Hub environment: `TEMUKU_LISTEN` (0.0.0.0:8090), `TEMUKU_DATA_DIR` (./data), `TEMUKU_PUBLIC_URL` (required for the install command; `:443` of https and `:80` of http are dropped), `TEMUKU_AGENT_DIR`. Until v0.6 the hub also reads each one as `RONDA_*`, the name from before v0.5, when the new name is not set.
 - Data file: `temuku.db`, or `ronda.db` when the folder already has that one. With both, the hub does not start.

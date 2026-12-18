@@ -1,0 +1,12 @@
+[package]
+name = "temuku-age"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# All three are already in the hub and the deployer through rustls and tungstenite.
+[dependencies]
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+data-encoding = "2"
+zeroize = "1"

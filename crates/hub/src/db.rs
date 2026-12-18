@@ -455,6 +455,17 @@ CREATE TABLE tenants (
   UNIQUE (app_id, name),
   UNIQUE (app_id, redis)
 );
+",
+"
+-- Where the backups go (owner/name on GitHub), and its fine-grained token, sealed.
+ALTER TABLE settings ADD COLUMN backup_repository TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN backup_token BLOB;
+-- The age key pair of every backup, made once: the identity (AGE-SECRET-KEY-1...) sealed, the recipient (age1...) plain.
+ALTER TABLE settings ADD COLUMN backup_identity BLOB;
+ALTER TABLE settings ADD COLUMN backup_recipient TEXT NOT NULL DEFAULT '';
+-- The last download of the identity.
+ALTER TABLE settings ADD COLUMN backup_key_read_at INTEGER;
+ALTER TABLE settings ADD COLUMN backup_key_read_by TEXT;
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

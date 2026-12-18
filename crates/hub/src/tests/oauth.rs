@@ -289,7 +289,7 @@ async fn from_the_consent_to_the_first_call() {
     let (access, refresh_token, all) = good(exchange(&hub, &id, code).await).await;
     assert_eq!((&all["token_type"], &all["expires_in"], &all["scope"]), (&json!("Bearer"), &json!(3600), &json!("read deploy")));
     assert!(access.starts_with("tma_") && access.len() == 68 && refresh_token.starts_with("tmf_") && refresh_token.len() == 100);
-    assert_eq!(tools(&hub, &access).await.len(), 12);
+    assert_eq!(tools(&hub, &access).await.len(), 13);
     assert_eq!(ids(&tool(&hub, &access, "list_servers", json!({})).await["servers"]), [&server]);
 
     let shown = hub.json("GET", "/api/connections", Value::Null).await[0].clone();
@@ -533,12 +533,12 @@ async fn what_happens_to_the_person_happens_to_the_client() {
     let (access, refresh_token, all) = good(exchange(&hub, &id, &code).await).await;
     assert_eq!(all["scope"], "read");
     hub.json("PATCH", &format!("/api/users/{user}"), json!({ "role": "admin" })).await;
-    assert_eq!(tools(&hub, &access).await.len(), 9);
+    assert_eq!(tools(&hub, &access).await.len(), 10);
     // Demoted afterwards.
     let (full, full_refresh, _) = good(exchange(&hub, &id, &code_of(&second, &id, "b", ALL).await).await).await;
-    assert_eq!(tools(&hub, &full).await.len(), 15);
+    assert_eq!(tools(&hub, &full).await.len(), 16);
     hub.json("PATCH", &format!("/api/users/{user}"), json!({ "role": "viewer" })).await;
-    assert_eq!(tools(&hub, &full).await.len(), 9);
+    assert_eq!(tools(&hub, &full).await.len(), 10);
     assert_eq!(good(refresh(&hub, &id, &full_refresh).await).await.2["scope"], "read");
 
     // A session that ended allows nothing.

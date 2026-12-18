@@ -16,6 +16,7 @@ use std::{
 };
 use tower::ServiceExt;
 
+mod backups;
 mod deploy;
 mod mcp;
 mod oauth;
@@ -1192,6 +1193,9 @@ const ADMINS: &[(&str, &str)] = &[
     ("PUT", "/api/settings"),
     ("POST", "/api/settings/test-telegram"),
     ("POST", "/api/settings/test-webhook"),
+    ("GET", "/api/settings/backups"),
+    ("PUT", "/api/settings/backups"),
+    ("POST", "/api/settings/backups/key"),
     ("GET", "/api/users"),
     ("POST", "/api/users"),
     ("PATCH", "/api/users/{id}"),

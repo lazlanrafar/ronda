@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/link", "crates/agent", "crates/deployer", "crates/hub"]
+members = ["crates/proto", "crates/link", "crates/age", "crates/agent", "crates/deployer", "crates/hub"]
 
 [workspace.package]
 version = "0.6.0"
@@ -11,6 +11,7 @@ repository = "https://github.com/lazlanrafar/temuku"
 [workspace.dependencies]
 temuku-proto = { path = "crates/proto" }
 temuku-link = { path = "crates/link" }
+temuku-age = { path = "crates/age" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"

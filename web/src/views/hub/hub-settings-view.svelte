@@ -3,6 +3,7 @@
   import Input from '../../components/atoms/input.svelte'
   import Form from '../../components/molecules/form.svelte'
   import AlertMute from '../../components/organisms/alert/alert-mute.svelte'
+  import HubBackups from '../../components/organisms/hub/hub-backups.svelte'
   import SecretField from '../../components/molecules/secret-field.svelte'
   import SettingsTabs from '../../components/molecules/settings-tabs.svelte'
   import { HUB_SETTINGS } from '../../nav'
@@ -52,6 +53,7 @@
   const NOTES: Record<string, string> = {
     alerts: 'One message when an alert opens, one when it ends.',
     mute: 'Holds all messages back, for example during maintenance. The alert log goes on.',
+    backups: 'Backups go encrypted with age to releases of a private GitHub repository.',
   }
 </script>
 
@@ -85,10 +87,11 @@
   <Form run={() => api('POST', '/settings/test-webhook')} action="Test webhook" done="Sent. Check the other side." disabled={changed || !saved!.webhook_set} />
 {/snippet}
 {#snippet quiet()}<AlertMute until={saved!.muted_until} who="every server" run={mute} />{/snippet}
+{#snippet backups()}<HubBackups />{/snippet}
 
 {#if saved}
   <SettingsTabs
-    sections={HUB_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { alerts: messages, tests, mute: quiet }[id]! }))}
+    sections={HUB_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { alerts: messages, tests, mute: quiet, backups }[id]! }))}
   />
 {:else if !error}
   <p class="text-muted-ink" role="status">Loading settings.</p>

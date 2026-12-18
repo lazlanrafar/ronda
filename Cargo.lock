@@ -1025,6 +1025,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
+name = "temuku-age"
+version = "0.6.0"
+dependencies = [
+ "aws-lc-rs",
+ "data-encoding",
+ "zeroize",
+]
+
+[[package]]
 name = "temuku-agent"
 version = "0.6.0"
 dependencies = [
@@ -1069,6 +1078,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "temuku-age",
  "temuku-proto",
  "tokio",
  "tower",

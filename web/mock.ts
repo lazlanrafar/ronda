@@ -9,7 +9,7 @@ import { join, normalize } from 'node:path'
 import { agentsMock } from './mock-agents'
 import { deployMock } from './mock-deploy'
 import { visible } from './src/access'
-import type { AlertEvent, AlertKind, DiskItem, Group, Growth, Report, ServerDetail, ServerGroup, ServerSummary, Settings, User, WatchedApp } from './src/types'
+import type { AlertEvent, AlertKind, BackupSettings, DiskItem, Group, Growth, Report, ServerDetail, ServerGroup, ServerSummary, Settings, User, WatchedApp } from './src/types'
 
 const GB = 1024 ** 3
 const MB = 1024 ** 2
@@ -35,6 +35,7 @@ const groupList = (): ServerGroup[] => serverGroups.map((x) => ({ ...x, user_ids
 const sees = (id: string) => me()?.role === 'admin' || (!!me() && visible(me()!, groupList()).has(id))
 const randomId = (prefix: string) => `${prefix}_${Math.random().toString(36).slice(2, 8)}`
 let settings: Settings = { telegram_token_set: false, telegram_chat_id: '', ping_url: '', webhook_set: false, muted_until: null }
+let backups: BackupSettings = { set: false, repository: null, public_key: null, key_downloaded_at: null, key_downloaded_by: null }
 
 const g = (kind: Group['kind'], name: string, cpu_pct: number, mb: number, project?: string, app?: string): Group =>
   ({ kind, name, cpu_pct, mem_bytes: mb * MB, project, app })
@@ -283,6 +284,17 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
   }
   if (key === 'POST /settings/test-telegram') return fail(502, 'telegram', 'Telegram refused the message: chat not found. Check the chat id.')
   if (key === 'POST /settings/test-webhook') return none()
+  if (key === 'GET /settings/backups') return Response.json(backups)
+  if (key === 'PUT /settings/backups') {
+    if (!/^[\w-]+\/[\w.-]+$/.test(body.repository)) return fail(400, 'invalid_repository', 'Write the repository as owner/name, for example acme/backups.')
+    if (body.repository.endsWith('/public')) return fail(400, 'public_repository', `${body.repository} is public. Backups go only to a private repository.`)
+    backups = { ...backups, set: true, repository: body.repository, public_key: backups.public_key ?? 'age1mockmockmockmockmockmockmockmockmockmockmockmockmockmockmo' }
+    return Response.json(backups)
+  }
+  if (key === 'POST /settings/backups/key') {
+    backups = { ...backups, key_downloaded_at: now(), key_downloaded_by: 'admin' }
+    return Response.json({ identity: `# public key: ${backups.public_key}\nAGE-SECRET-KEY-1MOCK\n` })
+  }
   if (key === 'POST /mute') {
     settings.muted_until = body.minutes ? now() + body.minutes * 60 : null
     for (const s of servers) s.muted_until = settings.muted_until

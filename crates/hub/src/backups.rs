@@ -1,0 +1,252 @@
+//! Where the backups go: a private GitHub repository, its fine-grained token and the age key pair that encrypts them.
+//! The token and the private key stay sealed in the vault. Only the explicit key download shows the key, and it is told
+//! on Telegram and the webhook.
+use crate::{
+    api::{ApiError, Body},
+    auth::User,
+    deploy, notify, vault, Shared,
+};
+use axum::{extract::State, http::StatusCode, Extension, Json};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::Duration;
+use temuku_age::{Identity, Zeroizing};
+
+const TOKEN: &str = "settings.backup_token";
+const IDENTITY: &str = "settings.backup_identity";
+
+#[derive(Serialize)]
+pub struct Backups {
+    pub set: bool,
+    pub repository: Option<String>,
+    /// `age1...`, made once with the first repository and kept when it changes.
+    pub public_key: Option<String>,
+    pub key_downloaded_at: Option<i64>,
+    pub key_downloaded_by: Option<String>,
+}
+
+pub fn load(conn: &Connection) -> rusqlite::Result<Backups> {
+    conn.query_row(
+        "SELECT backup_repository, backup_token IS NOT NULL, backup_recipient, backup_key_read_at, backup_key_read_by FROM settings",
+        [],
+        |r| {
+            let repository: String = r.get(0)?;
+            let public_key: String = r.get(2)?;
+            Ok(Backups {
+                set: !repository.is_empty() && r.get(1)?,
+                repository: Some(repository).filter(|r| !r.is_empty()),
+                public_key: Some(public_key).filter(|k| !k.is_empty()),
+                key_downloaded_at: r.get(3)?,
+                key_downloaded_by: r.get(4)?,
+            })
+        },
+    )
+}
+
+pub async fn get(State(app): State<Shared>) -> Result<Json<Backups>, ApiError> {
+    app.blocking(|app| Ok(Json(load(&app.conn())?))).await
+}
+
+/// `owner/name` as GitHub allows them. Checked before it becomes part of a URL.
+fn repository_ok(text: &str) -> bool {
+    let Some((owner, name)) = text.split_once('/') else { return false };
+    let owner_ok = (1..=39).contains(&owner.len()) && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !owner.starts_with('-') && !owner.ends_with('-');
+    let name_ok = (1..=100).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && name != "." && name != "..";
+    owner_ok && name_ok
+}
+
+/// Only a fine-grained token: a classic one opens every repository of its owner.
+fn token_ok(token: &str) -> bool {
+    token.len() <= 255 && token.strip_prefix("github_pat_").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+#[derive(Deserialize)]
+pub struct NewBackups {
+    repository: String,
+    token: String,
+}
+
+pub async fn save(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<NewBackups>) -> Result<Json<Backups>, ApiError> {
+    let repository = body.repository.trim().to_owned();
+    if !repository_ok(&repository) {
+        return Err(ApiError::bad("invalid_repository", "Write the repository as owner/name, for example acme/backups."));
+    }
+    let token = Zeroizing::new(body.token.trim().to_owned());
+    if !token_ok(&token) {
+        return Err(ApiError::bad("invalid_token", "Paste a fine-grained token of GitHub. It starts with github_pat_."));
+    }
+    app.blocking(move |app| {
+        // Before the database is locked: GitHub may take seconds.
+        (app.check_repository)(&repository, &token)?;
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let sealed = vault::seal(app, &tx, TOKEN, token.as_bytes())?;
+        let made: bool = tx.query_row("SELECT backup_identity IS NOT NULL FROM settings", [], |r| r.get(0))?;
+        let (identity, recipient) = match made {
+            true => (None, None),
+            false => {
+                let identity = Identity::generate().map_err(|e| ApiError::internal("make the backup key", e))?;
+                (Some(vault::seal(app, &tx, IDENTITY, identity.to_secret().as_bytes())?), Some(identity.recipient().to_string()))
+            }
+        };
+        tx.execute(
+            "UPDATE settings SET backup_repository = ?, backup_token = ?, backup_identity = coalesce(?, backup_identity), backup_recipient = coalesce(?, backup_recipient)",
+            params![repository, sealed, identity, recipient],
+        )?;
+        let by = deploy::actor(&tx, user)?;
+        tell(&tx, &by, &format!("they now go to the GitHub repository {repository}"), app.now())?;
+        tx.commit()?;
+        Ok(Json(load(&conn)?))
+    })
+    .await
+}
+
+/// The private key as an identity file of age, for an offline copy. Kept as the last download and told.
+pub async fn key(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<Json<Value>, ApiError> {
+    app.blocking(move |app| {
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let sealed: Option<Vec<u8>> = tx.query_row("SELECT backup_identity FROM settings", [], |r| r.get(0))?;
+        let Some(sealed) = sealed else { return Err(ApiError::conflict("backups_not_set", "Connect a repository first. The key is made then.")) };
+        let text = Zeroizing::new(vault::open(app, &tx, IDENTITY, &sealed)?);
+        let identity: Identity = std::str::from_utf8(&text).ok().and_then(|t| t.parse().ok()).ok_or_else(|| ApiError::internal("read the backup key", "it is damaged"))?;
+        let (by, now) = (deploy::actor(&tx, user)?, app.now());
+        tx.execute("UPDATE settings SET backup_key_read_at = ?, backup_key_read_by = ?", params![now, by])?;
+        tell(&tx, &by, "the private key was downloaded", now)?;
+        tx.commit()?;
+        Ok(Json(json!({ "identity": *identity.to_file() })))
+    })
+    .await
+}
+
+/// `what` holds names, never a value.
+fn tell(conn: &Connection, by: &str, what: &str, now: i64) -> rusqlite::Result<usize> {
+    let message = format!("Backups: {what} (by {by})");
+    notify::queue(conn, &json!({ "event": "backup", "kind": null, "server": null, "subject": null, "message": message, "at": now }), Some(by), now)
+}
+
+// ---- GitHub
+
+const GITHUB: &str = "https://api.github.com";
+
+/// Asks GitHub whether the token reaches the repository, may write to it and whether it is private. The token goes
+/// only to api.github.com over TLS, without redirects; GitHub's answers are never shown or logged.
+pub fn check_github(repository: &str, token: &str) -> Result<(), ApiError> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .https_only(true)
+        .max_redirects(0)
+        .user_agent("temuku")
+        .build()
+        .into();
+    let unreachable = |_| ApiError::new(StatusCode::BAD_GATEWAY, "github_unreachable", "GitHub could not be reached from the hub. Try again later.");
+    let bearer = format!("Bearer {token}");
+    let mut res = agent
+        .get(format!("{GITHUB}/repos/{repository}"))
+        .header("authorization", &bearer)
+        .header("accept", "application/vnd.github+json")
+        .header("x-github-api-version", "2022-11-28")
+        .call()
+        .map_err(unreachable)?;
+    let body = match res.status().is_success() {
+        true => res.body_mut().with_config().limit(1 << 20).read_to_string().ok().and_then(|b| serde_json::from_str(&b).ok()).unwrap_or(Value::Null),
+        false => Value::Null,
+    };
+    judge_repository(repository, res.status().as_u16(), limited(&res), &body)?;
+    // A release without a tag: GitHub refuses it with 422 only to a token that may write, so nothing is made.
+    let res = agent
+        .post(format!("{GITHUB}/repos/{repository}/releases"))
+        .header("authorization", &bearer)
+        .header("accept", "application/vnd.github+json")
+        .header("x-github-api-version", "2022-11-28")
+        .header("content-type", "application/json")
+        .send("{}")
+        .map_err(unreachable)?;
+    judge_write(repository, res.status().as_u16(), limited(&res))
+}
+
+fn limited<B>(res: &ureq::http::Response<B>) -> bool {
+    // A secondary limit sends retry-after instead.
+    res.headers().get("x-ratelimit-remaining").is_some_and(|v| v == "0") || res.headers().contains_key("retry-after") || res.status().as_u16() == 429
+}
+
+fn refused(repository: &str, status: u16, limited: bool) -> ApiError {
+    match status {
+        401 => ApiError::bad("github_token_refused", "GitHub does not accept this token. Check that you copied all of it and that it has not expired."),
+        _ if limited => ApiError::new(StatusCode::BAD_GATEWAY, "github_busy", "GitHub takes no more calls from this hub for now. Try again in a few minutes."),
+        301 | 302 | 307 | 308 => ApiError::bad("repository_moved", format!("{repository} was renamed or moved on GitHub. Write its current name.")),
+        _ => ApiError::new(StatusCode::BAD_GATEWAY, "github_failed", format!("GitHub answered with HTTP {status}. Try again later.")),
+    }
+}
+
+fn missing_rights(repository: &str) -> ApiError {
+    ApiError::bad("missing_rights", format!("This token may not write to {repository}. Give it the permission Contents: read and write on this repository."))
+}
+
+fn judge_repository(repository: &str, status: u16, limited: bool, body: &Value) -> Result<(), ApiError> {
+    match status {
+        200 if body.is_null() => Err(refused(repository, status, limited)),
+        200 if body["private"] != true => Err(ApiError::bad("public_repository", format!("{repository} is public. Backups go only to a private repository."))),
+        200 if body["permissions"]["push"] == false => Err(missing_rights(repository)),
+        200 => Ok(()),
+        403 | 404 if !limited => Err(ApiError::bad(
+            "repository_not_found",
+            format!("GitHub finds no repository {repository} for this token. Check the name, and that the token has access to this repository."),
+        )),
+        _ => Err(refused(repository, status, limited)),
+    }
+}
+
+fn judge_write(repository: &str, status: u16, limited: bool) -> Result<(), ApiError> {
+    match status {
+        422 => Ok(()),
+        403 | 404 if !limited => Err(missing_rights(repository)),
+        _ => Err(refused(repository, status, limited)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_tokens() {
+        for good in ["acme/backups", "a/b", "my-org/db.backups_2", "A1/.github"] {
+            assert!(repository_ok(good), "{good}");
+        }
+        let long = format!("acme/{}", "x".repeat(101));
+        for bad in ["acme", "/b", "a/", "-acme/b", "acme-/b", "acme/b/c", "acme/..", "acme/.", "ac me/b", "acme/b?x=1", "acme/b#", "acme/%2e", long.as_str()] {
+            assert!(!repository_ok(bad), "{bad}");
+        }
+        assert!(token_ok("github_pat_11ABCDEFG0_abcdefXYZ123"));
+        for bad in ["ghp_abcdef123456", "github_pat_", "github_pat_abc def", "github_pat_abc\nx", "token"] {
+            assert!(!token_ok(bad), "{bad}");
+        }
+        assert!(!token_ok(&format!("github_pat_{}", "a".repeat(250))));
+    }
+
+    #[test]
+    fn what_github_answers_means() {
+        let code = |r: Result<(), ApiError>| r.err().map(|e| e.code);
+        let private = json!({ "private": true, "permissions": { "push": true } });
+        assert_eq!(code(judge_repository("a/b", 200, false, &private)), None);
+        assert_eq!(code(judge_repository("a/b", 200, false, &json!({ "private": true }))), None, "write is checked next");
+        assert_eq!(code(judge_repository("a/b", 200, false, &json!({ "private": false }))), Some("public_repository"));
+        assert_eq!(code(judge_repository("a/b", 200, false, &json!({ "private": "yes" }))), Some("public_repository"));
+        assert_eq!(code(judge_repository("a/b", 200, false, &Value::Null)), Some("github_failed"), "an answer that cannot be read");
+        assert_eq!(code(judge_repository("a/b", 200, false, &json!({ "private": true, "permissions": { "push": false } }))), Some("missing_rights"));
+        assert_eq!(code(judge_repository("a/b", 401, false, &Value::Null)), Some("github_token_refused"));
+        assert_eq!(code(judge_repository("a/b", 404, false, &Value::Null)), Some("repository_not_found"));
+        assert_eq!(code(judge_repository("a/b", 403, true, &Value::Null)), Some("github_busy"));
+        assert_eq!(code(judge_repository("a/b", 301, false, &Value::Null)), Some("repository_moved"));
+        assert_eq!(code(judge_repository("a/b", 500, false, &Value::Null)), Some("github_failed"));
+        assert_eq!(code(judge_write("a/b", 422, false)), None);
+        assert_eq!(code(judge_write("a/b", 403, false)), Some("missing_rights"));
+        assert_eq!(code(judge_write("a/b", 404, false)), Some("missing_rights"));
+        assert_eq!(code(judge_write("a/b", 401, false)), Some("github_token_refused"));
+        assert_eq!(code(judge_write("a/b", 429, true)), Some("github_busy"));
+        assert_eq!(code(judge_write("a/b", 201, false)), Some("github_failed"));
+    }
+}

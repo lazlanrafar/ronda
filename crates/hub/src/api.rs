@@ -1,6 +1,6 @@
 //! Routes, errors and request rules. The contract is docs/contract.md.
 use crate::{
-    alerts, apps,
+    alerts, apps, backups,
     auth::{self, User},
     connections, cron, db, deploy, deploy_api, deployer, disk,
     live::{self, Viewer},
@@ -230,6 +230,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/test-telegram", post(test_telegram))
         .route("/api/settings/test-webhook", post(test_webhook))
+        .route("/api/settings/backups", get(backups::get).put(backups::save))
+        .route("/api/settings/backups/key", post(backups::key))
         .route("/api/users", get(users::list).post(users::invite))
         .route("/api/users/{id}", patch(users::update).delete(users::delete))
         .route("/api/users/{id}/link", post(users::renew_link))

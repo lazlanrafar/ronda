@@ -65,6 +65,11 @@ export type Settings = {
   webhook_set: boolean // the address holds a secret, so it is never sent back
   muted_until: number | null // every server
 }
+export type BackupSettings = {
+  set: boolean; repository: string | null
+  public_key: string | null // age1..., kept when the repository changes; the token and the private key are never sent
+  key_downloaded_at: number | null; key_downloaded_by: string | null
+}
 export type AlertEvent = {
   id: number; server_id: string; server_name: string; kind: AlertKind
   subject: string | null // the app, for kind 'app'

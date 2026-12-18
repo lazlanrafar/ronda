@@ -3,6 +3,7 @@ mod alerts;
 mod api;
 mod apps;
 mod auth;
+mod backups;
 mod connections;
 mod cron;
 mod db;
@@ -77,6 +78,8 @@ pub struct App {
     pub downloads: Arc<Semaphore>,
     pub started: i64,
     pub telegram_api: String,
+    /// `backups::check_github`; the tests put in their own, so that they never call GitHub.
+    pub check_repository: fn(&str, &str) -> Result<(), ApiError>,
     /// The time the tests set; 0 is the real one.
     #[cfg(test)]
     pub clock: std::sync::atomic::AtomicI64,
@@ -104,6 +107,7 @@ impl App {
             downloads: Arc::new(Semaphore::new(api::DOWNLOADS)),
             started,
             telegram_api: "https://api.telegram.org".into(),
+            check_repository: backups::check_github,
             #[cfg(test)]
             clock: Default::default(),
         }))

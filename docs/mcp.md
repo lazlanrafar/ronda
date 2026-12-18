@@ -19,7 +19,7 @@ Every new connection, also one through the browser, is in the history of its ser
 
 | Right | Tools |
 |---|---|
-| `read`, always on | `list_servers`, `get_server`, `get_storage`, `list_alerts`, `list_projects`, `get_project`, `get_app`, `list_deploys`, `get_deploy` |
+| `read`, always on | `list_servers`, `get_server`, `get_storage`, `list_alerts`, `list_projects`, `get_project`, `get_app`, `list_deploys`, `get_deploy`, `get_backups` |
 | `logs` | `get_logs` |
 | `deploy` | `deploy_app`, `rollback_app`, `restart_app` |
 | `propose` | `propose_change`, `get_proposal` |
@@ -58,6 +58,7 @@ Ids are those of the web API. `app` is the id of an app.
 | `get_app` | `app` | Settings (also `pre_deploy`, `command`, `restart` and the scheduled jobs `cron`), domains, env names, references, waiting changes, what serves, the exit code of a stopped app |
 | `list_deploys` | `app` | The newest 20 |
 | `get_deploy` | `deploy`, `wait?` | Waits up to 50 s for the end |
+| `get_backups` | | For an admin's connection: `set`, `repository` and `public_key`. Never the token or the private key |
 | `get_logs` | `app`, `lines?` | At most 500 lines and 64 KB. Values of its env and files that are 6 characters or longer are replaced by `[hidden: KEY]`, see [below](#values-in-logs) |
 | `deploy_app` | `app`, `tag` | Answers at once with the id. Says when saved changes go along |
 | `rollback_app` | `app`, `deploy` | |
