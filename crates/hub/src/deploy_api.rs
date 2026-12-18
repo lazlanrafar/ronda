@@ -6,7 +6,7 @@ use crate::{
     db,
     connections,
     deploy::{self, actor, Activity, Deploy, DeployApp, Row, Asker, CI},
-    deployer, managed, monitor, projects, App, Shared, VERSION,
+    deployer, managed, monitor, projects, tenants, App, Shared, VERSION,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -472,6 +472,72 @@ pub async fn regenerate(State(app): State<Shared>, Extension(user): Extension<Us
         Ok(Json(Regenerated { deploy, users }))
     })
     .await
+}
+
+// ---- the databases that a shared database keeps for other projects
+
+/// A database that Temuku runs, for an admin.
+fn managed_db(conn: &Connection, user: User, id: &str) -> Result<Row, ApiError> {
+    if !user.admin {
+        return Err(ApiError::admin_only());
+    }
+    let row = deploy::find(conn, user, id)?;
+    match row.managed {
+        Some(_) => Ok(row),
+        None => Err(ApiError::bad("not_managed", "Only a database that Temuku runs keeps databases for other projects.")),
+    }
+}
+
+pub async fn tenants(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Vec<tenants::View>>, ApiError> {
+    app.blocking(move |app| {
+        let conn = app.conn();
+        let row = managed_db(&conn, user, &id)?;
+        Ok(Json(tenants::list(&conn, row.id)?))
+    })
+    .await
+}
+
+#[derive(Serialize)]
+pub struct Waiting {
+    /// `PROJECT/NAME` of the apps that wait for the new password now.
+    users: Vec<String>,
+}
+
+/// New passwords for the roles of one project, taken by Postgres at once. That project's apps wait to be applied.
+pub async fn tenant_password(State(app): State<Shared>, Extension(user): Extension<User>, Path((id, tenant)): Path<(String, String)>) -> Result<Json<Waiting>, ApiError> {
+    let job = app
+        .blocking(move |app| {
+            let mut conn = app.conn();
+            let tx = conn.transaction()?;
+            let row = managed_db(&tx, user, &id)?;
+            let job = tenants::regenerate(app, &tx, &row, &tenant)?;
+            let (by, what) = (actor(&tx, user)?, format!("password of the database {} regenerated", job.name()));
+            deploy::note(&tx, row.server_id, Some(&row.title()), &by, &what, app.now())?;
+            deploy::tell(&tx, row.server_id, Some(&row.title()), &by, &what, "env", app.now())?;
+            tx.commit()?;
+            Ok(job)
+        })
+        .await?;
+    let different = tenants::run(&app, vec![job]).await?;
+    let users = app.blocking(move |app| different.iter().map(|other| deploy::find(&app.conn(), user, &other.to_string()).map(|r| r.title())).collect()).await?;
+    Ok(Json(Waiting { users }))
+}
+
+/// Drops the database and roles of a deleted project, with all their data, once its name is typed.
+pub async fn drop_tenant(State(app): State<Shared>, Extension(user): Extension<User>, Path((id, tenant)): Path<(String, String)>, Body(body): Body<Typed>) -> Result<StatusCode, ApiError> {
+    let job = app
+        .blocking(move |app| {
+            let mut conn = app.conn();
+            let tx = conn.transaction()?;
+            let row = managed_db(&tx, user, &id)?;
+            let job = tenants::drop_left_over(app, &tx, &row, &tenant, &body.name)?;
+            deploy::note(&tx, row.server_id, Some(&row.title()), &actor(&tx, user)?, &format!("drop of the left over database {} asked", job.name()), app.now())?;
+            tx.commit()?;
+            Ok(job)
+        })
+        .await?;
+    tenants::run(&app, vec![job]).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- deploys

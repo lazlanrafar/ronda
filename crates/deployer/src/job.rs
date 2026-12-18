@@ -285,7 +285,7 @@ impl Deployer {
             format!("{why} The end of its log is in {} on the server.", folder.path.join("failed.log").display())
         })?;
         if !spec.after_start.is_empty() {
-            let why = match docker::exec(&name, &spec.after_start, Duration::from_secs(spec.health_secs.into())) {
+            let why = match docker::exec(&name, &spec.after_start, &[], None, Duration::from_secs(spec.health_secs.into())) {
                 Ok(0) => None,
                 Ok(code) => Some(format!("ended with exit code {code}")),
                 Err(e) => Some(format!("could not run. {e}")),

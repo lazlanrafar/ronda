@@ -21,6 +21,7 @@ mod projects_api;
 mod proposals;
 mod redact;
 mod references;
+mod tenants;
 #[cfg(test)]
 mod tests;
 mod users;

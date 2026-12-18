@@ -75,19 +75,20 @@ pub fn extras(kind: Option<&str>) -> (Vec<String>, Vec<String>) {
 }
 
 /// What other services can reference beside HOST and PORT. Values are references to its own env, so they are resolved,
-/// hidden and followed like every other value. `name` is the service in its own project.
-// shortcut: every user gets the superuser, until each project gets its own database and role (TEMUKU-045).
-pub fn offers(kind: &str, name: &str, slug: &str) -> BTreeMap<String, String> {
+/// hidden and followed like every other value. `name` is the service in its own project. For another project (`tenant`)
+/// that env holds the values of its own database and role, or its Redis number, see tenants.rs.
+pub fn offers(kind: &str, name: &str, slug: &str, tenant: bool) -> BTreeMap<String, String> {
     let own = |key: &str| format!("${{{name}.{key}}}");
-    let pairs = match kind {
-        POSTGRES => vec![
-            ("USER", own("POSTGRES_USER")),
-            ("PASSWORD", own("POSTGRES_PASSWORD")),
-            ("DATABASE", own("POSTGRES_DB")),
-            ("DATABASE_URL", format!("postgres://{}:{}@{slug}:5432/{}", own("POSTGRES_USER"), own("POSTGRES_PASSWORD"), own("POSTGRES_DB"))),
-        ],
+    let url = |user: &str, password: &str| format!("postgres://{}:{}@{slug}:5432/{}", own(user), own(password), own("POSTGRES_DB"));
+    let mut pairs = match kind {
+        POSTGRES => vec![("USER", own("POSTGRES_USER")), ("PASSWORD", own("POSTGRES_PASSWORD")), ("DATABASE", own("POSTGRES_DB")), ("DATABASE_URL", url("POSTGRES_USER", "POSTGRES_PASSWORD"))],
         _ => vec![("PASSWORD", own("REDISCLI_AUTH")), ("REDIS_URL", format!("redis://default:{}@{slug}:6379", own("REDISCLI_AUTH")))],
     };
+    match (kind, tenant) {
+        (POSTGRES, true) => pairs.push(("DATABASE_READ_URL", url("POSTGRES_READ_USER", "POSTGRES_READ_PASSWORD"))),
+        (_, true) => pairs[1].1 += &format!("/{}", own("REDIS_DB")),
+        _ => {}
+    }
     pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
 
@@ -129,6 +130,10 @@ mod tests {
         let made = make("redis").unwrap();
         let new = with_password(REDIS, made.secrets, "new");
         assert_eq!((new.env["REDISCLI_AUTH"].as_str(), new.files[REDIS_CONF].as_str()), ("new", "appendonly yes\nrequirepass new\n"));
-        assert_eq!(offers(REDIS, "cache", "p-cache")["REDIS_URL"], "redis://default:${cache.REDISCLI_AUTH}@p-cache:6379");
+        assert_eq!(offers(REDIS, "cache", "p-cache", false)["REDIS_URL"], "redis://default:${cache.REDISCLI_AUTH}@p-cache:6379");
+        assert_eq!(offers(REDIS, "cache", "p-cache", true)["REDIS_URL"], "redis://default:${cache.REDISCLI_AUTH}@p-cache:6379/${cache.REDIS_DB}");
+        let pg = offers(POSTGRES, "db", "p-db", true);
+        assert_eq!(pg["DATABASE_READ_URL"], "postgres://${db.POSTGRES_READ_USER}:${db.POSTGRES_READ_PASSWORD}@p-db:5432/${db.POSTGRES_DB}");
+        assert!(!offers(POSTGRES, "db", "p-db", false).contains_key("DATABASE_READ_URL"), "the superuser has no read role");
     }
 }

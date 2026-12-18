@@ -137,6 +137,7 @@ fn take(d: &Arc<Deployer>, streams: &mut Streams, text: &str) {
         Ok(ToDeployer::StopLogs { stream }) => streams.stop(stream),
         Ok(ToDeployer::RunCron { app, name }) => d.cron_now(&app, &name),
         Ok(ToDeployer::Docker { ask, registries, clean }) => d.docker(ask, registries, clean),
+        Ok(ToDeployer::Tenant { ask, app, tenant }) => d.tenant(ask, app, tenant),
         // Without the reason of the parser, which can hold a value.
         Err(_) => {
             eprintln!("the hub sent a message that this version does not know");

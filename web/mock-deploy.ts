@@ -419,6 +419,8 @@ export function deployMock(hooks: Hooks) {
       if (a.latest?.status === 'queued') return fail(409, 'deploy_waiting', 'A deploy of this app waits. Let it finish first.')
       return Response.json(add(a, body.action, a.current!.tag, hooks.user()), { status: 202 })
     }
+    // The mock has no other project with a database of its own.
+    if (sub === 'tenants') return Response.json([])
     if (sub === 'password') {
       a.env = managedEnv(a.managed!)
       const deploy = a.current ? add(a, 'deploy', a.tag!, hooks.user()) : null

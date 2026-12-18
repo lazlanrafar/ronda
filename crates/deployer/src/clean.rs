@@ -25,30 +25,37 @@ const MAX_ASKS: usize = 4;
 const MAX_REGISTRIES: usize = 50;
 
 impl Deployer {
-    /// Answers on a thread of its own, because a cleanup waits for the running jobs of the apps.
     pub fn docker(self: &Arc<Self>, ask: u32, mut registries: Vec<String>, clean: bool) {
         registries.retain(|r| check::registry(r));
         registries.truncate(MAX_REGISTRIES);
+        self.answer(move |d| {
+            if clean {
+                d.cleanup();
+            }
+            FromDeployer::Docker(d.report(ask, &registries))
+        });
+    }
+
+    /// Answers a question of the hub on a thread of its own, because a cleanup or a database waits for the running job of
+    /// an app. At most four at once: the hub never asks more, so another one stays unanswered.
+    pub fn answer(self: &Arc<Self>, answer: impl FnOnce(&Deployer) -> FromDeployer + Send + 'static) {
         if self.asks.fetch_add(1, SeqCst) >= MAX_ASKS {
             self.asks.fetch_sub(1, SeqCst);
-            return eprintln!("the hub asks about Docker too often; a question stays unanswered");
+            return eprintln!("the hub asks too often; a question stays unanswered");
         }
         let d = self.clone();
         #[cfg(test)]
         let socket = crate::fake::socket();
-        let spawned = thread::Builder::new().name("docker".into()).spawn(move || {
+        let spawned = thread::Builder::new().name("ask".into()).spawn(move || {
             #[cfg(test)]
             crate::fake::set_socket(socket);
-            if clean {
-                d.cleanup();
-            }
-            let report = d.report(ask, &registries);
+            let message = answer(&d);
             d.asks.fetch_sub(1, SeqCst);
-            d.hub.send(&FromDeployer::Docker(report));
+            d.hub.send(&message);
         });
         if let Err(e) = spawned {
             self.asks.fetch_sub(1, SeqCst);
-            eprintln!("a question about Docker cannot be answered: {e}");
+            eprintln!("a question of the hub cannot be answered: {e}");
         }
     }
 

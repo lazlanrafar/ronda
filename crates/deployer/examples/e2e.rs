@@ -866,6 +866,72 @@ fn main() {
         assert!(!logs.contains("s3cret"), "a password in the log of Postgres");
         println!("     {}", sh("docker exec temuku-db-live postgres --version"));
 
+        title("each project gets a database and roles of its own, without a restart");
+        let asks = std::cell::Cell::new(0);
+        let tenant = |tenant: Value| -> Option<String> {
+            let (n, from) = (asks.get() + 1, t.hub.mark());
+            asks.set(n);
+            t.hub.send(json!({ "type": "tenant", "ask": n, "app": "db", "tenant": tenant }));
+            t.hub.wait("tenant", from, 120, |m| if let FromDeployer::Tenant { ask, error } = m { (*ask == n).then(|| error.clone()) } else { None }).1
+        };
+        // As an app of that project would: over TCP on the shared network, with its own user and password.
+        let as_user = |user: &str, password: &str, db: &str, sql: &str| -> Result<String, String> {
+            let out = Command::new("docker")
+                .args(["run", "--rm", "--network", "coolify", "-e", &format!("PGPASSWORD={password}"), "localhost:5000/library/postgres:18-alpine"])
+                .args(["psql", "-h", "db", "-U", user, "-d", db, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-tAc", sql])
+                .output()
+                .unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+            if out.status.success() { Ok(text(&out.stdout)) } else { Err(text(&out.stderr)) }
+        };
+        let refused = |r: Result<String, String>, why: &str| assert!(r.as_ref().is_err_and(|e| e.contains(why)), "{r:?}, not {why}");
+        let (a, b, c, d, e) = ("a".repeat(48), "b".repeat(48), "c".repeat(48), "d".repeat(48), "e".repeat(48));
+        let started = sh("docker inspect -f '{{.State.StartedAt}}' temuku-db-live");
+
+        // A dash, which SQL takes only in quotes.
+        assert_eq!(tenant(json!({ "name": "my-shop", "password": a })), None);
+        assert_eq!(tenant(json!({ "name": "my-shop", "password": a })), None, "again changes nothing");
+        assert_eq!(tenant(json!({ "name": "blog", "password": b })), None);
+        assert_eq!(as_user("my-shop", &a, "my-shop", "create table s (x int); insert into s values (1); select x from s"), Ok("1".into()));
+        assert_eq!(as_user("blog", &b, "blog", "create table b (x int); select count(*) from b"), Ok("0".into()));
+        refused(as_user("blog", &b, "my-shop", "select 1"), "permission denied for database \"my-shop\"");
+        refused(as_user("my-shop", &a, "blog", "select 1"), "permission denied for database \"blog\"");
+        refused(as_user("my-shop", &a, "postgres", "select x from t"), "permission denied for table t");
+        refused(as_user("my-shop", &a, "my-shop", "create database other"), "permission denied to create database");
+        refused(as_user("my-shop", &a, "my-shop", "create role other"), "permission denied to create role");
+
+        // The read role: SELECT on the tables that were there and on those made later, nothing else.
+        assert_eq!(tenant(json!({ "name": "my-shop", "password": a, "read_password": c })), None);
+        as_user("my-shop", &a, "my-shop", "create table later (y int); insert into later values (2); create schema app; create table app.z (z int)").unwrap();
+        assert_eq!(as_user("my-shop_read", &c, "my-shop", "select (select x from s) + (select y from later) + (select count(*) from app.z)"), Ok("3".into()));
+        refused(as_user("my-shop_read", &c, "my-shop", "insert into later values (3)"), "permission denied for table later");
+        refused(as_user("my-shop_read", &c, "my-shop", "create table mine (x int)"), "permission denied for schema public");
+        refused(as_user("my-shop_read", &c, "blog", "select 1"), "permission denied for database \"blog\"");
+
+        // New passwords are taken at once, and the database keeps running.
+        assert_eq!(tenant(json!({ "name": "my-shop", "password": d, "read_password": e })), None);
+        refused(as_user("my-shop", &a, "my-shop", "select 1"), "password authentication failed");
+        refused(as_user("my-shop_read", &c, "my-shop", "select 1"), "password authentication failed");
+        assert_eq!((as_user("my-shop", &d, "my-shop", "select x from s"), as_user("my-shop_read", &e, "my-shop", "select y from later")), (Ok("1".into()), Ok("2".into())));
+        assert_eq!(sh("docker inspect -f '{{.State.StartedAt}}' temuku-db-live"), started, "Postgres was restarted");
+        assert_eq!(pg_says("s3cret-second"), "42", "the superuser keeps its database and password");
+
+        // A role or a database that Temuku did not make is never taken over, and a superuser not at all.
+        sh("docker exec temuku-db-live psql -U postgres -qc 'create role mine login' -c 'create role boss superuser' -c 'create database theirs'");
+        for name in ["mine", "boss", "theirs"] {
+            let why = tenant(json!({ "name": name, "password": a })).unwrap_or_default();
+            assert!(why.starts_with("psql ended with exit code 3"), "{name}: {why}");
+        }
+        assert!(tenant(json!({ "name": "postgres", "password": a })).is_some_and(|e| e.contains("not allowed")));
+
+        // Dropping a project's database takes its roles with it.
+        assert_eq!(tenant(json!({ "name": "my-shop", "drop": true })), None);
+        refused(as_user("my-shop", &d, "my-shop", "select 1"), "password authentication failed");
+        assert_eq!(sh("docker exec temuku-db-live psql -U postgres -tAc \"select count(*) from pg_database where datname = 'my-shop'\""), "0");
+        assert_eq!(as_user("blog", &b, "blog", "select count(*) from b"), Ok("0".into()), "the other project keeps its own");
+        let logs = sh("docker logs temuku-db-live 2>&1");
+        assert!(![&a, &b, &c, &d, &e].iter().any(|p| logs.contains(p.as_str())), "a password in the log of Postgres");
+
         t.good("db", json!({ "do": "remove" }));
         t.good("cache", json!({ "do": "remove", "data": true }));
         assert_eq!(sh("docker volume ls -q --filter name=temuku-db-data; docker volume ls -q --filter name=temuku-cache-data"), "temuku-db-data", "only the data that was asked for is gone");

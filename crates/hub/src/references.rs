@@ -2,7 +2,7 @@
 //! knows who asks. A service of another project is in a scope as `project.service`; what it references itself is read in its
 //! own project.
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use temuku_proto::deploy::check;
 
 /// The name under which the variables of the project itself are referenced.
@@ -116,37 +116,44 @@ pub fn resolve(scope: &Scope, service: &str) -> BTreeMap<String, Result<String, 
     walk(scope, service).0
 }
 
+/// Every `service.KEY` that the env of a service asks for, also further down and also when it is broken there.
+pub fn reached(scope: &Scope, service: &str) -> BTreeSet<(String, String)> {
+    walk(scope, service).1.reached.into_iter().map(|(s, k)| (s.to_owned(), k.to_owned())).collect()
+}
+
 /// The values of other services that went into the env of this one, by reference like `db.PASSWORD`. Each is a secret of its own.
 pub fn borrowed(scope: &Scope, service: &str) -> BTreeMap<String, String> {
-    let known = walk(scope, service).1;
+    let known = walk(scope, service).1.known;
     let of_env = |other: &str, key: &str| other != service && scope[other].env.contains_key(key);
     known.into_iter().filter(|((other, key), _)| of_env(other, key)).map(|((other, key), (text, _))| (format!("{other}.{key}"), text)).collect()
 }
 
 type Known<'a> = HashMap<(&'a str, &'a str), (String, usize)>;
 
-fn walk<'a>(scope: &'a Scope, service: &str) -> (BTreeMap<String, Result<String, Broken>>, Known<'a>) {
-    let Some((service, vars)) = scope.get_key_value(service) else { return Default::default() };
-    let mut walk = Walk { scope, known: HashMap::new(), path: Vec::new(), bytes: 0 };
+fn walk<'a>(scope: &'a Scope, service: &str) -> (BTreeMap<String, Result<String, Broken>>, Walk<'a>) {
+    let mut walk = Walk { scope, known: HashMap::new(), reached: BTreeSet::new(), path: Vec::new(), bytes: 0 };
+    let Some((service, vars)) = scope.get_key_value(service) else { return (BTreeMap::new(), walk) };
     let mut all = BTreeMap::new();
     for key in vars.env.keys() {
         // What the variable before left behind when it was broken.
         walk.path.clear();
         all.insert(key.clone(), walk.value(service, key).map(|(text, _)| text));
     }
-    (all, walk.known)
+    (all, walk)
 }
 
 struct Walk<'a> {
     scope: &'a Scope,
     /// Values that are done, and how deep their own references go.
     known: Known<'a>,
+    reached: BTreeSet<(&'a str, &'a str)>,
     path: Vec<(&'a str, &'a str)>,
     bytes: usize,
 }
 
 impl<'a> Walk<'a> {
     fn value(&mut self, service: &'a str, key: &'a str) -> Result<(String, usize), Broken> {
+        self.reached.insert((service, key));
         let broken = |why| Err(Broken { reference: format!("${{{service}.{key}}}"), why });
         let missing = if service.contains('.') { "names no service of a shared project on this server" } else { "names a service that does not exist" };
         if self.path.contains(&(service, key)) {
@@ -211,6 +218,14 @@ mod tests {
 
     fn one(scope: &Scope, key: &str) -> Result<String, Broken> {
         resolve(scope, "web").remove(key).unwrap()
+    }
+
+    #[test]
+    fn reached_names_every_variable_asked_for_also_further_down_and_broken() {
+        let all = scope(&[("web", &[("A", "${infra.db.URL}"), ("B", "${gone.X}")]), ("infra.db", &[("URL", "${db.USER}:${shared.Y}")]), ("infra.shared", &[])]);
+        let found: Vec<String> = reached(&all, "web").into_iter().map(|(s, k)| format!("{s}.{k}")).collect();
+        assert_eq!(found, ["gone.X", "infra.db.URL", "infra.db.USER", "web.A", "web.B"], "a value stops at its first broken reference");
+        assert!(reached(&all, "nobody").is_empty());
     }
 
     fn broken(reference: &str, why: &'static str) -> Result<String, Broken> {

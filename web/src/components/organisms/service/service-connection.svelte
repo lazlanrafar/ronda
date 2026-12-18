@@ -11,6 +11,7 @@
   import CopyLine from '../../molecules/copy-line.svelte'
   import Form from '../../molecules/form.svelte'
   import Modal from '../../molecules/modal.svelte'
+  import ServiceTenants from './service-tenants.svelte'
 
   /** How to reach a database that Temuku runs, for an app with `managed`. Only for admins: the hub refuses the rest anyway. */
   type Props = { app: DeployApp; config: AppConfig; project: Project; put: (app: DeployApp) => void }
@@ -105,6 +106,8 @@
   <p class="text-muted-ink text-xs break-words">Or one part: {#each m.keys.slice(0, -1) as key, i (key)}{i ? ', ' : ''}<code class="text-ink">{`\${${app.name}.${key}}`}</code>{/each}.</p>
   {#if project.is_shared}<p class="text-muted-ink text-xs break-words">From another project of this server: <code class="text-ink">{`\${${project.name}.${app.name}.${main}}`}</code>.</p>{/if}
 </section>
+
+{#if project.is_shared}<ServiceTenants {app} {project} />{/if}
 
 <section class="grid min-w-0 gap-2 border-t pt-6">
   <h3 class="font-medium">Connect from your computer</h3>

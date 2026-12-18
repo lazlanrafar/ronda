@@ -6,7 +6,7 @@ use crate::{
     deploy_api::{quietly, text, EnvChange},
     managed, monitor,
     projects::{self, External, Owner, Project, Summary, View},
-    App, Shared,
+    tenants, App, Shared,
 };
 use axum::{
     extract::{Path, State},
@@ -383,6 +383,8 @@ pub struct Chosen {
 }
 
 pub async fn apply(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Chosen>) -> Result<(StatusCode, Json<Vec<Deploy>>), ApiError> {
+    // Databases of shared projects first: the apps deploy with their values.
+    tenants::ready(&app, user, id.clone(), body.apps.clone()).await?;
     let deploys = app.blocking(move |app| projects::apply(app, user, &id, body.apps.as_deref())).await?;
     Ok((StatusCode::ACCEPTED, Json(deploys)))
 }

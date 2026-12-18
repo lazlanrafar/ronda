@@ -10,6 +10,7 @@ mod login;
 mod logs;
 mod route;
 mod state;
+mod tenant;
 mod web;
 
 use std::{env, process::ExitCode, sync::Arc};

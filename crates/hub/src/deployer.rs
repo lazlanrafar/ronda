@@ -21,7 +21,7 @@ use futures_util::stream::{self, Stream};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use std::{collections::HashMap, convert::Infallible, time::Duration};
-use temuku_proto::deploy::{Docker, FromDeployer, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
+use temuku_proto::deploy::{Docker, FromDeployer, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
 use tokio::{
     sync::{
         mpsc::{self, error::TrySendError},
@@ -43,9 +43,11 @@ const MAX_STREAMS: usize = 4;
 pub const TAIL: u32 = 500;
 /// Of one log message. With the 16 messages that may wait for a browser this bounds the memory of a stream.
 const MAX_LOG: usize = 64 * 1024;
-/// Questions about Docker that wait for their answer. The deployer answers four at once.
+/// Questions about Docker and databases that wait for their answer. The deployer answers four at once.
 const MAX_ASKS: usize = 4;
 const LOOK: Duration = Duration::from_secs(15);
+/// psql may first wait for a deploy of the database, and has 60 seconds itself on the server.
+const TENANT: Duration = Duration::from_secs(90);
 /// An image can take a while to remove. Beyond this the browser hears that the cleanup goes on.
 const CLEANUP: Duration = Duration::from_secs(60);
 
@@ -60,7 +62,8 @@ enum Tell {
     Wake,
     Logs { app: String, to: mpsc::Sender<Lines> },
     Cron { app: String, name: String },
-    Docker { registries: Vec<String>, clean: bool, to: oneshot::Sender<Docker> },
+    /// A question that gets the number of its answer.
+    Ask { ask: Box<dyn FnOnce(u32) -> ToDeployer + Send>, to: oneshot::Sender<FromDeployer> },
 }
 
 pub enum Lines {
@@ -225,7 +228,7 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
     let (mut log_bytes, mut log_messages, mut changes) = (0, 0, 0);
     let mut streams: HashMap<u32, Tail> = HashMap::new();
     let mut next_stream = 0;
-    let (mut asks, mut next_ask) = (HashMap::<u32, oneshot::Sender<Docker>>::new(), 0u32);
+    let (mut asks, mut next_ask) = (HashMap::<u32, oneshot::Sender<FromDeployer>>::new(), 0u32);
     // The first look also repeats what runs: the deployer may have missed it.
     let (mut look, mut again) = (true, true);
     loop {
@@ -280,11 +283,11 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
                         }
                     }
                     // Dropping `to` tells the browser that the deployer is busy.
-                    Some(Tell::Docker { .. }) if asks.len() >= MAX_ASKS => {}
-                    Some(Tell::Docker { registries, clean, to }) => {
+                    Some(Tell::Ask { .. }) if asks.len() >= MAX_ASKS => {}
+                    Some(Tell::Ask { ask, to }) => {
                         next_ask = next_ask.wrapping_add(1);
                         asks.insert(next_ask, to);
-                        if !say(ws, &ToDeployer::Docker { ask: next_ask, registries, clean }).await {
+                        if !say(ws, &ask(next_ask)).await {
                             return;
                         }
                     }
@@ -338,9 +341,9 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
                 app.blocking(move |app| deploy::done(app, server, result)).await
             }
             FromDeployer::Cron(run) => app.blocking(move |app| cron::record(app, server, run)).await,
-            FromDeployer::Docker(answer) => {
-                if let Some(to) = asks.remove(&answer.ask) {
-                    let _ = to.send(answer);
+            FromDeployer::Docker(Docker { ask, .. }) | FromDeployer::Tenant { ask, .. } => {
+                if let Some(to) = asks.remove(&ask) {
+                    let _ = to.send(message);
                 }
                 continue;
             }
@@ -426,15 +429,36 @@ pub fn run_cron(app: &App, server: i64, slug: String, name: String) -> Result<()
 
 /// Asks the deployer what it keeps, its logins and settings, after a cleanup when `clean`, and waits for the answer.
 pub async fn docker(app: &App, server: i64, registries: Vec<String>, clean: bool) -> Result<Docker, ApiError> {
-    let tell = lock(&app.deployers).get(&server).map(|link| link.tell.clone()).ok_or_else(offline)?;
-    let (to, answer) = oneshot::channel();
-    tell.try_send(Tell::Docker { registries, clean, to }).map_err(|_| offline())?;
-    match timeout(if clean { CLEANUP } else { LOOK }, answer).await {
-        Ok(Ok(answer)) => Ok(answer),
-        Ok(Err(_)) => Err(ApiError::conflict("deployer_busy", "The deployer is busy with other questions, or it lost its connection. Try again in a moment.")),
+    let ask = Box::new(move |ask| ToDeployer::Docker { ask, registries, clean });
+    match timeout(if clean { CLEANUP } else { LOOK }, asked(app, server, ask)?).await {
+        Ok(Ok(FromDeployer::Docker(answer))) => Ok(answer),
+        Ok(_) => Err(busy()),
         Err(_) if clean => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deployer_slow", "The cleanup goes on on the server. Look again in a few minutes.")),
         Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deployer_slow", "The deployer did not answer in time. Try again.")),
     }
+}
+
+/// Has psql make, change or drop the database and roles of a project in the running database `slug`, and waits for it.
+pub async fn tenant(app: &App, server: i64, slug: String, tenant: Tenant) -> Result<(), ApiError> {
+    let ask = Box::new(move |ask| ToDeployer::Tenant { ask, app: slug, tenant });
+    match timeout(TENANT, asked(app, server, ask)?).await {
+        Ok(Ok(FromDeployer::Tenant { error: None, .. })) => Ok(()),
+        // Written by the deployer, which never puts a value into it. Kept short and on one line all the same.
+        Ok(Ok(FromDeployer::Tenant { error: Some(why), .. })) => Err(ApiError::conflict("database_refused", &why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(400).collect::<String>())),
+        Ok(_) => Err(busy()),
+        Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deployer_slow", "The deployer did not answer in time. The database may still be busy: try again in a minute.")),
+    }
+}
+
+fn asked(app: &App, server: i64, ask: Box<dyn FnOnce(u32) -> ToDeployer + Send>) -> Result<oneshot::Receiver<FromDeployer>, ApiError> {
+    let tell = lock(&app.deployers).get(&server).map(|link| link.tell.clone()).ok_or_else(offline)?;
+    let (to, answer) = oneshot::channel();
+    tell.try_send(Tell::Ask { ask, to }).map_err(|_| offline())?;
+    Ok(answer)
+}
+
+fn busy() -> ApiError {
+    ApiError::conflict("deployer_busy", "The deployer is busy with other questions, or it lost its connection. Try again in a moment.")
 }
 
 pub fn open_logs(app: &App, user: User, id: &str) -> Result<Window, ApiError> {

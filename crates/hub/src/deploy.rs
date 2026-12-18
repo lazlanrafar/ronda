@@ -89,14 +89,15 @@ impl Config {
         Ok(new)
     }
 
-    /// What other services can reference without an env value. `name` is the service in its own project.
-    pub fn offers(&self, slug: &str, name: &str, managed: Option<&str>) -> BTreeMap<String, String> {
+    /// What other services can reference without an env value. `name` is the service in its own project, `tenant` says
+    /// that another project asks.
+    pub fn offers(&self, slug: &str, name: &str, managed: Option<&str>, tenant: bool) -> BTreeMap<String, String> {
         let domain = self.domains.iter().find(|d| !d.starts_with('*')).cloned();
         let mut all: BTreeMap<String, String> = [("HOST", Some(slug.to_owned())), ("PORT", self.port.map(|p| p.to_string())), ("DOMAIN", domain)]
             .into_iter()
             .filter_map(|(key, value)| Some((key.to_owned(), value?)))
             .collect();
-        all.extend(managed.map(|kind| managed::offers(kind, name, slug)).unwrap_or_default());
+        all.extend(managed.map(|kind| managed::offers(kind, name, slug, tenant)).unwrap_or_default());
         all
     }
 
@@ -793,6 +794,7 @@ pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag:
     if row.managed.is_some() && row.tag.as_deref() != Some(tag) {
         return Err(managed::refused("A database that Temuku runs keeps its tag. Deploy the same tag to get the newest image of its version."));
     }
+    crate::tenants::check_ready(loaded, row)?;
     let new = build(row, loaded, tag)?;
     if again {
         let open: Vec<i64> = conn

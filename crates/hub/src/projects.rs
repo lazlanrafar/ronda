@@ -7,6 +7,7 @@ use crate::{
     deploy::{self, Config, Deploy, DeployApp, Row},
     deployer, live, monitor,
     references::{self, Scope, Used, Vars, SHARED},
+    tenants::{self, Foreign},
     vault, App,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -102,6 +103,8 @@ pub fn delete(conn: &Connection, project: &Project) -> Result<(), ApiError> {
     }
     check_unshared(conn, project)?;
     conn.execute("DELETE FROM projects WHERE id = ?", [project.id])?;
+    // Its Redis numbers are free again. Its Postgres databases stay, left over until an admin drops them.
+    conn.execute("DELETE FROM tenants WHERE project_id IS NULL AND redis IS NOT NULL", [])?;
     Ok(())
 }
 
@@ -425,10 +428,12 @@ pub fn names(conn: &Connection, project: i64) -> rusqlite::Result<Names> {
     while let Some(r) = rows.next()? {
         let (name, id): (String, i64) = (r.get(0)?, r.get(1)?);
         let mut keys: HashSet<String> = deploy::parsed(r, 2)?;
+        let other = r.get::<_, Option<i64>>(5)?;
         if let Some(slug) = r.get::<_, Option<String>>(3)? {
-            keys.extend(deploy::parsed::<Config>(r, 4)?.offers(&slug, &name, r.get::<_, Option<String>>(8)?.as_deref()).into_keys());
+            let tenant = other.is_some_and(|other| other != project);
+            keys.extend(deploy::parsed::<Config>(r, 4)?.offers(&slug, &name, r.get::<_, Option<String>>(8)?.as_deref(), tenant).into_keys());
         }
-        let Some(other) = r.get::<_, Option<i64>>(5)? else {
+        let Some(other) = other else {
             names.all.insert(name, (id, keys));
             continue;
         };
@@ -486,13 +491,16 @@ impl Names {
 
 /// A project with its values. Only for making a deploy and for working out what changed.
 pub struct Loaded {
+    pub project: i64,
     pub scope: Scope,
     pub files: HashMap<i64, BTreeMap<String, String>>,
+    /// The databases that Temuku runs in other projects, by their name in the scope: `project.service`.
+    pub foreign: HashMap<String, Foreign>,
 }
 
-/// The project that uses them is known here, so what it gets of a shared project may depend on it.
+/// The project that uses them is known here, so what it gets of a shared project depends on it.
 pub fn load(app: &App, conn: &Connection, project: i64) -> Result<Loaded, ApiError> {
-    let mut loaded = Loaded { scope: Scope::new(), files: HashMap::new() };
+    let mut loaded = Loaded { project, scope: Scope::new(), files: HashMap::new(), foreign: HashMap::new() };
     let mut wanted = add(app, conn, &mut loaded, project, None)?;
     if wanted.is_empty() {
         return Ok(loaded);
@@ -512,6 +520,8 @@ pub fn load(app: &App, conn: &Connection, project: i64) -> Result<Loaded, ApiErr
 }
 
 /// Puts the variables of a project into a scope, those of another one as `project.service`. Returns the projects they name.
+/// A database that Temuku runs in another project shows that project its own database and role, or its Redis number,
+/// never the superuser.
 fn add(app: &App, conn: &Connection, loaded: &mut Loaded, project: i64, other: Option<&str>) -> Result<Vec<String>, ApiError> {
     type Service = (i64, String, Option<String>, Option<Config>, Option<String>);
     let services: Vec<Service> = conn
@@ -522,6 +532,7 @@ fn add(app: &App, conn: &Connection, loaded: &mut Loaded, project: i64, other: O
             Ok((r.get(0)?, r.get(1)?, slug, config, r.get(4)?))
         })?
         .collect::<Result<_, _>>()?;
+    let consumer = (project != loaded.project).then_some(loaded.project);
     let mut named = Vec::new();
     let mut put = |name: &str, vars: Vars| {
         named.extend(references::used(&vars.env).iter().filter_map(|u| of_project(&u.service)).map(String::from));
@@ -529,14 +540,19 @@ fn add(app: &App, conn: &Connection, loaded: &mut Loaded, project: i64, other: O
     };
     put(SHARED, Vars { env: secrets(app, conn, Owner::Shared(project))?.env, ..Default::default() });
     let mut files = Vec::new();
-    // shortcut: a project that uses a shared database gets the values of its superuser; TEMUKU-045 gives each one its own
-    // database and role here, where `other` tells that a project of the server asks.
+    let mut foreign = Vec::new();
     for (id, name, slug, config, managed) in services {
-        let secrets = secrets(app, conn, Owner::Service(id))?;
-        let offers = slug.zip(config).map(|(slug, config)| config.offers(&slug, &name, managed.as_deref())).unwrap_or_default();
+        let mut secrets = secrets(app, conn, Owner::Service(id))?;
+        let offers = slug.zip(config).map(|(slug, config)| config.offers(&slug, &name, managed.as_deref(), consumer.is_some())).unwrap_or_default();
+        if let (Some(consumer), Some(kind), Some(other)) = (consumer, managed.as_deref(), other) {
+            let (env, found) = tenants::env(app, conn, id, kind, consumer, &secrets.env)?;
+            secrets.env = env;
+            foreign.push((format!("{other}.{name}"), found));
+        }
         put(&name, Vars { env: secrets.env, offers });
         files.push((id, secrets.files));
     }
+    loaded.foreign.extend(foreign);
     // Files hold no references, so only those of the project itself are needed.
     if other.is_none() {
         loaded.files.extend(files);
@@ -655,7 +671,7 @@ pub fn refresh_app(app: &App, conn: &Connection, row: &Row, loaded: &Loaded) -> 
 }
 
 /// The named apps, which must all be in this project, or the ones with something that waits.
-fn chosen(conn: &Connection, project: &Project, apps: Option<&[String]>) -> Result<Vec<Row>, ApiError> {
+pub fn chosen(conn: &Connection, project: &Project, apps: Option<&[String]>) -> Result<Vec<Row>, ApiError> {
     let rows = deploy::of_project(conn, project.id)?;
     let Some(ids) = apps else { return Ok(rows.into_iter().filter(Row::pending).collect()) };
     if let Some(id) = ids.iter().find(|id| !rows.iter().any(|row| row.id.to_string() == **id)) {

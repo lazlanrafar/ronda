@@ -155,6 +155,8 @@ export type Project = {
   linked: Linked[]
 }
 export type Linked = { id: string; name: string; icon: ExternalIcon | 'app'; project_id: string; project: string }
+/** A database (Postgres) or a number (Redis) that a database of a shared project keeps for another project. project null: left over. */
+export type Tenant = { id: string; name: string | null; redis: number | null; project_id: string | null; project: string | null; ready: boolean }
 export type ExternalIcon = 'postgres' | 'redis' | 'mysql' | 'mongodb' | 'other'
 /** Runs already, for example in Coolify. Temuku only knows its variables. */
 export type External = {

@@ -20,6 +20,31 @@ pub enum ToDeployer {
     /// What the deployer keeps and the settings and logins of the server, answered with `docker`. With `clean` it first
     /// removes what it made and no longer needs. Only a hub that knows the answer asks.
     Docker { ask: u32, registries: Vec<String>, clean: bool },
+    /// The database and roles of one project in a Postgres that Temuku runs, made, changed or dropped by psql in its
+    /// running container. Answered with `tenant`. Only a hub that knows the answer asks.
+    Tenant { ask: u32, app: String, tenant: Tenant },
+}
+
+/// A database with an owner role of the same name, and `NAME_read` with SELECT only while `read_password` is there.
+/// The passwords reach psql through the env of the exec, never through its arguments or its SQL.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Tenant {
+    pub name: String,
+    /// Empty with `drop`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_password: Option<String>,
+    /// Drops the database and both roles instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop: bool,
+}
+
+impl fmt::Debug for Tenant {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Tenant({}, drop: {})", self.name, self.drop)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -164,6 +189,8 @@ pub enum FromDeployer {
     Cron(CronRun),
     /// The answer to `docker`.
     Docker(Docker),
+    /// The answer to `tenant`. `error` says why it did not work, without a value.
+    Tenant { ask: u32, error: Option<String> },
 }
 
 /// Holds no secret and no user name: of a login only whether the server has one.
@@ -288,6 +315,22 @@ pub mod check {
             && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             && !s.starts_with('-')
             && !s.ends_with('-')
+    }
+
+    /// The name of a database and its roles: a name without names that Postgres keeps for itself. `pg` is out because
+    /// Postgres refuses roles that start with `pg_`, like its read role `pg_read`.
+    pub fn tenant_name(s: &str) -> bool {
+        name(s) && !["postgres", "template0", "template1", "public", "none", "pg"].contains(&s)
+    }
+
+    /// A password as the hub makes them, hex only. A drop carries none.
+    pub fn tenant(t: &super::Tenant) -> bool {
+        let secret = |p: &String| (32..=128).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        tenant_name(&t.name)
+            && match t.drop {
+                true => t.password.is_empty() && t.read_password.is_none(),
+                false => secret(&t.password) && t.read_password.iter().all(secret),
+            }
     }
 
     /// `ghcr.io/acme/shop`: a registry host and one to five path parts, no tag. The short Docker Hub form is not taken.
@@ -415,10 +458,15 @@ mod tests {
             (mount, &["/data", "/run/secrets/key.pem", "/devices"], &["/", "/data/", "/proc", "/proc/1", "/sys/x", "/dev/sda", "/a:ro", "/a,b"]),
             (hides_proof, &["/.well-known", "/.well-known/", "/.WELL-known/Temuku", "/.well-known/temuku/7"], &["/", "/.well-known/acme", "/.well-known/temuku-x", "/x/.well-known", "/well-known"]),
             (env_key, &["A", "DATABASE_URL", "_x"], &["", "1A", "A=B", "A B", "A-B", "A\n"]),
+            (tenant_name, &["shop", "shop-2", "pg-x", "a"], &["postgres", "template1", "template0", "public", "none", "pg", "Shop", "a_read", "a\"b", "a;b", ""]),
         ] {
             good.iter().for_each(|s| assert!(f(s), "{s:?} should pass"));
             bad.iter().for_each(|s| assert!(!f(s), "{s:?} should fail"));
         }
+        let t = |password: &str, read: Option<&str>, drop| super::Tenant { name: "shop".into(), password: password.into(), read_password: read.map(String::from), drop };
+        let hex = "0a".repeat(24);
+        assert!(tenant(&t(&hex, None, false)) && tenant(&t(&hex, Some(&hex), false)) && tenant(&t("", None, true)));
+        assert!(!tenant(&t("", None, false)) && !tenant(&t(&hex, None, true)) && !tenant(&t(&hex, Some("x'y"), false)) && !tenant(&t(&"A".repeat(48), None, false)));
         assert!(registry("ghcr.io") && registry("localhost:5000") && !registry("ghcr.io/acme") && !registry("nginx") && !registry(""));
         assert!(digest(&format!("sha256:{}", "0a".repeat(32))));
         assert!(!digest("sha256:0a") && !digest(&format!("sha256:{}", "0A".repeat(32))));

@@ -514,12 +514,14 @@ pub fn remove(name: &str) -> Result<()> {
 }
 
 /// Runs a command in a running container without a shell and waits at most `limit` for its exit code. Its output stays
-/// in the container: it could hold a secret.
-pub fn exec(name: &str, cmd: &[String], limit: Duration) -> Result<i64> {
+/// in the container: it could hold a secret. `env` is given to the command only, `input` is its stdin.
+pub fn exec(name: &str, cmd: &[String], env: &[String], input: Option<&[u8]>, limit: Duration) -> Result<i64> {
     #[derive(Serialize)]
     #[serde(rename_all = "PascalCase")]
     struct New<'a> {
         cmd: &'a [String],
+        env: &'a [String],
+        attach_stdin: bool,
         attach_stdout: bool,
         attach_stderr: bool,
     }
@@ -534,12 +536,25 @@ pub fn exec(name: &str, cmd: &[String], limit: Duration) -> Result<i64> {
         running: bool,
         exit_code: Option<i64>,
     }
-    let made: Made = json(open("POST", &format!("/containers/{name}/exec"), "", Some(bytes(&New { cmd, attach_stdout: false, attach_stderr: false })?), QUICK)?)?;
+    let new = New { cmd, env, attach_stdin: input.is_some(), attach_stdout: false, attach_stderr: false };
+    let made: Made = json(open("POST", &format!("/containers/{name}/exec"), "", Some(bytes(&new)?), QUICK)?)?;
     // An id of Docker, not of the hub, but it goes into a path.
     if !made.id.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(Error::Unreachable("an exec id that cannot be used".into()));
     }
-    send("POST", &format!("/exec/{}/start", made.id), Some(br#"{"Detach":true}"#.to_vec()), QUICK)?;
+    let start = format!("/exec/{}/start", made.id);
+    match input {
+        // Docker takes stdin only on a connection it upgrades. Closing our side is the end of the input.
+        Some(input) => {
+            let mut answer = open("POST", &start, "Connection: Upgrade\r\nUpgrade: tcp\r\n", Some(br#"{"Detach":false,"Tty":false}"#.to_vec()), limit)?;
+            let s = answer.body.get_mut();
+            s.write_all(input)?;
+            s.shutdown(std::net::Shutdown::Write)?;
+            // Nothing is attached but stdin, so this only waits until Docker lets go.
+            std::io::copy(&mut answer.body.take(64 * 1024), &mut std::io::sink())?;
+        }
+        None => send("POST", &start, Some(br#"{"Detach":true}"#.to_vec()), QUICK).map(drop)?,
+    }
     let until = Instant::now() + limit;
     loop {
         let seen: Seen = get(&format!("/exec/{}/json", made.id))?;

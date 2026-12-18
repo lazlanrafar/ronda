@@ -435,6 +435,26 @@ ALTER TABLE deploy_apps ADD COLUMN managed TEXT;
 ALTER TABLE deploy_apps ADD COLUMN address TEXT;
 -- A removal that deletes the volumes too.
 ALTER TABLE deploys ADD COLUMN with_data INTEGER NOT NULL DEFAULT 0;
+","
+-- What a database that Temuku runs in a shared project keeps for each other project that uses it.
+CREATE TABLE tenants (
+  id INTEGER PRIMARY KEY,
+  app_id INTEGER NOT NULL REFERENCES deploy_apps(id) ON DELETE CASCADE,
+  -- NULL once that project is deleted: its database is left over until an admin drops it.
+  project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+  -- Postgres: the database and its owner role, fixed when made, so a renamed project keeps them. Redis: NULL.
+  name TEXT,
+  -- Redis: the database number, 1 to 15.
+  redis INTEGER,
+  -- Postgres: the passwords of the owner role and of the read role once one is used, sealed.
+  secrets BLOB,
+  -- Counts each change of the passwords; done is the one that Postgres has.
+  version INTEGER NOT NULL DEFAULT 1,
+  done INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (app_id, project_id),
+  UNIQUE (app_id, name),
+  UNIQUE (app_id, redis)
+);
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

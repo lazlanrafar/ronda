@@ -749,14 +749,13 @@ async fn a_database_that_temuku_runs_keeps_its_password_to_itself() {
     let (_, run) = deployed(&hub, &mut ws, &web, "v1").await;
     assert_eq!(run["env"], json!({ "DB": format!("postgres://postgres:{password}@infra-postgres:5432/postgres"), "PW": password, "CACHE": format!("redis://default:{redis}@infra-cache:6379") }));
 
-    // Another project of the server gets the same values once infra is shared.
+    // Another project of the server never gets the superuser: it gets a database of its own when it is applied.
     assert_eq!(share(&hub, &infra, true).await.status(), 200);
     let p = named_project(&hub, &server, "p").await;
     let shop = app_in(&hub, &p, "shop").await;
     hub.json("PATCH", &format!("/api/deploy/apps/{shop}"), json!({ "tag": "v1" })).await;
     set_env(&hub, &shop, json!({ "DB": "${infra.postgres.DATABASE_URL}" })).await;
-    let (_, run) = deployed(&hub, &mut ws, &shop, "v1").await;
-    assert_eq!(env_of(&json!({ "action": run }), "DB"), format!("postgres://postgres:{password}@infra-postgres:5432/postgres"));
+    assert_eq!(super::code(hub.call("POST", &format!("/api/deploy/apps/{shop}/deploys"), json!({ "tag": "v1" })).await).await, "database_not_ready");
     let linked = &read_project(&hub, &p).await["linked"][0];
     assert_eq!((&linked["name"], &linked["icon"]), (&json!("postgres"), &json!("postgres")));
 
@@ -773,7 +772,7 @@ async fn a_database_that_temuku_runs_keeps_its_password_to_itself() {
     let res = read(hub.call("POST", &format!("{path}/password"), Value::Null).await).await;
     let mut users: Vec<&str> = res["users"].as_array().unwrap().iter().map(|u| u.as_str().unwrap()).collect();
     users.sort();
-    assert_eq!(users, ["infra/web", "p/shop"]);
+    assert_eq!(users, ["infra/web"], "p/shop has a role of its own");
     assert!(!res.to_string().contains(&password));
     let run = hear(&mut ws);
     let new = env_of(&run, "POSTGRES_PASSWORD");
@@ -824,4 +823,172 @@ async fn an_old_deployer_runs_no_database() {
     }
     assert_eq!(super::code(hub.call("POST", &format!("/api/projects/{p}/apps"), json!({ "name": "postgres", "managed": "postgres" })).await).await, "deployer_outdated");
     assert_eq!(count(&hub, "SELECT count(*) FROM services"), 0, "nothing was made");
+}
+
+/// Answers the next question of the hub for psql in a database, and returns it.
+async fn psql(ws: &mut Option<Agent>, error: Option<&str>) -> Value {
+    let asked = hear_aside(ws).await;
+    assert_eq!(asked["type"], "tenant", "{asked}");
+    say(ws.as_mut().unwrap(), json!({ "type": "tenant", "ask": asked["ask"], "error": error }));
+    asked
+}
+
+/// An apply that makes a database first, and the run of the app that follows.
+async fn applied(hub: &Hub, ws: &mut Option<Agent>, project: &str, error: Option<&str>) -> (Response<Body>, Value) {
+    let path = format!("/api/projects/{project}/apply");
+    tokio::join!(hub.call("POST", &path, json!({})), psql(ws, error))
+}
+
+/// Lets the next run succeed and returns its env.
+async fn ran(hub: &Hub, ws: &mut Option<Agent>, app: &str) -> Value {
+    let run = hear_aside(ws).await;
+    say(ws.as_mut().unwrap(), done(&run["job"].to_string(), true));
+    until(hub, app, "/latest/status", "succeeded").await;
+    run["action"]["env"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_project_gets_its_own_database_and_redis_number() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = super::deploy::server(&hub).await;
+    let infra = named_project(&hub, &server, "infra").await;
+    let db = hub.json("POST", &format!("/api/projects/{infra}/apps"), json!({ "name": "db", "managed": "postgres" })).await["id"].as_str().unwrap().to_owned();
+    let cache = hub.json("POST", &format!("/api/projects/{infra}/apps"), json!({ "name": "cache", "managed": "redis" })).await["id"].as_str().unwrap().to_owned();
+    assert_eq!(share(&hub, &infra, true).await.status(), 200);
+    let mut raw = connect(addr, &token);
+    let superuser = deployed(&hub, &mut raw, &db, "18-alpine").await.1["env"]["POSTGRES_PASSWORD"].as_str().unwrap().to_owned();
+    let redis = deployed(&hub, &mut raw, &cache, "8-alpine").await.1["env"]["REDISCLI_AUTH"].as_str().unwrap().to_owned();
+    let mut ws = Some(raw);
+    let user = |name: &str, app: &str, env: Value| {
+        let hub = &hub;
+        let server = server.clone();
+        let (name, app) = (name.to_owned(), app.to_owned());
+        async move {
+            let p = named_project(hub, &server, &name).await;
+            let body = json!({ "name": app, "image": "ghcr.io/acme/shop", "tag": "v1" });
+            let web = hub.json("POST", &format!("/api/projects/{p}/apps"), body).await["id"].as_str().unwrap().to_owned();
+            set_env(hub, &web, env).await;
+            (p, web)
+        }
+    };
+    let both = json!({ "DB": "${infra.db.DATABASE_URL}", "PW": "${infra.db.PASSWORD}", "RAW": "${infra.db.POSTGRES_PASSWORD}", "CACHE": "${infra.cache.REDIS_URL}" });
+
+    // The first apply makes a database and a role named after the project, then deploys with them.
+    let (shop, web) = user("shop", "web", both.clone()).await;
+    let (res, asked) = applied(&hub, &mut ws, &shop, None).await;
+    assert_eq!(res.status(), 202);
+    let password = asked["tenant"]["password"].as_str().unwrap().to_owned();
+    assert_eq!((&asked["app"], &asked["tenant"]["name"], asked["tenant"].get("read_password")), (&json!("infra-db"), &json!("shop"), None));
+    assert!(password.len() == 48 && password != superuser);
+    let env = ran(&hub, &mut ws, &web).await;
+    let url = format!("postgres://shop:{password}@infra-db:5432/shop");
+    assert_eq!(env, json!({ "DB": url, "PW": password, "RAW": password, "CACHE": format!("redis://default:{redis}@infra-cache:6379/1") }));
+
+    // Again: nothing to make, so the next run comes at once.
+    set_env(&hub, &web, json!({ "X": "1" })).await;
+    let res = hub.call("POST", &format!("/api/projects/{shop}/apply"), json!({})).await;
+    assert_eq!(res.status(), 202);
+    assert_eq!(ran(&hub, &mut ws, &web).await["DB"], url.as_str());
+
+    // A second project gets another database and the next Redis number.
+    let (blog, blog_web) = user("blog", "web", both.clone()).await;
+    let (_, asked) = applied(&hub, &mut ws, &blog, None).await;
+    assert_eq!(asked["tenant"]["name"], "blog");
+    let blog_password = asked["tenant"]["password"].as_str().unwrap().to_owned();
+    assert_ne!(blog_password, password);
+    assert!(ran(&hub, &mut ws, &blog_web).await["CACHE"].as_str().unwrap().ends_with("/2"));
+
+    // A renamed project keeps its database and role.
+    assert_eq!(hub.call("PATCH", &format!("/api/projects/{shop}"), json!({ "name": "store" })).await.status(), 200);
+    assert!(waits(&app(&hub, &web).await).is_empty());
+    let list = hub.json("GET", &format!("/api/deploy/apps/{db}/tenants"), Value::Null).await;
+    let shown: Vec<String> = list.as_array().unwrap().iter().map(|t| format!("{} {} {}", t["name"], t["project"], t["ready"]).replace('"', "")).collect();
+    assert_eq!(shown, ["blog blog true", "shop store true"]);
+    let tenant = list[1]["id"].as_str().unwrap().to_owned();
+    assert_eq!(hub.json("GET", &format!("/api/deploy/apps/{cache}/tenants"), Value::Null).await[0]["redis"], 1);
+
+    // The read role comes with the first reference to it, with SELECT only.
+    set_env(&hub, &web, json!({ "RO": "${infra.db.DATABASE_READ_URL}" })).await;
+    assert_eq!(super::code(hub.call("POST", &format!("/api/deploy/apps/{web}/deploys"), json!({ "tag": "v1" })).await).await, "database_not_ready");
+    let (_, asked) = applied(&hub, &mut ws, &shop, None).await;
+    assert_eq!(asked["tenant"]["password"], password.as_str(), "the role keeps its password");
+    let ro = asked["tenant"]["read_password"].as_str().unwrap().to_owned();
+    assert_eq!(ran(&hub, &mut ws, &web).await["RO"], format!("postgres://shop_read:{ro}@infra-db:5432/shop"));
+
+    // New passwords for the roles of one project: Postgres takes them, and only that project's apps wait.
+    let path = format!("/api/deploy/apps/{db}/tenants/{tenant}/password");
+    let (res, asked) = tokio::join!(hub.call("POST", &path, Value::Null), psql(&mut ws, None));
+    let res = read(res).await;
+    assert_eq!(res["users"], json!(["store/web"]));
+    let new = asked["tenant"]["password"].as_str().unwrap().to_owned();
+    assert!(new != password && asked["tenant"]["read_password"].as_str().is_some_and(|r| r != ro));
+    assert_eq!(waits(&app(&hub, &web).await), ["env:DB changed", "env:PW changed", "env:RAW changed", "env:RO changed"]);
+    assert!(waits(&app(&hub, &blog_web).await).is_empty());
+
+    // Psql that fails stops the apply before any app deploys.
+    let (broken, broken_web) = user("broken", "web", json!({ "DB": "${infra.db.DATABASE_URL}" })).await;
+    // A reference to a database that is made at the next apply is no broken one, also in a proposal.
+    let mcp = super::mcp::connection(&hub, "agent", &["read", "propose"], json!([server])).await.1;
+    let change = json!({ "app": broken_web, "reason": "x", "change": { "type": "app", "env": { "set": { "RO": "${infra.db.DATABASE_READ_URL}" } } } });
+    let proposal = super::mcp::tool(&hub, &mcp, "propose_change", change).await["proposal"].as_str().unwrap().to_owned();
+    assert_eq!(hub.call("POST", &format!("/api/proposals/{proposal}/approve"), json!({})).await.status(), 200);
+    let (res, _) = applied(&hub, &mut ws, &broken, Some("infra-db does not run. Start it, then try again.")).await;
+    assert_eq!(res.status(), 409);
+    let body = read(res).await;
+    assert_eq!((body["error"]["code"].as_str(), body["error"]["message"].as_str()), (Some("database_refused"), Some("infra/db: infra-db does not run. Start it, then try again.")));
+    assert!(app(&hub, &broken_web).await["latest"].is_null(), "nothing was deployed");
+
+    // No answer, view or tool shows a password of a database, and no other project gets the superuser.
+    let mut answers = read_project(&hub, &shop).await.to_string() + &app(&hub, &web).await.to_string() + &list.to_string();
+    answers += &super::mcp::tool(&hub, &mcp, "get_project", json!({ "project": shop })).await.to_string();
+    answers += &super::mcp::tool(&hub, &mcp, "get_app", json!({ "app": web })).await.to_string();
+    for secret in [&superuser, &password, &new, &ro, &blog_password] {
+        assert!(!answers.contains(secret.as_str()), "{answers}");
+    }
+
+    // Redis gives out the numbers 1 to 15.
+    for n in 3..=15 {
+        hub.app.conn().execute("INSERT INTO tenants (app_id, redis, done) VALUES (?, ?, 1)", rusqlite::params![cache.parse::<i64>().unwrap(), n]).unwrap();
+    }
+    let (full, _) = user("full", "web", json!({ "CACHE": "${infra.cache.REDIS_URL}" })).await;
+    assert_eq!(super::code(hub.call("POST", &format!("/api/projects/{full}/apply"), json!({})).await).await, "redis_full");
+
+    // A deleted project leaves its database, which only goes with its name typed again.
+    let blog_path = format!("/api/deploy/apps/{blog_web}");
+    let (res, ()) = tokio::join!(hub.call("DELETE", &blog_path, json!({ "name": "web" })), async {
+        let run = hear_aside(&mut ws).await;
+        say(ws.as_mut().unwrap(), done(&run["job"].to_string(), true));
+    });
+    assert_eq!(res.status(), 204);
+    let blog_tenant = list[0]["id"].as_str().unwrap().to_owned();
+    let gone = format!("/api/deploy/apps/{db}/tenants");
+    assert_eq!(super::code(hub.call("DELETE", &format!("{gone}/{tenant}"), json!({ "name": "shop" })).await).await, "in_use");
+    assert_eq!(hub.call("DELETE", &format!("/api/projects/{blog}"), json!({ "name": "blog" })).await.status(), 204);
+    let left = hub.json("GET", &gone, Value::Null).await;
+    assert_eq!((&left[0]["name"], &left[0]["project"]), (&json!("blog"), &Value::Null));
+    assert_eq!(count(&hub, "SELECT count(*) FROM tenants WHERE redis = 2"), 0, "its Redis number is free again");
+    assert_eq!(super::code(hub.call("DELETE", &format!("{gone}/{blog_tenant}"), json!({ "name": "shop" })).await).await, "wrong_name");
+    let drop_path = format!("{gone}/{blog_tenant}");
+    let (res, asked) = tokio::join!(hub.call("DELETE", &drop_path, json!({ "name": "blog" })), psql(&mut ws, None));
+    assert_eq!(res.status(), 204);
+    assert_eq!(asked["tenant"], json!({ "name": "blog", "drop": true }));
+    assert_eq!(hub.json("GET", &gone, Value::Null).await.as_array().unwrap().len(), 2, "shop and broken stay");
+
+    // A new project with the old name of a renamed one gets another name.
+    // Its app gets another name too: the slug shop-web stays with the renamed project.
+    let (again, again_web) = user("shop", "api", json!({ "DB": "${infra.db.DATABASE_URL}" })).await;
+    let (_, asked) = applied(&hub, &mut ws, &again, None).await;
+    assert_eq!(asked["tenant"]["name"], format!("shop-{again}"));
+    ran(&hub, &mut ws, &again_web).await;
+
+    // An older deployer cannot make one.
+    drop(ws);
+    let mut old = super::deploy::hello(json!([]), json!([]));
+    old["version"] = json!("0.5.0");
+    let _old = super::deploy::dial_deployer(addr, &token, old);
+    while hub.json("GET", &format!("/api/servers/{server}/deploy"), Value::Null).await["deployer"]["version"] != "0.5.0" {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(super::code(hub.call("POST", &format!("/api/projects/{broken}/apply"), json!({})).await).await, "deployer_outdated");
 }

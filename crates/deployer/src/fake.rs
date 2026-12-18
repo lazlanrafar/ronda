@@ -34,6 +34,8 @@ pub struct Fake {
     pub containers: Arc<Mutex<Vec<Value>>>,
     /// As Docker lists them. Removed by reference.
     pub images: Arc<Mutex<Vec<Value>>>,
+    /// What each exec was made with, and its stdin.
+    pub execs: Arc<Mutex<Vec<(Value, String)>>>,
 }
 
 pub fn container(job: i64, name: &str, state: &str, status: &str) -> Value {
@@ -52,21 +54,35 @@ impl Fake {
         SOCKET.set(root.join("sock"));
         let containers = Arc::new(Mutex::new(containers));
         let images = Arc::new(Mutex::new(vec![]));
-        let (all, stored) = (containers.clone(), images.clone());
+        let execs = Arc::new(Mutex::new(vec![]));
+        let (all, stored, made) = (containers.clone(), images.clone(), execs.clone());
         thread::spawn(move || {
             for mut s in listener.incoming().flatten() {
                 let mut from = BufReader::new(s.try_clone().unwrap());
-                let (mut first, mut length) = (String::new(), 0);
+                let (mut first, mut length, mut upgrade) = (String::new(), 0, false);
                 from.read_line(&mut first).unwrap();
                 for line in from.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty()) {
                     if let Some(n) = line.strip_prefix("Content-Length: ") {
                         length = n.parse().unwrap();
                     }
+                    upgrade |= line == "Upgrade: tcp";
                 }
                 let mut body = vec![0; length];
                 from.read_exact(&mut body).unwrap();
                 let asked = first.trim_end().trim_end_matches(" HTTP/1.0").replacen("/v1.44", "", 1);
-                let (code, answer) = match fails(&asked) {
+                let refused = fails(&asked);
+                if asked.starts_with("POST /containers/") && asked.ends_with("/exec") && refused.is_none() {
+                    made.lock().unwrap().push((serde_json::from_slice(&body).unwrap(), String::new()));
+                }
+                // Like Docker: what comes after the answer is the stdin of the command, until our side closes.
+                if upgrade {
+                    let _ = write!(s, "HTTP/1.0 101 UPGRADED\r\n\r\n");
+                    let mut input = String::new();
+                    from.read_to_string(&mut input).unwrap();
+                    made.lock().unwrap().last_mut().unwrap().1 = input;
+                    continue;
+                }
+                let (code, answer) = match refused {
                     Some(why) => (500, json!({ "message": why })),
                     None => answer(&mut all.lock().unwrap(), &mut stored.lock().unwrap(), &asked, &body),
                 };
@@ -86,7 +102,7 @@ impl Fake {
         let path = |p: &str| root.join(p).display().to_string();
         // Nothing listens on port 1, so every route counts as gone.
         let cfg = config(&[("TEMUKU_STATE", &path("state")), ("TEMUKU_ROUTES", &path("proxy/dynamic")), ("TEMUKU_PROXY", "http://127.0.0.1:1")]).unwrap();
-        Self { deployer: Arc::new(Deployer::new(cfg, Outbox::new().unwrap())), root, containers, images }
+        Self { deployer: Arc::new(Deployer::new(cfg, Outbox::new().unwrap())), root, containers, images, execs }
     }
 
     /// Name and state of the container of a job.
