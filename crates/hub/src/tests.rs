@@ -1151,6 +1151,8 @@ const ADMINS: &[(&str, &str)] = &[
     ("POST", "/api/servers/{id}/deployer"),
     ("DELETE", "/api/servers/{id}/deployer"),
     ("GET", "/api/servers/{id}/deploy/activity"),
+    ("GET", "/api/servers/{id}/deploy/docker"),
+    ("POST", "/api/servers/{id}/deploy/cleanup"),
     ("POST", "/api/projects"),
     ("PATCH", "/api/projects/{project}"),
     ("DELETE", "/api/projects/{project}"),

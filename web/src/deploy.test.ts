@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { allowed, changes, DEFAULTS, fromDraft, merge, steps, toDraft, tooBig, withEvent, workflow, rebase } from './deploy'
+import { allowed, changes, DEFAULTS, fromDraft, loginCommand, merge, setting, steps, toDraft, tooBig, widened, withEvent, workflow, rebase } from './deploy'
 import { formatEnv, parseEnv, parseJson } from './dotenv'
 import type { Deploy, DeployApp } from './types'
 
@@ -113,4 +113,18 @@ test('the size limit counts bytes', () => {
 
 test('news from outside never overwrites what is typed', () => {
   expect(rebase({ a: 'typed', b: [1], c: 1 }, { a: 'x', b: [1], c: 1 }, { a: 'y', b: [2], c: 1 })).toEqual({ a: 'typed', b: [2], c: 1 })
+})
+
+test('server commands: only plain values end up in a shell', () => {
+  expect(setting('TEMUKU_IMAGES', 'ghcr.io/acme/*,r.test/a')).toBe(
+    `sudo sh -c "sed -i '/^TEMUKU_IMAGES=/d' /etc/temuku/deployer.env && echo 'TEMUKU_IMAGES=ghcr.io/acme/*,r.test/a' >> /etc/temuku/deployer.env" && sudo systemctl restart temuku-deployer`,
+  )
+  for (const bad of ["a'; rm -rf /", 'a"b', 'a$(id)', 'a b', 'a\nb', 'a`id`']) expect(setting('TEMUKU_IMAGES', bad)).toBeNull()
+  expect(loginCommand('ghcr.io')).toBe('sudo docker login ghcr.io')
+  expect(loginCommand('localhost:5000')).toBe('sudo docker login localhost:5000')
+  expect(loginCommand('ghcr.io; id')).toBeNull()
+  // What the apps need is added, once; an entry a hostile deployer sent is dropped.
+  const apps = [{ image: 'ghcr.io/acme/shop' }, { image: 'ghcr.io/other/blog' }, { image: 'ghcr.io/other/blog' }]
+  expect(widened(['ghcr.io/acme/*', "x'; id"], apps)).toBe('ghcr.io/acme/*,ghcr.io/other/blog')
+  expect(widened(['ghcr.io/acme/*'], apps.slice(0, 1))).toBe('ghcr.io/acme/*')
 })

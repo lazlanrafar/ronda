@@ -1233,3 +1233,58 @@ async fn scheduled_jobs_report_their_runs_and_alert_until_one_works() {
     until(&hub, &id, "/current/id", job.clone()).await;
     assert_eq!(open(&hub), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn docker_answers_hold_no_login_and_wait_for_a_new_deployer() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = server(&hub).await;
+    app_on(&hub, &server, "shop").await;
+    let (look, clean) = (format!("/api/servers/{server}/deploy/docker"), format!("/api/servers/{server}/deploy/cleanup"));
+    assert_eq!(code(hub.call("GET", &look, Value::Null).await).await, "deployer_offline");
+    let overview = format!("/api/servers/{server}/deploy");
+    let connected = async |version: &str| {
+        while hub.json("GET", &overview, Value::Null).await["deployer"]["version"] != version {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    let mut old = hello(json!([]), json!([]));
+    old["version"] = json!("0.5.0");
+    let ws = dial_deployer(addr, &token, old);
+    connected("0.5.0").await;
+    for (method, path) in [("GET", &look), ("POST", &clean)] {
+        assert_eq!(code(hub.call(method, path, Value::Null).await).await, "deployer_outdated", "{path}");
+    }
+    drop(ws);
+
+    let mut ws = Some(connect(addr, &token));
+    connected("0.6.0").await;
+    let answer = |ask: &Value| {
+        json!({ "type": "docker", "ask": ask, "unused": { "images": 2, "containers": 1, "bytes": 4000 }, "entrypoints": ["web", "a`b"],
+                "cert_resolver": "letsencrypt", "wildcard_resolver": "{{x}}", "weekly_cleanup": true,
+                "logins": [{ "registry": "ghcr.io", "login": "present", "password": SECRET }, { "registry": "evil.test", "login": "missing" }] })
+    };
+    let (res, asked) = tokio::join!(hub.call("GET", &look, Value::Null), async {
+        let asked = hear_aside(&mut ws).await;
+        say(ws.as_mut().unwrap(), answer(&asked["ask"]));
+        asked
+    });
+    assert_eq!(asked, json!({ "type": "docker", "ask": 1, "registries": ["ghcr.io"], "clean": false }));
+    assert_eq!(res.status(), 200);
+    let shown = read(res).await;
+    assert!(!shown.to_string().contains(SECRET), "{shown}");
+    assert_eq!(shown["logins"], json!([{ "registry": "ghcr.io", "login": "present" }]), "only what was asked");
+    assert_eq!((&shown["entrypoints"], &shown["cert_resolver"], &shown["wildcard_resolver"]), (&json!(["web"]), &json!("letsencrypt"), &json!("")));
+    assert_eq!(shown["unused"], json!({ "images": 2, "containers": 1, "bytes": 4000 }));
+
+    let (res, asked) = tokio::join!(hub.call("POST", &clean, Value::Null), async {
+        let asked = hear_aside(&mut ws).await;
+        // An answer to nobody is dropped, and the connection stays.
+        say(ws.as_mut().unwrap(), answer(&json!(99)));
+        say(ws.as_mut().unwrap(), answer(&asked["ask"]));
+        asked
+    });
+    assert_eq!((res.status(), &asked["clean"], &asked["ask"]), (StatusCode::OK, &json!(true), &json!(2)));
+    let activity = hub.json("GET", &format!("/api/servers/{server}/deploy/activity"), Value::Null).await;
+    assert_eq!(activity[0]["what"], "Docker cleanup asked");
+}

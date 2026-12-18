@@ -191,6 +191,21 @@ pub fn image(image: &str, digest: &str) -> Result<Image> {
     get(&format!("/images/{image}@{digest}/json"))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Stored {
+    pub id: String,
+    #[serde(default)]
+    pub repo_digests: Option<Vec<String>>,
+    #[serde(default)]
+    pub size: u64,
+}
+
+/// Every image on the server, to look at only.
+pub fn images() -> Result<Vec<Stored>> {
+    get("/images/json")
+}
+
 pub fn remove_image(image: &str, digest: &str) -> Result<()> {
     send("DELETE", &format!("/images/{image}@{digest}"), None, Duration::from_secs(120)).map(drop)
 }
@@ -391,6 +406,8 @@ pub struct Listed {
     pub labels: Option<HashMap<String, String>>,
     pub state: String,
     pub status: String,
+    #[serde(rename = "ImageID", default)]
+    pub image_id: String,
 }
 
 impl Listed {

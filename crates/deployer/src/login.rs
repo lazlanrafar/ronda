@@ -2,7 +2,12 @@
 use data_encoding::{BASE64, BASE64URL};
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::HashMap, fs, io::ErrorKind};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, ErrorKind},
+};
+use temuku_proto::deploy::{Login, LoginState};
 
 const FILE: &str = "/root/.docker/config.json";
 
@@ -12,6 +17,22 @@ pub fn header(image: &str) -> Result<String, String> {
         Ok(file) => from(&file, image.split('/').next().unwrap_or_default()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(format!("{FILE} cannot be read ({e}).")),
+    }
+}
+
+/// For the hub: only whether the server has a login for each registry. The file is read once.
+pub fn states(registries: &[String]) -> Vec<Login> {
+    let file = fs::read(FILE);
+    registries.iter().map(|r| Login { registry: r.clone(), login: state(&file, r) }).collect()
+}
+
+fn state(file: &io::Result<Vec<u8>>, registry: &str) -> LoginState {
+    match file.as_ref().map(|f| from(f, registry)) {
+        Ok(Ok(found)) if found.is_empty() => LoginState::Missing,
+        Ok(Ok(_)) => LoginState::Present,
+        Ok(Err(e)) if e.contains("credential helper") => LoginState::Helper,
+        Err(e) if e.kind() == ErrorKind::NotFound => LoginState::Missing,
+        _ => LoginState::Invalid,
     }
 }
 
@@ -60,5 +81,17 @@ mod tests {
             let e = from(bad, registry).unwrap_err();
             assert!(!e.contains("!!") && !e.contains("s3cret"), "{e}");
         }
+    }
+
+    #[test]
+    fn the_hub_hears_only_whether_a_login_is_there() {
+        let file = Ok(br#"{"auths":{"ghcr.io":{"auth":"YWNtZTpzM2M6cmV0"},"bad.test":{"auth":"!!"},"helper.test":{}},"credsStore":"pass"}"#.to_vec());
+        let of = |r: &str| state(&file, r);
+        assert_eq!([of("ghcr.io"), of("r.test"), of("helper.test"), of("bad.test")], [LoginState::Present, LoginState::Missing, LoginState::Helper, LoginState::Invalid]);
+        assert_eq!(state(&Err(ErrorKind::NotFound.into()), "ghcr.io"), LoginState::Missing);
+        assert_eq!(state(&Err(ErrorKind::PermissionDenied.into()), "ghcr.io"), LoginState::Invalid);
+        // What goes to the hub: the type has no place for a user name or a secret.
+        let sent = serde_json::to_string(&Login { registry: "ghcr.io".into(), login: of("ghcr.io") }).unwrap();
+        assert_eq!(sent, r#"{"registry":"ghcr.io","login":"present"}"#);
     }
 }

@@ -21,7 +21,7 @@ use futures_util::stream::{self, Stream};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use std::{collections::HashMap, convert::Infallible, time::Duration};
-use temuku_proto::deploy::{FromDeployer, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
+use temuku_proto::deploy::{Docker, FromDeployer, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
 use tokio::{
     sync::{
         mpsc::{self, error::TrySendError},
@@ -43,6 +43,11 @@ const MAX_STREAMS: usize = 4;
 pub const TAIL: u32 = 500;
 /// Of one log message. With the 16 messages that may wait for a browser this bounds the memory of a stream.
 const MAX_LOG: usize = 64 * 1024;
+/// Questions about Docker that wait for their answer. The deployer answers four at once.
+const MAX_ASKS: usize = 4;
+const LOOK: Duration = Duration::from_secs(15);
+/// An image can take a while to remove. Beyond this the browser hears that the cleanup goes on.
+const CLEANUP: Duration = Duration::from_secs(60);
 
 /// Dropping it ends the connection. `replaced` says that another one took its place.
 pub struct Link {
@@ -55,6 +60,7 @@ enum Tell {
     Wake,
     Logs { app: String, to: mpsc::Sender<Lines> },
     Cron { app: String, name: String },
+    Docker { registries: Vec<String>, clean: bool, to: oneshot::Sender<Docker> },
 }
 
 pub enum Lines {
@@ -219,6 +225,7 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
     let (mut log_bytes, mut log_messages, mut changes) = (0, 0, 0);
     let mut streams: HashMap<u32, Tail> = HashMap::new();
     let mut next_stream = 0;
+    let (mut asks, mut next_ask) = (HashMap::<u32, oneshot::Sender<Docker>>::new(), 0u32);
     // The first look also repeats what runs: the deployer may have missed it.
     let (mut look, mut again) = (true, true);
     loop {
@@ -231,6 +238,7 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
                 }
             }
         }
+        asks.retain(|_, to| !to.is_closed());
         let gone: Vec<u32> = streams.iter().filter(|(_, t)| t.to.is_closed()).map(|(id, _)| *id).collect();
         for stream in gone {
             streams.remove(&stream);
@@ -268,6 +276,15 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
                     }
                     Some(Tell::Cron { app, name }) => {
                         if !say(ws, &ToDeployer::RunCron { app, name }).await {
+                            return;
+                        }
+                    }
+                    // Dropping `to` tells the browser that the deployer is busy.
+                    Some(Tell::Docker { .. }) if asks.len() >= MAX_ASKS => {}
+                    Some(Tell::Docker { registries, clean, to }) => {
+                        next_ask = next_ask.wrapping_add(1);
+                        asks.insert(next_ask, to);
+                        if !say(ws, &ToDeployer::Docker { ask: next_ask, registries, clean }).await {
                             return;
                         }
                     }
@@ -321,6 +338,12 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
                 app.blocking(move |app| deploy::done(app, server, result)).await
             }
             FromDeployer::Cron(run) => app.blocking(move |app| cron::record(app, server, run)).await,
+            FromDeployer::Docker(answer) => {
+                if let Some(to) = asks.remove(&answer.ask) {
+                    let _ = to.send(answer);
+                }
+                continue;
+            }
             FromDeployer::Apps { mut apps } => {
                 apps.truncate(2 * deploy::MAX_APPS);
                 app.blocking(move |app| deploy::states(app, server, &apps, false)).await
@@ -399,6 +422,19 @@ impl Drop for Window {
 pub fn run_cron(app: &App, server: i64, slug: String, name: String) -> Result<(), ApiError> {
     let tell = lock(&app.deployers).get(&server).map(|link| link.tell.clone()).ok_or_else(offline)?;
     tell.try_send(Tell::Cron { app: slug, name }).map_err(|_| offline())
+}
+
+/// Asks the deployer what it keeps, its logins and settings, after a cleanup when `clean`, and waits for the answer.
+pub async fn docker(app: &App, server: i64, registries: Vec<String>, clean: bool) -> Result<Docker, ApiError> {
+    let tell = lock(&app.deployers).get(&server).map(|link| link.tell.clone()).ok_or_else(offline)?;
+    let (to, answer) = oneshot::channel();
+    tell.try_send(Tell::Docker { registries, clean, to }).map_err(|_| offline())?;
+    match timeout(if clean { CLEANUP } else { LOOK }, answer).await {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(_)) => Err(ApiError::conflict("deployer_busy", "The deployer is busy with other questions, or it lost its connection. Try again in a moment.")),
+        Err(_) if clean => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deployer_slow", "The cleanup goes on on the server. Look again in a few minutes.")),
+        Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deployer_slow", "The deployer did not answer in time. Try again.")),
+    }
 }
 
 pub fn open_logs(app: &App, user: User, id: &str) -> Result<Window, ApiError> {

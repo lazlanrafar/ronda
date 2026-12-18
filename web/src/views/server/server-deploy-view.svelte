@@ -9,6 +9,7 @@
   import Modal from '../../components/molecules/modal.svelte'
   import ProjectNew from '../../components/organisms/project/project-new.svelte'
   import ProjectCards from '../../components/organisms/project/project-cards.svelte'
+  import ServerDocker from '../../components/organisms/server/server-docker.svelte'
   import StatusMark from '../../components/atoms/status-mark.svelte'
   import { ago } from '../../format'
   import { isAdmin, loadProjects, store } from '../../store.svelte'
@@ -108,9 +109,9 @@
   </section>
 
   {#if isAdmin()}
+    <ServerDocker {path} {deployer} apps={view.apps} />
     <Card icon="deploy" title="Deployer" note={deployer.version ? `Version ${deployer.version}.` : ''}>
-      <p>Images it may run: <span class="break-words">{deployer.images.join(', ') || 'unknown until it connects, or none'}</span></p>
-      <div class="mt-5 flex flex-wrap gap-3 border-t pt-5">
+      <div class="flex flex-wrap gap-3">
         <Button onclick={() => (dialog = 'install')}>New install command</Button>
         <Button variant="danger" disabled={view.apps.length > 0} onclick={() => (dialog = 'remove')}>Remove deployer</Button>
       </div>

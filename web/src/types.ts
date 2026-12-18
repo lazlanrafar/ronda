@@ -88,6 +88,12 @@ export type DeployOverview = {
   deployer: { connected: boolean; version: string | null; outdated: boolean; last_seen: number | null; images: string[] } | null // images: only for admins
   apps: DeployApp[]
 }
+/** What the deployer keeps and the settings and logins of its server. Of a login only whether it is there. */
+export type DeployerDocker = {
+  logins: { registry: string; login: 'present' | 'missing' | 'helper' | 'invalid' }[]
+  unused: { images: number; containers: number; bytes: number } | null // null: Docker could not be asked
+  entrypoints: string[]; cert_resolver: string; wildcard_resolver: string; weekly_cleanup: boolean
+}
 export type DeployApp = {
   id: string; server_id: string; name: string; image: string; domains: string[]
   status: 'new' | 'running' | 'failing' | 'stopped' | 'unknown'

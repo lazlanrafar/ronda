@@ -17,7 +17,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, time::Duration};
-use temuku_proto::deploy::DEPLOY_PROTOCOL;
+use temuku_proto::deploy::{Docker, Login, Unused, DEPLOY_PROTOCOL};
 use tokio::time::Instant;
 
 const CI_A_MINUTE: i64 = 10;
@@ -147,6 +147,73 @@ pub async fn activity(State(app): State<Shared>, Path(id): Path<String>, Query(p
         Ok(Json(deploy::activity(&conn, id, page.before())?))
     })
     .await
+}
+
+// ---- Docker on the server
+
+/// Only whether a registry has a login: the hub never holds a registry secret, and cannot change the logins or the images.
+#[derive(Serialize)]
+pub struct DockerView {
+    logins: Vec<Login>,
+    unused: Option<Unused>,
+    entrypoints: Vec<String>,
+    cert_resolver: String,
+    wildcard_resolver: String,
+    weekly_cleanup: bool,
+}
+
+impl DockerView {
+    /// What the deployer said, kept to the registries that were asked and to plain names.
+    fn checked(d: Docker, asked: &[String]) -> Self {
+        let word = |w: &str| w.len() <= 100 && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        let mut logins: Vec<Login> = d.logins.into_iter().filter(|l| asked.contains(&l.registry)).collect();
+        logins.sort_by(|a, b| a.registry.cmp(&b.registry));
+        logins.dedup_by(|a, b| a.registry == b.registry);
+        let name = |w: String| if word(&w) { w } else { String::new() };
+        Self {
+            logins,
+            unused: d.unused,
+            entrypoints: d.entrypoints.into_iter().filter(|e| word(e)).take(2).collect(),
+            cert_resolver: name(d.cert_resolver),
+            wildcard_resolver: name(d.wildcard_resolver),
+            weekly_cleanup: d.weekly_cleanup,
+        }
+    }
+}
+
+pub async fn docker(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<DockerView>, ApiError> {
+    look(app, user, &id, false).await
+}
+
+pub async fn cleanup(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<DockerView>, ApiError> {
+    look(app, user, &id, true).await
+}
+
+async fn look(app: Shared, user: User, id: &str, clean: bool) -> Result<Json<DockerView>, ApiError> {
+    let id = parse_id(id)?;
+    let registries = app
+        .blocking(move |app| {
+            let conn = app.conn();
+            monitor::server(&conn, id)?;
+            deploy::need_deployer(&conn, id)?;
+            if deploy::outdated(&conn, id)? {
+                return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for the Docker cleanup and the view of its logins. Update it with its install command."));
+            }
+            if !deployer::connected(app, id) {
+                return Err(deployer::offline());
+            }
+            if clean {
+                deploy::note(&conn, id, None, &actor(&conn, user)?, "Docker cleanup asked", app.now())?;
+            }
+            let images = conn.prepare_cached("SELECT DISTINCT image FROM deploy_apps WHERE server_id = ?")?.query_map([id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            let mut registries: Vec<String> = images.iter().filter_map(|i| i.split_once('/')).map(|(r, _)| r.to_string()).collect();
+            registries.sort();
+            registries.dedup();
+            Ok(registries)
+        })
+        .await?;
+    let answer = deployer::docker(&app, id, registries.clone(), clean).await?;
+    Ok(Json(DockerView::checked(answer, &registries)))
 }
 
 // ---- apps

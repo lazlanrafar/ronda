@@ -16,7 +16,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::Read,
     path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{atomic::AtomicUsize, Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, sleep},
     time::{Duration, Instant},
 };
@@ -30,7 +30,8 @@ const LAST_REQUESTS: Duration = Duration::from_millis(300);
 const LATE: Duration = Duration::from_secs(10);
 const MAX_PULLS: usize = 2;
 const MAX_JOBS: usize = 32;
-const KEEP_IMAGES: usize = 5;
+/// Of each app: the current version and four to roll back to.
+pub const KEEP_IMAGES: usize = 5;
 const MIN_FREE: u64 = 1 << 30;
 /// An image can be many times larger than its download, so a pull ends when less than this is left.
 const LAST_FREE: u64 = 512 << 20;
@@ -47,6 +48,9 @@ pub struct Deployer {
     /// One switch at a time, so that two apps cannot take the same domain at the same moment.
     switch: Mutex<()>,
     pub cron: Cron,
+    /// One cleanup at a time, and few questions about Docker.
+    pub cleaning: Mutex<()>,
+    pub asks: AtomicUsize,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -76,7 +80,7 @@ fn text(e: docker::Error) -> String {
 
 impl Deployer {
     pub fn new(cfg: Config, hub: Outbox) -> Self {
-        Self { cfg, hub, running: Mutex::default(), pulls: Default::default(), switch: Mutex::default(), cron: Cron::default() }
+        Self { cfg, hub, running: Mutex::default(), pulls: Default::default(), switch: Mutex::default(), cron: Cron::default(), cleaning: Mutex::default(), asks: AtomicUsize::new(0) }
     }
 
     /// Finishes or undoes what a crash or a reboot left, while the connection to the hub is already up.
@@ -453,7 +457,7 @@ impl Deployer {
     }
 
     /// Stops the version that was replaced. The job is over by then, so a failure here is only a line in the log.
-    fn drain(&self, folder: &Folder, state: &mut State, app: &str) {
+    pub fn drain(&self, folder: &Folder, state: &mut State, app: &str) {
         if let Some((old, wait)) = state.old.clone() {
             sleep(Duration::from_secs(wait as u64));
             let stop = || {
@@ -469,7 +473,7 @@ impl Deployer {
             let _ = folder.save(state);
         }
         self.sweep(state, app);
-        for image in state.images.split_off(KEEP_IMAGES.min(state.images.len())) {
+        for image in state.images.split_off(kept(state).min(state.images.len())) {
             if !self.drop_image(app, state, &image) {
                 state.images.push(image);
             }
@@ -483,18 +487,8 @@ impl Deployer {
         let _ = folder.save(state);
     }
 
-    /// Containers of versions that failed and came too late to be removed with them. Without a current version only the
-    /// one of the last job is certain to be of no use: the state could have been lost.
     fn sweep(&self, state: &State, app: &str) {
-        let current = state.current.as_ref().map(|c| c.job.to_string());
-        let failed = state.last.as_ref().filter(|l| !l.ok).map(|l| l.job.to_string());
-        let useless = |c: &&docker::Listed| {
-            let job = c.label(docker::JOB);
-            // A scheduled job may still run; the deployer removes those when it starts.
-            let cron = job.is_some_and(|j| j.contains(crate::cron::LABEL));
-            c.label(docker::APP) == Some(app) && job != current.as_deref() && (current.is_some() || job == failed.as_deref()) && !cron
-        };
-        for c in docker::ours().unwrap_or_default().iter().filter(useless) {
+        for c in docker::ours().unwrap_or_default().iter().filter(|c| useless(state, app, c)) {
             match docker::remove(&c.id) {
                 Ok(()) => eprintln!("{app}: removed the unused container {}", c.name()),
                 Err(e) => eprintln!("{app}: the unused container {} stays. {e}", c.name()),
@@ -725,17 +719,22 @@ impl Deployer {
             }
         }
         for c in docker::ours().map_err(text)?.iter().filter(|c| c.label(docker::APP) == Some(app)) {
-            docker::stop(&c.id, state.current.as_ref().map_or(30, |c| c.stop_secs)).map_err(text)?;
+            // A run of a scheduled job can end and remove itself meanwhile.
+            docker::stop(&c.id, state.current.as_ref().map_or(30, |c| c.stop_secs)).or_else(|e| if e.missing() { Ok(()) } else { Err(e) }).map_err(text)?;
             docker::remove(&c.id).map_err(text)?;
         }
+        let mut left = vec![];
         for image in std::mem::take(&mut state.images) {
-            self.drop_image(app, state, &image);
+            if !self.drop_image(app, state, &image) {
+                left.push(image);
+            }
         }
         for left in ["files", "route.old", "failed.log", "cron.json"] {
             let path = folder.path.join(left);
             let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
         }
-        *state = State::default();
+        // What Docker did not remove yet is tried again by the next cleanup.
+        *state = State { images: left, ..State::default() };
         Ok(JobResult { job, ok: true, message: format!("{app} was removed. Its volumes are still on the server."), digest: None, warnings: vec![] })
     }
 
@@ -776,6 +775,26 @@ impl Deployer {
         });
         known.collect()
     }
+}
+
+/// How many of the images at the start of `state.images` stay. Without a current version none is needed for a rollback.
+pub fn kept(state: &State) -> usize {
+    if state.current.is_some() {
+        KEEP_IMAGES
+    } else {
+        0
+    }
+}
+
+/// Containers of versions that failed and came too late to be removed with them. Without a current version only the
+/// one of the last job is certain to be of no use: the state could have been lost.
+pub fn useless(state: &State, app: &str, c: &docker::Listed) -> bool {
+    let current = state.current.as_ref().map(|c| c.job.to_string());
+    let failed = state.last.as_ref().filter(|l| !l.ok).map(|l| l.job.to_string());
+    let job = c.label(docker::JOB);
+    // A scheduled job may still run; the deployer removes those when it starts.
+    let cron = job.is_some_and(|j| j.contains(crate::cron::LABEL));
+    c.label(docker::APP) == Some(app) && job != current.as_deref() && (current.is_some() || job == failed.as_deref()) && !cron
 }
 
 fn failed(job: i64, message: &str) -> JobResult {
@@ -1166,10 +1185,16 @@ mod tests {
         let mut busy = true;
         let fake = Fake::start(vec![], move |asked| (asked.starts_with("DELETE /images/") && std::mem::replace(&mut busy, false)).then_some("conflict"));
         let folder = Folder::lock(&fake.deployer.cfg.state, "shop").unwrap();
-        let mut state = State { images: (0..6).map(|n| ("ghcr.io/acme/shop".into(), format!("sha256:{n}"))).collect(), ..Default::default() };
+        let current = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:0".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![] };
+        let images = (0..6).map(|n| ("ghcr.io/acme/shop".into(), format!("sha256:{n}"))).collect();
+        let mut state = State { current: Some(current), images, ..Default::default() };
         for left in [6, 5, 5] {
             fake.deployer.drain(&folder, &mut state, "shop");
             assert_eq!(state.images.len(), left);
         }
+        // Without a current version, like after a removal that Docker refused, none is kept for a rollback.
+        state.current = None;
+        fake.deployer.drain(&folder, &mut state, "shop");
+        assert!(state.images.is_empty());
     }
 }

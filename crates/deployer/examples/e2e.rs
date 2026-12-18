@@ -16,7 +16,7 @@ use std::{
     thread::{self, sleep},
     time::{Duration, Instant},
 };
-use temuku_proto::deploy::{CronOutcome, CronRun, FromDeployer, JobResult};
+use temuku_proto::deploy::{CronOutcome, CronRun, Docker, FromDeployer, JobResult, LoginState, Unused};
 use tungstenite::{accept, Error, Message};
 
 #[path = "../src/web.rs"]
@@ -551,6 +551,42 @@ fn main() {
 
         t.good("cron", json!({ "do": "remove" }));
         until("no run is left", 20, || sh("docker ps -aq --filter name=-cron- | wc -l") == "0");
+    }
+
+    if want("cleanup") {
+        title("docker cleanup");
+        for tag in ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "foreign"] {
+            build(tag, "normal", "");
+        }
+        let has = |tag: &str| !sh(&format!("docker images -q --filter label=t={tag}")).is_empty();
+        let ask = |n: u32, clean: bool| -> Docker {
+            let from = t.hub.mark();
+            t.hub.send(json!({ "type": "docker", "ask": n, "registries": ["localhost:5000"], "clean": clean }));
+            t.hub.wait("docker", from, 120, |m| if let FromDeployer::Docker(d) = m { (d.ask == n).then(|| d.clone()) } else { None }).1
+        };
+        t.good("tidy", t.spec("c1", "tidy.test", 201));
+        // Somebody else's container on the image of c1, an image of somebody else that nothing uses, and a volume.
+        sh("docker create --name coolify-like $(docker inspect -f '{{.Image}}' $(docker ps -q --filter label=temuku.app=tidy))");
+        sh(&format!("docker pull -q {REPO}:foreign; docker volume create coolify-data"));
+        for n in 2..=7 {
+            t.good("tidy", t.spec(&format!("c{n}"), "tidy.test", 201));
+        }
+        // Removed after the old version drained, which is after the result.
+        until("c2 is removed after the job", 60, || !has("c2"));
+        assert!(has("c1"), "c1 stays while somebody else uses it");
+        let d = ask(1, false);
+        assert_eq!((d.unused, d.logins[0].login), (Some(Unused::default()), LoginState::Missing), "an image in use is not counted");
+        sh("docker rm coolify-like");
+        assert_eq!(ask(2, false).unused.map(|u| (u.images, u.containers)), Some((1, 0)));
+        let (volumes, images) = (sh("docker volume ls -q | sort"), sh("docker images -q --filter dangling=false | wc -l"));
+        assert_eq!(ask(3, true).unused, Some(Unused::default()));
+        assert!(!has("c1") && (3..=7).all(|n| has(&format!("c{n}"))), "the current version and the 4 before it stay");
+        assert!(has("foreign") && sh("docker image inspect -f ok traefik:v3.6 registry:2") == "ok\nok", "images of somebody else stay");
+        assert_eq!(sh("docker volume ls -q | sort"), volumes, "no volume is touched");
+        assert_eq!(sh("docker images -q --filter dangling=false | wc -l").parse::<u32>().unwrap() + 1, images.parse::<u32>().unwrap());
+        assert_eq!(t.one("tidy", "tidy.test", &[201]), 201);
+        t.good("tidy", json!({ "do": "remove" }));
+        sh("docker volume rm coolify-data");
     }
 
     if want("bad") {

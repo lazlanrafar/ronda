@@ -1,4 +1,4 @@
-import type { AppConfig, AppSettings, CronRun, Deploy, DeployApp, Restart } from './types'
+import type { AppConfig, AppSettings, CronRun, Deploy, DeployApp, DeployerDocker, Restart } from './types'
 
 type Look = [text: string, tone: '' | 'ok' | 'warn' | 'bad']
 
@@ -120,6 +120,29 @@ export const changes = (before: AppSettings, after: AppSettings): Partial<AppSet
 /** Says early what the deployer would refuse. Same rule as `check::allowed` in crates/proto. */
 export const allowed = (image: string, list: string[]) =>
   list.some((entry) => (entry.endsWith('/*') ? entry.slice(0, -2).includes('/') && image.startsWith(entry.slice(0, -1)) : image === entry))
+
+export const registryOf = (image: string) => image.split('/')[0]
+
+export const LOGIN: Record<DeployerDocker['logins'][number]['login'], string> = {
+  present: 'Logged in.',
+  missing: 'No login on the server; fine for public images.',
+  helper: 'Kept by a credential helper, which the deployer does not support. Log in without one.',
+  invalid: 'The login file of the server, or this login in it, cannot be read.',
+}
+
+const ENV_FILE = '/etc/temuku/deployer.env'
+export const RESTART = 'sudo systemctl restart temuku-deployer'
+
+/** Sets one setting of the deployer on the server and restarts it. Null for a value that could carry shell code. */
+export const setting = (key: string, value: string) =>
+  /^[A-Za-z0-9.:/_*,-]*$/.test(value) ? `sudo sh -c "sed -i '/^${key}=/d' ${ENV_FILE} && echo '${key}=${value}' >> ${ENV_FILE}" && ${RESTART}` : null
+
+/** For root, which the deployer runs as. */
+export const loginCommand = (registry: string) => (/^[a-z0-9.-]+(:[0-9]+)?$/.test(registry) ? `sudo docker login ${registry}` : null)
+
+/** The list of images that also takes those of these apps. An entry with unexpected characters is left out. */
+export const widened = (list: string[], apps: { image: string }[]) =>
+  [...new Set([...list, ...apps.map((a) => a.image).filter((i) => !allowed(i, list))])].filter((i) => /^[a-z0-9.:/_*-]+$/.test(i)).join(',')
 
 /** One step for a GitHub Actions job. It ends with an error when the deploy does not succeed. */
 export const workflow = (hub: string) => `- name: Deploy with Temuku

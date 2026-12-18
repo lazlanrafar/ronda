@@ -17,6 +17,9 @@ pub enum ToDeployer {
     StopLogs { stream: u32 },
     /// A scheduled job of the version that serves, now. Skipped while it runs.
     RunCron { app: String, name: String },
+    /// What the deployer keeps and the settings and logins of the server, answered with `docker`. With `clean` it first
+    /// removes what it made and no longer needs. Only a hub that knows the answer asks.
+    Docker { ask: u32, registries: Vec<String>, clean: bool },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -150,6 +153,49 @@ pub enum FromDeployer {
     LogEnd { stream: u32, reason: String },
     /// When a run starts, ends or is skipped. Only a deployer with scheduled jobs sends it.
     Cron(CronRun),
+    /// The answer to `docker`.
+    Docker(Docker),
+}
+
+/// Holds no secret and no user name: of a login only whether the server has one.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Docker {
+    pub ask: u32,
+    pub logins: Vec<Login>,
+    /// None when Docker or the state of an app could not be read.
+    pub unused: Option<Unused>,
+    pub entrypoints: Vec<String>,
+    pub cert_resolver: String,
+    pub wildcard_resolver: String,
+    /// `TEMUKU_CLEANUP=weekly`: on Sundays at 03:00 UTC.
+    pub weekly_cleanup: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Login {
+    pub registry: String,
+    pub login: LoginState,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginState {
+    Present,
+    Missing,
+    /// Kept by a credential helper, which the deployer does not use.
+    Helper,
+    /// The file of the logins cannot be read, or this login in it is broken.
+    Invalid,
+}
+
+/// Images past the ones kept for the current and the rollback versions, and containers of failed versions.
+/// Volumes are never part of it.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Unused {
+    pub images: u32,
+    pub containers: u32,
+    /// Of those images as Docker lists them. Layers that other images share stay.
+    pub bytes: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -325,6 +371,11 @@ pub mod check {
             && jobs.iter().all(|j| name(&j.name) && schedule(&j.schedule) && !j.command.is_empty() && command(&j.command) && (10..=86_400).contains(&j.limit_secs))
     }
 
+    /// `ghcr.io` or `localhost:5000`, the first part of an image.
+    pub fn registry(s: &str) -> bool {
+        !s.contains('/') && image(&format!("{s}/x"))
+    }
+
     pub fn allowed(image_name: &str, entry: &str) -> bool {
         image(image_name)
             && match entry.strip_suffix("/*") {
@@ -356,6 +407,7 @@ mod tests {
             good.iter().for_each(|s| assert!(f(s), "{s:?} should pass"));
             bad.iter().for_each(|s| assert!(!f(s), "{s:?} should fail"));
         }
+        assert!(registry("ghcr.io") && registry("localhost:5000") && !registry("ghcr.io/acme") && !registry("nginx") && !registry(""));
         assert!(digest(&format!("sha256:{}", "0a".repeat(32))));
         assert!(!digest("sha256:0a") && !digest(&format!("sha256:{}", "0A".repeat(32))));
     }

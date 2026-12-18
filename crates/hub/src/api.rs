@@ -196,6 +196,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/servers/{id}/mute", post(mute_server))
         .route("/api/servers/{id}/deployer", post(deploy_api::set_deployer).delete(deploy_api::delete_deployer))
         .route("/api/servers/{id}/deploy/activity", get(deploy_api::activity))
+        .route("/api/servers/{id}/deploy/docker", get(deploy_api::docker))
+        .route("/api/servers/{id}/deploy/cleanup", post(deploy_api::cleanup))
         .route("/api/projects", post(projects_api::create))
         .route("/api/projects/{project}", patch(projects_api::update).delete(projects_api::delete))
         .route("/api/projects/{project}/shared", put(projects_api::set_shared))

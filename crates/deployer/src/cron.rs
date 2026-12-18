@@ -88,8 +88,13 @@ impl Deployer {
         let d = self.clone();
         let spawned = thread::Builder::new().name("cron".into()).spawn(move || {
             d.cron_recover();
+            let mut cleaned = 0;
             loop {
-                let next = d.cron_tick(now() / 60);
+                let minute = now() / 60;
+                let mut next = d.cron_tick(minute);
+                if d.cfg.weekly_cleanup {
+                    next = next.into_iter().chain(d.weekly(minute, &mut cleaned)).min();
+                }
                 d.cron.sleep(next.map_or(LONGEST, |m| Duration::from_millis((m * 60_000 - now_ms()).max(0) as u64)));
             }
         });
@@ -236,12 +241,14 @@ impl Deployer {
                 eprintln!("{}: the run of the scheduled job {} cannot be stored ({e})", run.app, run.name);
             }
         }
-        lock(&self.cron.running).remove(&(run.app.clone(), run.name.clone()));
         if run.outcome != CronOutcome::Ok {
             // Without its output, which can hold anything.
             eprintln!("{}: the scheduled job {} ended: {:?}, exit code {:?}", run.app, run.name, run.outcome, run.exit_code);
         }
+        let key = (run.app.clone(), run.name.clone());
+        // Said before the next run of the job can start, so the hub never hears them the other way round.
         self.hub.send(&FromDeployer::Cron(run));
+        lock(&self.cron.running).remove(&key);
     }
 
     /// Runs that a restart cut off: their containers go, and they count as failed.

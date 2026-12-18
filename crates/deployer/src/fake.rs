@@ -32,6 +32,8 @@ pub struct Fake {
     pub root: PathBuf,
     /// As Docker lists them.
     pub containers: Arc<Mutex<Vec<Value>>>,
+    /// As Docker lists them. Removed by reference.
+    pub images: Arc<Mutex<Vec<Value>>>,
 }
 
 pub fn container(job: i64, name: &str, state: &str, status: &str) -> Value {
@@ -49,7 +51,8 @@ impl Fake {
         let listener = UnixListener::bind(root.join("sock")).unwrap();
         SOCKET.set(root.join("sock"));
         let containers = Arc::new(Mutex::new(containers));
-        let all = containers.clone();
+        let images = Arc::new(Mutex::new(vec![]));
+        let (all, stored) = (containers.clone(), images.clone());
         thread::spawn(move || {
             for mut s in listener.incoming().flatten() {
                 let mut from = BufReader::new(s.try_clone().unwrap());
@@ -65,7 +68,7 @@ impl Fake {
                 let asked = first.trim_end().trim_end_matches(" HTTP/1.0").replacen("/v1.44", "", 1);
                 let (code, answer) = match fails(&asked) {
                     Some(why) => (500, json!({ "message": why })),
-                    None => answer(&mut all.lock().unwrap(), &asked, &body),
+                    None => answer(&mut all.lock().unwrap(), &mut stored.lock().unwrap(), &asked, &body),
                 };
                 // A command that does not end: the answer starts, and its end never comes.
                 if code == 0 {
@@ -83,7 +86,7 @@ impl Fake {
         let path = |p: &str| root.join(p).display().to_string();
         // Nothing listens on port 1, so every route counts as gone.
         let cfg = config(&[("TEMUKU_STATE", &path("state")), ("TEMUKU_ROUTES", &path("proxy/dynamic")), ("TEMUKU_PROXY", "http://127.0.0.1:1")]).unwrap();
-        Self { deployer: Arc::new(Deployer::new(cfg, Outbox::new().unwrap())), root, containers }
+        Self { deployer: Arc::new(Deployer::new(cfg, Outbox::new().unwrap())), root, containers, images }
     }
 
     /// Name and state of the container of a job.
@@ -100,7 +103,7 @@ impl Drop for Fake {
     }
 }
 
-fn answer(all: &mut Vec<Value>, asked: &str, body: &[u8]) -> (u16, Value) {
+fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, asked: &str, body: &[u8]) -> (u16, Value) {
     let (method, path) = asked.split_once(' ').unwrap();
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let name = query.strip_prefix("name=").map(|n| format!("/{n}"));
@@ -117,7 +120,13 @@ fn answer(all: &mut Vec<Value>, asked: &str, body: &[u8]) -> (u16, Value) {
             all.push(json!({ "Id": format!("id-{}", labels[docker::JOB].as_str().unwrap()), "Names": [name], "State": "created", "Status": "Created", "Labels": labels, "Cmd": cmd, "RestartPolicy": restart, "Body": body }));
             return (201, Value::Null);
         }
-        ("GET" | "DELETE", ["images", ..]) => return (200, json!({})),
+        ("GET", ["images", "json"]) => return (200, json!(images)),
+        ("DELETE", ["images", reference @ ..]) => {
+            let reference = json!(reference.join("/"));
+            images.retain(|i| !i["RepoDigests"].as_array().is_some_and(|d| d.contains(&reference)));
+            return (200, json!([]));
+        }
+        ("GET", ["images", ..]) => return (200, json!({})),
         _ => {}
     }
     let Some(i) = all.iter().position(|c| c["Id"] == parts[1] || c["Names"][0] == format!("/{}", parts[1])) else {

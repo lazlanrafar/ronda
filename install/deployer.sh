@@ -155,6 +155,7 @@ main() {
   [ -n "$resolver" ] || resolver=$(saved CERT_RESOLVER)
   [ -n "$wildcard" ] || wildcard=$(saved WILDCARD_RESOLVER)
   proxy=$(saved PROXY)
+  cleanup=$(saved CLEANUP)
 
   if [ -z "$hub" ] || [ -z "$token" ]; then die "the address or the token is missing. Copy the whole command from the hub"; fi
   [ -n "$images" ] || die "--images is required: what may run here, like ghcr.io/acme/shop or ghcr.io/acme/* for everything of one owner"
@@ -204,6 +205,7 @@ main() {
     [ -z "$resolver" ] || echo "TEMUKU_CERT_RESOLVER=$resolver"
     [ -z "$wildcard" ] || echo "TEMUKU_WILDCARD_RESOLVER=$wildcard"
     [ -z "$proxy" ] || echo "TEMUKU_PROXY=$proxy"
+    [ -z "$cleanup" ] || echo "TEMUKU_CLEANUP=$cleanup"
   } > "$tmp/env"
   install -m 600 "$tmp/env" "$CONF"
   install -m 755 "$tmp/deployer" "$BIN"

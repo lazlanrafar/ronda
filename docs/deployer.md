@@ -27,6 +27,7 @@
 | `TEMUKU_CERT_RESOLVER`, `TEMUKU_WILDCARD_RESOLVER` | resolvers of that Traefik. Without the second one wildcard domains are refused |
 | `TEMUKU_ENTRYPOINTS` | `http,https` |
 | `TEMUKU_PROXY` | `http://127.0.0.1:80,https://127.0.0.1:443`, where the switch is confirmed |
+| `TEMUKU_CLEANUP` | `weekly` runs the Docker cleanup on Sundays at 03:00 UTC; empty or `off` by default. The installer keeps it |
 
 State is in `/var/lib/temuku-deployer` (0700): `apps/NAME/state.json` with the current step and the last result, `apps/NAME/files/JOB/`. Registry logins are read from `/root/.docker/config.json`; `docker login` on the server is the only way to add one.
 
@@ -41,7 +42,7 @@ One job per app at a time, under `flock`. At most two pulls at once per server. 
 3. **Checking.** From the deployer to the address of the container. With `health_path`: status 200 to 399, no redirects followed, `Host` is the first domain, every 500 ms with a 5 s timeout, two successes in a row, until `health_secs` (60). Without it: the image's own health check if it has one, else the port accepts connections and the container stays up for 5 s without a restart. A worker without a port: own health check, else up for 10 s.
 4. **Switching.** Write the route file, confirm through Traefik on every entrypoint, every 100 ms for at most 15 s. Not confirmed: put the old file back, wait until no entrypoint uses the new one, fail. One switch at a time on a server, so that two apps cannot take one domain. Asking whether the domains lead here comes after that, so a slow one holds up no other app.
 5. The result is stored and sent. Then **draining**: wait `drain_secs` (10), `restart=no`, SIGTERM, `stop_secs` (30), SIGKILL, remove. A new job for the app waits for this. The job is over by then, so the hub hears nothing about it.
-6. **Cleanup.** Keep the images of the current and the 4 previous good deploys of this app, by digest, from our own record. Older ones are removed unless a container uses them. One that Docker does not remove is tried again after the next job.
+6. **Cleanup.** Keep the images of the current and the 4 previous good deploys of this app, by digest, from our own record. Older ones are removed unless a container uses them. One that Docker does not remove is tried again after the next job, or by the Docker cleanup. Without a current version (the first deploy failed, or the app was removed) none is kept.
 
 Any failure before step 4 removes the new container, and starts the old one again when it was stopped, also when Docker called it unhealthy. If Docker refuses that start, the new image is removed to make room and the start is tried again for a minute. The message says which version is active, or that the old one does not run. The end of its log stays in `apps/NAME/failed.log` on the server, because it can hold secrets.
 
@@ -67,6 +68,16 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 - Each run is reported when it starts and when it ends, with the end of its output (400 bytes, hidden as above). The last end of each job is in `cron.json` and repeated in the next `hello`, so a run while the hub was away still counts. The hub keeps the newest 20 runs of each job and 200 of an app.
 - The newest end of a job that failed or ran into its time limit opens one `cron` alert for the app, and the next one that works resolves it. A job that is taken out of the app and deployed resolves it too, and so does the removal of the app.
 
+## Docker cleanup and the view of the server
+
+What the deployer made and no longer needs: images in its own record past the ones kept for the current and the 4 previous versions (Docker refused them, or the app was removed), and containers of versions that failed. It never asks Docker for "unused" images, so images and containers of Coolify or other tools are never part of it, and it never removes a volume.
+
+- Removed per app under its lock, after a job of the app that runs, exactly as step 6 and the sweep after a job do: images by `repo@digest`, so Docker refuses one that a container uses, also a stopped one of somebody else; an image that any app keeps or deploys is left; containers only when label and name fit. An app in the middle of a deploy is skipped.
+- The count leaves out images that any container uses and digests that any app keeps; the size is that of the images as Docker lists them, so layers shared with other images stay ("up to"). Two lists of Docker, asked only when the page asks.
+- Started from the page, which waits up to 60 s for the answer and then says that it goes on, or weekly with `TEMUKU_CLEANUP=weekly` by the thread of the scheduled jobs. One cleanup at a time.
+
+The same answer carries what the page shows of the server, read only: the allowed images (from `hello`), `TEMUKU_ENTRYPOINTS`, `TEMUKU_CERT_RESOLVER`, `TEMUKU_WILDCARD_RESOLVER`, the weekly cleanup, and for each registry that the apps of the server use whether `/root/.docker/config.json` has a login for it: `present`, `missing`, `helper` (kept by a credential helper, which is not supported) or `invalid`. Never a user name or a secret: the message type has no field for them. The page warns on an app whose image the list refuses or whose registry has no login ("fine for public images"), and shows the commands to run over SSH: `sudo docker login REGISTRY`, a line that sets `TEMUKU_IMAGES` or `TEMUKU_CLEANUP` in `/etc/temuku/deployer.env` and restarts the deployer. Values with other characters than letters, digits and `.:/_*,-` get no command. Nothing here lets the hub change the list of images or read a login.
+
 ## Route file
 
 `TEMUKU_ROUTES/temuku-NAME.yml`, one per app, one server URL with the container name, never an address. An app that stops first has the fixed name `temuku-NAME-live`, which goes to the new container after its check: Traefik keeps asking for the name a request started with, so a name per version would lose every request it holds. JSON is valid YAML, so it is written with `serde_json`; every value passed `check`, none can hold `{{`.
@@ -88,6 +99,7 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 - First message `hello`. Another protocol number: the hub answers by closing, and shows that the deployer needs an update.
 - `run` with a job id that is finished returns the stored result. One that runs goes on.
 - `run_cron` asks for a run of a scheduled job now; the deployer answers with `cron` messages like for every run. A deployer only sends `cron` when it has jobs, which only a hub that knows them gives it.
+- `docker` with `{ask, registries, clean}` is answered with `docker` and the same `ask`, on a thread of the deployer, at most 4 at once. An older hub never asks, so it never gets the answer, which it could not read. The hub keeps at most 4 questions open per deployer and drops an answer that nobody waits for.
 - Logs: at most 4 streams, 500 lines back, 64 KB a second, the rest is dropped and counted. They never hold up a job. A stream shows the newest container of the app, also one that is not healthy yet, and ends with it.
 
 ## Hub
@@ -117,6 +129,8 @@ Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to the
 | `GET /api/deploy/apps/{id}/logs` (admin) | | SSE: `log` with `string[]`, `end` with a reason |
 | `GET /api/deploy/apps/{id}/cron` (admin) | | `CronRuns[]`, one for each saved job |
 | `POST /api/deploy/apps/{id}/cron/{name}/run` (admin) | | 202, the deployer runs it in the version that serves; 409 `cron_running` while a run of the job goes on, `deployer_offline`. Noted in the history |
+| `GET /api/servers/{id}/deploy/docker` (admin) | | `DeployerDocker`, asked from the deployer; 409 `deployer_outdated` before 0.6.1, `deployer_offline`, `deployer_busy`; 504 `deployer_slow` after 15 s |
+| `POST /api/servers/{id}/deploy/cleanup` (admin) | | `DeployerDocker` after the cleanup; errors as above, 504 after 60 s while it goes on. Noted in the history |
 | `POST /api/ci/deploy` (`Bearer tmd_...`) | `{tag}` | 202 `CiDeploy`; 429 `too_many_deploys` after 10 new ones in a minute; 409 `stop_waiting` or `rollback_waiting` while a stop or a rollback of a person waits. The same tag while it waits or runs returns that deploy |
 | `GET /api/ci/deploy/{id}?wait=50` (`Bearer tmd_...`) | | `CiDeploy`, as soon as it is finished or after `wait` seconds |
 | `GET /install-deployer.sh`, `GET /download/temuku-deployer-linux-{amd64,arm64}[.sha256]` | | as for the agent |
@@ -151,6 +165,9 @@ type Deploy = { id: string; kind: 'deploy' | 'rollback' | 'restart' | 'stop' | '
   can_roll_back: boolean }
 type Activity = { id: string; at: number; by: string; app: string | null; what: string }
 type CiDeploy = { id: string; status: Deploy['status']; finished: boolean; message: string }
+type DeployerDocker = { logins: { registry: string; login: 'present' | 'missing' | 'helper' | 'invalid' }[]
+  unused: { images: number; containers: number; bytes: number } | null // null: Docker or the state of an app could not be read
+  entrypoints: string[]; cert_resolver: string; wildcard_resolver: string; weekly_cleanup: boolean }
 type CronRuns = { name: string; next: number[]   // the next 3 runs, unix seconds
   runs: { started: number; secs: number; outcome: 'running' | 'ok' | 'failed' | 'time_limit' | 'skipped'; exit_code: number | null; log: string }[] } // newest first
 ```

@@ -17,6 +17,8 @@ pub struct Config {
     /// Where those entrypoints answer on this server, in any order.
     pub proxy: Vec<Proxy>,
     pub state: PathBuf,
+    /// `TEMUKU_CLEANUP=weekly`.
+    pub weekly_cleanup: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +71,11 @@ impl Config {
             entrypoints: list(&or("TEMUKU_ENTRYPOINTS", "http,https")),
             proxy,
             state: or("TEMUKU_STATE", "/var/lib/temuku-deployer").into(),
+            weekly_cleanup: match var("TEMUKU_CLEANUP").as_str() {
+                "weekly" => true,
+                "" | "off" => false,
+                _ => return Err("TEMUKU_CLEANUP must be weekly or off.".into()),
+            },
         };
         if !config.routes.is_absolute() || !config.routes.is_dir() {
             return Err("TEMUKU_ROUTES must be the folder that Traefik watches.".into());
@@ -102,6 +109,7 @@ pub mod tests {
     fn a_wrong_setting_stops_the_start() {
         assert_eq!(config(&[]).map(|c| c.images).unwrap(), ["ghcr.io/acme/*", "r.test/a"]);
         assert!(config(&[("TEMUKU_IMAGES", "")]).unwrap().images.is_empty());
+        assert!(config(&[("TEMUKU_CLEANUP", "weekly")]).unwrap().weekly_cleanup && !config(&[]).unwrap().weekly_cleanup);
         for (key, bad) in [
             ("TEMUKU_TOKEN", ""),
             ("TEMUKU_HUB", "http://hub.example.com"),
@@ -119,6 +127,7 @@ pub mod tests {
             ("TEMUKU_ENTRYPOINTS", "a,b,c"),
             ("TEMUKU_PROXY", "ftp://127.0.0.1:80"),
             ("TEMUKU_PROXY", "http://127.0.0.1"),
+            ("TEMUKU_CLEANUP", "daily"),
         ] {
             assert!(config(&[(key, bad)]).is_err(), "{key}={bad}");
         }
