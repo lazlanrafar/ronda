@@ -235,6 +235,7 @@ async fn setup_and_login() {
 #[tokio::test]
 async fn failed_logins_are_limited() {
     let hub = Hub::ready().await;
+    hub.clock(now() / 900 * 900); // the start of a login window, so that the test cannot run into the next one
     for _ in 0..10 {
         assert_eq!(hub.call("POST", "/api/login", json!({ "login": "admin", "password": "wrong" })).await.status(), 401);
     }
@@ -244,6 +245,7 @@ async fn failed_logins_are_limited() {
 #[tokio::test]
 async fn strangers_cannot_lock_out_a_known_browser() {
     let mut hub = Hub::fresh();
+    hub.clock(now() / 900 * 900); // the start of a login window, so that the test cannot run into the next one
     let res = hub.call("POST", "/api/setup", json!({ "username": "admin", "password": PASSWORD })).await;
     let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().strip_prefix("temuku_device=")).unwrap();
     let device = format!("temuku_device={}", device.split(';').next().unwrap());
@@ -1421,6 +1423,7 @@ async fn one_admin_always_stays() {
 #[tokio::test]
 async fn a_device_counts_only_for_its_own_user() {
     let hub = Hub::ready().await;
+    hub.clock(now() / 900 * 900); // the start of a login window, so that the test cannot run into the next one
     hub.join("dana", "viewer", &[], &[]).await;
     let guest = hub.with("");
     let device = async || {
@@ -1535,6 +1538,7 @@ async fn links_end_with_the_admin_who_could_hold_them() {
 #[tokio::test]
 async fn strangers_cannot_block_invitations() {
     let hub = Hub::ready().await;
+    hub.clock(now() / 900 * 900); // the start of a login window, so that the test cannot run into the next one
     let body = json!({ "username": "dana", "role": "viewer", "group_ids": [], "server_ids": [] });
     let token = link_token(&hub.json("POST", "/api/users", body).await);
     let guest = hub.with("");
@@ -1549,6 +1553,7 @@ async fn strangers_cannot_block_invitations() {
 #[tokio::test]
 async fn one_user_cannot_fill_the_password_queue() {
     let hub = Hub::ready().await;
+    hub.clock(now() / 900 * 900); // the start of a login window, so that the test cannot run into the next one
     hub.join("dana", "viewer", &[], &[]).await;
     let login = json!({ "login": "dana", "password": PASSWORD });
     let res = hub.with("").call("POST", "/api/login", login.clone()).await;

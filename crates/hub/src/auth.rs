@@ -201,7 +201,7 @@ async fn attempt<T: Send + 'static>(
     // Only for a browser the user logged in with: strangers could fill the places of others.
     let _place = account.filter(|_| device.is_some()).map(|account| Place::take(app, Queue::User(account.id))).transpose()?;
     let who = device.map_or_else(|| Who::Ip(caller_ip(&parts.headers, &parts.extensions)), Who::Device);
-    crate::lock(&app.limiter).take(&who, now())?;
+    crate::lock(&app.limiter).take(&who, app.now())?;
     let _one = app.hashing.acquire().await.map_err(|e| ApiError::internal("hashing queue", e))?;
     let result = app.blocking(f).await;
     if !matches!(&result, Err(e) if e.counts_as_failed_attempt()) {
