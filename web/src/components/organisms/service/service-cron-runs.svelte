@@ -62,7 +62,7 @@
                 <time class="text-muted-ink" datetime={at(r.started)} title={dateTime(r.started)}>{when(r.started, store.now)}</time>
                 {#if r.outcome !== 'running' && r.outcome !== 'skipped'}<span class="text-muted-ink">took {duration(r.secs)}</span>{/if}
               </div>
-              {#if r.log}<p class="text-muted-ink font-mono text-xs break-words">{r.log}</p>{/if}
+              {#if r.log}<p class="text-muted-ink font-mono text-xs break-words whitespace-pre-wrap">{r.log}</p>{/if}
             </li>
           {/each}
         </ol>

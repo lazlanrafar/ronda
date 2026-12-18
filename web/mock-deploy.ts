@@ -319,8 +319,10 @@ export function deployMock(hooks: Hooks) {
       return (projects = projects.filter((x) => x !== p)), none()
     }
     if (!sub) {
-      if (projects.some((x) => x !== p && x.server_id === p.server_id && x.name === body.name)) return fail(409, 'name_taken', 'This server has a project with this name already.')
-      p.name = body.name
+      if (body.name !== undefined) {
+        if (projects.some((x) => x !== p && x.server_id === p.server_id && x.name === body.name)) return fail(409, 'name_taken', 'This server has a project with this name already.')
+        p.name = body.name
+      }
     } else if (sub === 'shared') p.shared = change(p.shared, body)
     else if (sub === 'layout') {
       for (const { id, x, y } of body.services) Object.assign([...apps, ...externals].find((s) => s.id === id) ?? {}, { x, y })

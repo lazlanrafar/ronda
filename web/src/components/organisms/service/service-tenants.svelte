@@ -2,6 +2,7 @@
   import { api, message } from '../../../api'
   import type { DeployApp, Project, Tenant } from '../../../types'
   import Button from '../../atoms/button.svelte'
+  import Icon from '../../atoms/icon.svelte'
   import Input from '../../atoms/input.svelte'
   import Form from '../../molecules/form.svelte'
   import Modal from '../../molecules/modal.svelte'
@@ -75,7 +76,7 @@
   {@const t = asking.tenant}
   <Modal title="Drop {t.name}" onclose={close}>
     <Form run={() => drop(t)} action="Drop database" danger disabled={confirm !== t.name}>
-      <p>The database {t.name} and its users are dropped with all their data, for good. Nobody can bring them back.</p>
+      <p class="caution"><Icon name="alert" /><span>The database {t.name} and its users are dropped with all their data, for good. Nobody can bring them back.</span></p>
       <label class="grid gap-1">
         <span>Type <strong class="break-all">{t.name}</strong> to confirm</span>
         <Input bind:value={confirm} autocomplete="off" autocapitalize="off" spellcheck="false" />

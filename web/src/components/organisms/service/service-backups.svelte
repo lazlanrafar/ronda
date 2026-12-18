@@ -7,6 +7,7 @@
   import type { BackupRun, Backups, DeployApp, RestoredDatabase } from '../../../types'
   import Badge from '../../atoms/badge.svelte'
   import Button from '../../atoms/button.svelte'
+  import Icon from '../../atoms/icon.svelte'
   import Input from '../../atoms/input.svelte'
   import Form from '../../molecules/form.svelte'
   import Modal from '../../molecules/modal.svelte'
@@ -161,10 +162,8 @@
   {@const r = using}
   <Modal title="Use {r.database}" onclose={close}>
     <Form run={() => use(r)} action="Use this database" danger disabled={confirm !== r.database}>
-      <p>
-        {r.project} uses {r.database} from now on, with the same user and passwords. Its apps wait until their changes are applied. The database it
-        uses now is left over with its data until you drop it.
-      </p>
+      <p>{r.project} uses {r.database} from now on, with the same user and passwords. Its apps wait until their changes are applied.</p>
+      <p class="caution"><Icon name="alert" /><span>The database it uses now is left over with its data until you drop it.</span></p>
       <label class="grid gap-1">
         <span>Type <strong class="break-all">{r.database}</strong> to confirm</span>
         <Input bind:value={confirm} autocomplete="off" autocapitalize="off" spellcheck="false" />
