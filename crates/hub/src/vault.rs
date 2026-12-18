@@ -34,7 +34,8 @@ fn has_values(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM services WHERE secrets IS NOT NULL) OR EXISTS (SELECT 1 FROM projects WHERE secrets IS NOT NULL)
            OR EXISTS (SELECT 1 FROM deploys WHERE spec IS NOT NULL) OR EXISTS (SELECT 1 FROM proposals WHERE content IS NOT NULL)
-           OR EXISTS (SELECT 1 FROM settings WHERE backup_token IS NOT NULL OR backup_identity IS NOT NULL)",
+           OR EXISTS (SELECT 1 FROM settings WHERE backup_token IS NOT NULL OR backup_identity IS NOT NULL)
+           OR EXISTS (SELECT 1 FROM tenants WHERE secrets IS NOT NULL)",
         [],
         |r| r.get(0),
     )
@@ -102,4 +103,19 @@ pub fn open(app: &App, conn: &Connection, place: &str, sealed: &[u8]) -> Result<
     let length = key.open_in_place(nonce, Aad::from(place), &mut data).map_err(|_| damaged("tag"))?.len();
     data.truncate(length);
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_passwords_of_a_project_database_count_as_values() {
+        let dir = std::env::temp_dir().join(format!("temuku-vault-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = crate::db::open(&dir).unwrap();
+        assert!(!super::has_values(&conn).unwrap());
+        conn.execute_batch("PRAGMA foreign_keys = OFF; INSERT INTO tenants (app_id, name, secrets) VALUES (1, 'shop', x'00');").unwrap();
+        assert!(super::has_values(&conn).unwrap());
+        drop(conn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
