@@ -79,6 +79,23 @@ impl Fake {
                     let _ = write!(s, "HTTP/1.0 101 UPGRADED\r\n\r\n");
                     // A dump comes in the frames of Docker; a database named `broken` gets an error on stderr instead.
                     let made_with: Value = made.lock().unwrap().last().map(|(b, _)| b.clone()).unwrap_or_default();
+                    let cmd: Vec<String> = made_with["Cmd"].as_array().into_iter().flatten().filter_map(|a| Some(a.as_str()?.to_string())).collect();
+                    // pg_restore takes stdin to its end, and a role named `broken` gets an error on stderr.
+                    if made_with["AttachStdout"] == true && made_with["AttachStdin"] == true {
+                        let mut input = vec![];
+                        let _ = from.read_to_end(&mut input);
+                        made.lock().unwrap().last_mut().unwrap().1 = String::from_utf8_lossy(&input).into_owned();
+                        if cmd.iter().any(|a| a == "--username=broken") {
+                            let text = "pg_restore: error: could not execute query: ERROR:  role \"broken\" cannot do this\n";
+                            let _ = s.write_all(&[&[2, 0, 0, 0][..], &(text.len() as u32).to_be_bytes(), text.as_bytes()].concat());
+                        }
+                        continue;
+                    }
+                    // psql that counts the tables of a restored database.
+                    if made_with["AttachStdout"] == true && cmd[0] == "psql" {
+                        let _ = s.write_all(&[&[1, 0, 0, 0][..], &2u32.to_be_bytes(), b"3\n"].concat());
+                        continue;
+                    }
                     if made_with["AttachStdout"] == true {
                         let db = made_with["Cmd"].as_array().unwrap().iter().find_map(|a| a.as_str()?.strip_prefix("--dbname=")).unwrap_or_default().to_string();
                         let (kind, text) = match db.as_str() {
@@ -180,7 +197,7 @@ fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, asked: &str, body: &[u8
         ("POST", ["update"]) => {}
         ("POST", ["exec"]) => {
             let cmd = serde_json::from_slice::<Value>(body).unwrap()["Cmd"].clone();
-            let fails = cmd[0] == "false" || cmd.as_array().unwrap().iter().any(|a| a == "--dbname=broken");
+            let fails = cmd[0] == "false" || cmd.as_array().unwrap().iter().any(|a| a == "--dbname=broken" || a == "--username=broken");
             return (201, json!({ "Id": format!("exec{}", i64::from(fails)) }));
         }
         ("POST", ["wait"]) if all[i]["Cmd"][0] == "sleep" => return (0, Value::Null),

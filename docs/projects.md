@@ -58,6 +58,7 @@ A shared project lends its database to the other projects of its server, and eac
 - **Passwords.** 192 random bits as hex, made by the hub and kept in the vault, one for each role. They reach psql through the env of the exec, which reads them with `\getenv`; they are never an argument or part of the SQL text, and logging is off for those statements. `POST /api/deploy/apps/{id}/tenants/{tenant}/password` makes new ones for both roles of a project, which Postgres takes at once, without a restart. That project's apps then wait to be applied; the answer names them. The hub runs one such job at a time, with the passwords it keeps when the job starts, so two quick new passwords never leave Postgres on the older one.
 - **Redis.** A database number from 1 to 15 for each project, kept by the hub: `REDIS_URL` ends in `/NUMBER`. The 16th project gets 409 `redis_full`. There is no shield between projects in Redis, by the owner's choice: every project gets the same password. A number is free again when its project is deleted, with the keys that are left in it.
 - **Left over.** Deleting a project never drops its database. The Connection section of the database lists it as left over, and an admin drops it, with its roles and all its data, by typing its name: `DELETE /api/deploy/apps/{id}/tenants/{tenant}` with `{name}`. Deleting the database that Temuku runs forgets them all and keeps its volume; `data: true` is refused with 409 `in_use`, naming them, while a project still has its database in it.
+- **Database and role.** A project's database and role have the same name until it uses a database restored from a backup: then the role (and `ROLE_read`) keeps its name and passwords, and `DATABASE_URL` names the restored database. The hub keeps the role apart from the database name (`tenants.role`, null while the same).
 
 ## Changes wait until they are applied
 
@@ -84,6 +85,7 @@ Who sees the server sees its projects. Everything that changes something is for 
 | `GET /api/deploy/apps/{id}/tenants` | | `Tenant[]`, the databases or Redis numbers that it keeps for other projects |
 | `POST /api/deploy/apps/{id}/tenants/{tenant}/password` | | `{users: string[]}`: new passwords for the roles of one project, taken at once; 409 `left_over` |
 | `DELETE /api/deploy/apps/{id}/tenants/{tenant}` | `{name}`, typed again | 204 once Postgres dropped it; 409 `in_use` while its project exists |
+| `POST /api/deploy/apps/{id}/tenants/{tenant}/use` | `{name}`, typed again | `{users: string[]}`: the project uses this restored database from now on ([deployer.md](deployer.md#backups)); 409 `in_use`, `not_ready`, `no_project`, 400 `wrong_name` |
 | `POST /api/projects/{id}/externals` | `{name, icon, container?, x?, y?}` | `External` |
 | `PATCH /api/projects/externals/{id}` | `{name?, icon?, container?}` | `External` |
 | `PUT /api/projects/externals/{id}/env` | `{set, remove}` | `External` |

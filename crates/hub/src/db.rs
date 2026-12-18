@@ -490,6 +490,11 @@ CREATE TABLE backups (
   by TEXT
 );
 CREATE INDEX backups_of_app ON backups (app_id, started);
+","
+-- Postgres: the owner role of a database restored from a backup, whose name (`name`) is not that of its role. NULL: `name`.
+ALTER TABLE tenants ADD COLUMN role TEXT;
+-- backup, test (the weekly restore of the newest backup into a temporary database) or restore.
+ALTER TABLE backups ADD COLUMN kind TEXT NOT NULL DEFAULT 'backup';
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

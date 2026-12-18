@@ -44,17 +44,26 @@ struct Kept {
     id: i64,
     /// None once that project is deleted.
     project: Option<i64>,
+    /// The database.
     name: Option<String>,
+    /// Its owner, when that is not `name`: a database restored from a backup.
+    role: Option<String>,
     redis: Option<i64>,
     secrets: Option<Vec<u8>>,
     version: i64,
     done: i64,
 }
 
-const KEPT: &str = "SELECT id, project_id, name, redis, secrets, version, done FROM tenants";
+impl Kept {
+    fn role(&self) -> String {
+        self.role.clone().or_else(|| self.name.clone()).unwrap_or_default()
+    }
+}
+
+const KEPT: &str = "SELECT id, project_id, name, redis, secrets, version, done, role FROM tenants";
 
 fn kept_row(r: &rusqlite::Row) -> rusqlite::Result<Kept> {
-    Ok(Kept { id: r.get(0)?, project: r.get(1)?, name: r.get(2)?, redis: r.get(3)?, secrets: r.get(4)?, version: r.get(5)?, done: r.get(6)? })
+    Ok(Kept { id: r.get(0)?, project: r.get(1)?, name: r.get(2)?, redis: r.get(3)?, secrets: r.get(4)?, version: r.get(5)?, done: r.get(6)?, role: r.get(7)? })
 }
 
 fn kept(conn: &Connection, db: i64, project: i64) -> rusqlite::Result<Option<Kept>> {
@@ -87,10 +96,10 @@ pub fn env(app: &App, conn: &Connection, db: i64, kind: &str, project: i64, own:
     let mut read = false;
     match (&kept.name, kept.redis) {
         (Some(name), _) => {
-            let p = passwords(app, conn, &kept)?;
-            env.extend([("POSTGRES_USER", name.clone()), ("POSTGRES_DB", name.clone()), ("POSTGRES_PASSWORD", p.password)].map(|(k, v)| (k.to_string(), v)));
+            let (p, role) = (passwords(app, conn, &kept)?, kept.role());
+            env.extend([("POSTGRES_USER", role.clone()), ("POSTGRES_DB", name.clone()), ("POSTGRES_PASSWORD", p.password)].map(|(k, v)| (k.to_string(), v)));
             if let Some(password) = p.read_password {
-                env.extend([("POSTGRES_READ_USER", format!("{name}_read")), ("POSTGRES_READ_PASSWORD", password)].map(|(k, v)| (k.to_string(), v)));
+                env.extend([("POSTGRES_READ_USER", format!("{role}_read")), ("POSTGRES_READ_PASSWORD", password)].map(|(k, v)| (k.to_string(), v)));
                 read = true;
             }
         }
@@ -160,9 +169,10 @@ fn gate(app: &App, conn: &Connection, server: i64) -> Result<(), ApiError> {
     }
 }
 
-/// The name of the project, or with its id when that is taken (by a project of that name before) or kept by Postgres.
+/// The name of the project, or with its id when that is taken (by a project of that name before, as a database or a role)
+/// or kept by Postgres.
 fn new_name(conn: &Connection, db: i64, title: &str, project: i64) -> Result<String, ApiError> {
-    let taken = |name: &str| conn.prepare_cached("SELECT 1 FROM tenants WHERE app_id = ? AND name = ?")?.exists(params![db, name]);
+    let taken = |name: &str| conn.prepare_cached("SELECT 1 FROM tenants WHERE app_id = ?1 AND (name = ?2 OR role = ?2)")?.exists(params![db, name]);
     for name in [title.to_string(), format!("{title}-{project}")] {
         if check::tenant_name(&name) && !taken(&name)? {
             return Ok(name);
@@ -251,11 +261,17 @@ fn latest(app: &App, id: i64, drop: bool) -> Result<Option<(i64, Tenant)>, ApiEr
     if !drop && kept.done >= kept.version {
         return Ok(None);
     }
+    let role = kept.role();
+    let database = kept.name.clone().filter(|n| *n != role);
+    // Another database of the role stays, or it is the superuser: only this database goes, and no mark is needed.
+    let shared = "SELECT 1 FROM tenants WHERE app_id = (SELECT app_id FROM tenants WHERE id = ?1) AND id <> ?1 AND coalesce(role, name) = ?2";
+    if drop && (role == "postgres" || conn.prepare_cached(shared)?.exists(params![id, role])?) {
+        return Ok(Some((kept.version, Tenant { name: role, password: String::new(), read_password: None, mark: String::new(), drop, database, keep_roles: true })));
+    }
     let p = passwords(app, &conn, &kept)?;
-    let (name, mark) = (kept.name.unwrap_or_default(), p.mark);
     let tenant = match drop {
-        true => Tenant { name, password: String::new(), read_password: None, mark, drop },
-        false => Tenant { name, password: p.password, read_password: p.read_password, mark, drop },
+        true => Tenant { name: role, password: String::new(), read_password: None, mark: p.mark, drop, database, keep_roles: false },
+        false => Tenant { name: role, password: p.password, read_password: p.read_password, mark: p.mark, drop, database, keep_roles: false },
     };
     Ok(Some((kept.version, tenant)))
 }
@@ -373,8 +389,94 @@ pub fn drop_left_over(app: &App, conn: &Connection, db: &Row, id: &str, typed: &
 }
 
 impl Job {
-    /// The database and its roles, for the history.
+    /// The database, for the history.
     pub fn name(&self) -> &str {
         &self.name
     }
+}
+
+// ---- restored from a backup (D44)
+
+/// The mark of a project role of this Postgres, for a restore that runs as it. None once no database of it is kept.
+pub fn mark_of(app: &App, conn: &Connection, db: i64, role: &str) -> Result<Option<String>, ApiError> {
+    let sql = format!("{KEPT} WHERE app_id = ? AND coalesce(role, name) = ? AND secrets IS NOT NULL ORDER BY project_id IS NULL LIMIT 1");
+    let Some(kept) = conn.prepare_cached(&sql)?.query_row(params![db, role], kept_row).optional()? else { return Ok(None) };
+    Ok(Some(passwords(app, conn, &kept)?.mark))
+}
+
+/// `DATABASE_restored_YYYYMMDD`, then `_2` and on for other restores of that day: never a name that is kept. A copy of a
+/// copy is named after the first database.
+pub fn restored_name(conn: &Connection, db: i64, database: &str, day: &str) -> Result<String, ApiError> {
+    let base = database.split_once("_restored_").map_or(database, |(base, _)| base);
+    for n in 1..=99 {
+        let name = if n == 1 { format!("{base}_restored_{day}") } else { format!("{base}_restored_{day}_{n}") };
+        if !conn.prepare_cached("SELECT 1 FROM tenants WHERE app_id = ? AND name = ?")?.exists(params![db, name])? {
+            return Ok(name);
+        }
+    }
+    Err(ApiError::conflict("too_many_restores", "This database was restored 99 times today. Drop some of the copies first."))
+}
+
+/// Keeps a database that is being restored: left over until a project uses it, ready once the restore worked. A copy of
+/// a project's database keeps the mark of its role, so it can drop that role once it is the last database of it.
+pub fn keep_restored(app: &App, conn: &Connection, db: i64, name: &str, role: &str, mark: &str) -> Result<i64, ApiError> {
+    let id = conn.prepare_cached("INSERT INTO tenants (app_id, name, role) VALUES (?, ?, ?)")?.insert(params![db, name, role])?;
+    if role != "postgres" {
+        store(app, conn, id, &Passwords { password: String::new(), read_password: None, mark: mark.into() }, 1)?;
+    }
+    Ok(id)
+}
+
+/// The end of a restore: ready when it worked, forgotten when it failed, because the deployer dropped what it made.
+pub fn restored(conn: &Connection, id: i64, ok: bool) -> rusqlite::Result<usize> {
+    match ok {
+        true => conn.execute("UPDATE tenants SET done = version WHERE id = ?", [id]),
+        false => conn.execute("DELETE FROM tenants WHERE id = ?", [id]),
+    }
+}
+
+/// The project whose role owns a restored database uses it from now on, and the database it used is left over. The role
+/// and its passwords stay; Postgres gives the read role its rights in it, then the apps of the project wait to be applied
+/// with the new database name. `typed` must be that name.
+pub fn use_restored(app: &App, conn: &Connection, db: &Row, id: &str, typed: &str) -> Result<Job, ApiError> {
+    let new = one(conn, db, id)?;
+    let name = new.name.clone().unwrap_or_default();
+    if new.project.is_some() {
+        return Err(ApiError::conflict("in_use", "A project uses this database already."));
+    }
+    if new.done < new.version {
+        return Err(ApiError::conflict("not_ready", "This database is still being restored. Try again when it is done."));
+    }
+    let role = new.role();
+    let old = conn.prepare_cached(&format!("{KEPT} WHERE app_id = ? AND project_id IS NOT NULL AND coalesce(role, name) = ?"))?.query_row(params![db.id, role], kept_row).optional()?;
+    let old = old.ok_or_else(|| ApiError::conflict("no_project", "No project uses the role that owns this database, so none can use it. Drop it, or leave it as it is."))?;
+    if typed != name {
+        return Err(ApiError::bad("wrong_name", "Type the name of the database to use it."));
+    }
+    let (server, slug, title, _) = about(conn, db.id)?;
+    gate(app, conn, server)?;
+    let passwords = passwords(app, conn, &old)?;
+    conn.execute("UPDATE tenants SET project_id = NULL WHERE id = ?", [old.id])?;
+    conn.execute("UPDATE tenants SET project_id = ?, role = ? WHERE id = ?", params![old.project, role, new.id])?;
+    // A version Postgres does not have yet: the next job gives the role its database there.
+    store(app, conn, new.id, &passwords, new.version + 1)?;
+    Ok(Job { id: new.id, server, slug, title, project: old.project, name, drop: false })
+}
+
+#[derive(Serialize)]
+pub struct Restored {
+    id: String,
+    database: String,
+    /// The project whose role owns it, which can use it. None for a copy of `postgres` or once that project is deleted.
+    project: Option<String>,
+}
+
+/// The restored databases that no project uses, ready.
+pub fn restored_list(conn: &Connection, db: i64) -> rusqlite::Result<Vec<Restored>> {
+    conn.prepare_cached(
+        "SELECT t.id, t.name, (SELECT p.name FROM tenants o JOIN projects p ON p.id = o.project_id WHERE o.app_id = t.app_id AND coalesce(o.role, o.name) = t.role)
+         FROM tenants t WHERE t.app_id = ? AND t.project_id IS NULL AND t.role IS NOT NULL AND t.done >= t.version ORDER BY t.name",
+    )?
+    .query_map([db], |r| Ok(Restored { id: r.get::<_, i64>(0)?.to_string(), database: r.get(1)?, project: r.get(2)? }))?
+    .collect()
 }

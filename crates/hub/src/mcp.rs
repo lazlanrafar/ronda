@@ -530,8 +530,9 @@ fn get_backups(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Valu
     }
     if !text(args, "app").is_empty() {
         let view = json_of(backup_runs::view(app, caller.user, text(args, "app"))?)?;
-        let runs: Vec<Value> = view["runs"].as_array().into_iter().flatten().take(10).map(|r| pick(r, &["started", "ended", "outcome", "message", "tag", "databases"])).collect();
-        return Ok(json!({ "on": view["on"], "keep_days": view["keep"], "next": view["next"], "backups": runs }));
+        let runs: Vec<Value> = view["runs"].as_array().into_iter().flatten().take(10).map(|r| pick(r, &["kind", "started", "ended", "outcome", "message", "tag", "databases"])).collect();
+        let test = (!view["test"].is_null()).then(|| pick(&view["test"], &["started", "ended", "outcome", "message", "databases"]));
+        return Ok(json!({ "on": view["on"], "keep_days": view["keep"], "next": view["next"], "backups": runs, "last_test": test }));
     }
     let backups = backups::load(&app.conn())?;
     Ok(json!({ "set": backups.set, "repository": backups.repository, "public_key": backups.public_key }))

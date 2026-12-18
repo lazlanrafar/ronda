@@ -510,7 +510,7 @@ async fn a_late_deploy_keeps_its_config() {
 }
 
 /// A project with this name on a server.
-async fn named_project(hub: &Hub, server: &str, name: &str) -> String {
+pub async fn named_project(hub: &Hub, server: &str, name: &str) -> String {
     hub.json("POST", "/api/projects", json!({ "server_id": server, "name": name })).await["id"].as_str().unwrap().into()
 }
 
@@ -519,7 +519,7 @@ async fn app_in(hub: &Hub, project: &str, name: &str) -> String {
     hub.json("POST", &format!("/api/projects/{project}/apps"), body).await["id"].as_str().unwrap().into()
 }
 
-async fn share(hub: &Hub, project: &str, shared: bool) -> Response<Body> {
+pub async fn share(hub: &Hub, project: &str, shared: bool) -> Response<Body> {
     hub.call("PATCH", &format!("/api/projects/{project}"), json!({ "is_shared": shared })).await
 }
 
@@ -831,7 +831,7 @@ async fn an_old_deployer_runs_no_database() {
 }
 
 /// Answers the next question of the hub for psql in a database, and returns it.
-async fn psql(ws: &mut Option<Agent>, error: Option<&str>) -> Value {
+pub async fn psql(ws: &mut Option<Agent>, error: Option<&str>) -> Value {
     let asked = hear_aside(ws).await;
     assert_eq!(asked["type"], "tenant", "{asked}");
     say(ws.as_mut().unwrap(), json!({ "type": "tenant", "ask": asked["ask"], "error": error }));
@@ -839,13 +839,13 @@ async fn psql(ws: &mut Option<Agent>, error: Option<&str>) -> Value {
 }
 
 /// An apply that makes a database first, and the run of the app that follows.
-async fn applied(hub: &Hub, ws: &mut Option<Agent>, project: &str, error: Option<&str>) -> (Response<Body>, Value) {
+pub async fn applied(hub: &Hub, ws: &mut Option<Agent>, project: &str, error: Option<&str>) -> (Response<Body>, Value) {
     let path = format!("/api/projects/{project}/apply");
     tokio::join!(hub.call("POST", &path, json!({})), psql(ws, error))
 }
 
 /// Lets the next run succeed and returns its env.
-async fn ran(hub: &Hub, ws: &mut Option<Agent>, app: &str) -> Value {
+pub async fn ran(hub: &Hub, ws: &mut Option<Agent>, app: &str) -> Value {
     let run = hear_aside(ws).await;
     say(ws.as_mut().unwrap(), done(&run["job"].to_string(), true));
     until(hub, app, "/latest/status", "succeeded").await;

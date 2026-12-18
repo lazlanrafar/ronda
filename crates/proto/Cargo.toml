@@ -7,6 +7,8 @@ repository.workspace = true
 
 [dependencies]
 serde.workspace = true
+# Wipes the token and the private key of a restore. Already in the build through temuku-age.
+zeroize = "1"
 
 [dev-dependencies]
 serde_json.workspace = true

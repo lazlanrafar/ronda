@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 use temuku_proto::deploy::{check, FromDeployer, Tenant};
 
 /// As the superuser over the socket of the container, which the image trusts. `-f -` reads the SQL from stdin.
-const PSQL: [&str; 11] = ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres", "-f", "-"];
+pub const PSQL: [&str; 11] = ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres", "-f", "-"];
 const LIMIT: Duration = Duration::from_secs(60);
 
 impl Deployer {
@@ -37,44 +37,58 @@ impl Deployer {
     }
 }
 
-/// The name passed `check::tenant_name`, so it holds no quote. They are doubled anyway.
-fn ident(s: &str) -> String {
+/// The name passed `check::tenant_name` or `check::restored`, so it holds no quote. They are doubled anyway.
+pub fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-fn literal(s: &str) -> String {
+pub fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
 /// Only built-ins, also where a role set another search_path for itself or its database: a function of the same name in
 /// `public` never runs instead (CVE-2018-1058). Built-ins are qualified all the same.
-const SAFE_PATH: &str = "SET search_path = pg_catalog, pg_temp;\n";
+pub const SAFE_PATH: &str = "SET search_path = pg_catalog, pg_temp;\n";
 
-/// Every statement can run again: what exists stays, the passwords, the attributes and the rights are set again.
-pub fn sql(t: &Tenant) -> String {
-    let read = format!("{}_read", t.name);
-    let (role, reader, name, read_name, mark) = (ident(&t.name), ident(&read), literal(&t.name), literal(&read), literal(&format!("temuku {}", t.mark)));
-    // Statements with a password are never logged, also not when they fail.
-    let mut sql = String::from("SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\n") + SAFE_PATH;
-    // A role of these names that does not carry the mark of this database (a hand-made one, or one of an older database of
-    // the same name in a reused volume), one with more rights than a project needs or a member of another role is never
-    // taken over, and neither is a database of this name that its role does not own. Only a superuser sets the comment of
-    // a role; the database is ours through its owner, so its own comment, which its owner can change, is not asked.
-    sql += &format!(
-        "DO $$ BEGIN
-  IF EXISTS (SELECT FROM pg_catalog.pg_roles r WHERE r.rolname IN ({name}, {read_name}) AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
+/// Raises unless each role of `names` (SQL literals) that exists carries the mark of this database, and has no more rights
+/// than a project needs and no other role: a hand-made one, or one of an older database of the same name in a reused
+/// volume, is never taken over. Only a superuser sets the comment of a role.
+pub fn ours(names: &str, mark: &str) -> String {
+    let mark = literal(&format!("temuku {mark}"));
+    format!(
+        "  IF EXISTS (SELECT FROM pg_catalog.pg_roles r WHERE r.rolname IN ({names}) AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
       OR r.rolbypassrls OR pg_catalog.shobj_description(r.oid, 'pg_authid') IS DISTINCT FROM {mark}
       OR EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid))) THEN
     RAISE EXCEPTION 'temuku: a role of this name was not made by Temuku for this database';
   END IF;
-  IF EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = {name} AND datdba IS DISTINCT FROM (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = {name})) THEN
+"
+    )
+}
+
+/// Every statement can run again: what exists stays, the passwords, the attributes and the rights are set again. The
+/// database is `name` unless it is a restored one, which its role owns all the same.
+pub fn sql(t: &Tenant) -> String {
+    let read = format!("{}_read", t.name);
+    let (role, reader, name, read_name, mark) = (ident(&t.name), ident(&read), literal(&t.name), literal(&read), literal(&format!("temuku {}", t.mark)));
+    let db = t.database.as_deref().unwrap_or(&t.name);
+    let (database, db_name) = (ident(db), literal(db));
+    // Statements with a password are never logged, also not when they fail.
+    let mut sql = String::from("SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\n") + SAFE_PATH;
+    // A database of this name that its role does not own is never taken over. The database is ours through its owner, so
+    // its own comment, which its owner can change, is not asked.
+    let owned = format!(
+        "  IF EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = {db_name} AND datdba IS DISTINCT FROM (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = {name})) THEN
     RAISE EXCEPTION 'temuku: a database of this name was not made by Temuku';
   END IF;
-END $$;
 "
     );
+    if t.keep_roles {
+        // Another database of the role stays, or the role is `postgres`: only this one goes, and its roles are not asked.
+        return sql + &format!("DO $$ BEGIN\n{owned}END $$;\nDROP DATABASE IF EXISTS {database} WITH (FORCE);\n");
+    }
+    sql += &format!("DO $$ BEGIN\n{}{owned}END $$;\n", ours(&format!("{name}, {read_name}"), &t.mark));
     if t.drop {
-        sql += &format!("DROP DATABASE IF EXISTS {role} WITH (FORCE);\nDROP ROLE IF EXISTS {reader};\nDROP ROLE IF EXISTS {role};\n");
+        sql += &format!("DROP DATABASE IF EXISTS {database} WITH (FORCE);\nDROP ROLE IF EXISTS {reader};\nDROP ROLE IF EXISTS {role};\n");
         return sql;
     }
     // A role without rights but to log in, owner of its own database only. Nobody else may connect to that database, and
@@ -89,14 +103,14 @@ ALTER ROLE {role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION N
     };
     sql += "\\getenv password TEMUKU_PASSWORD\n";
     sql += &make(&role, &name, "password");
-    sql += &format!("SELECT 'CREATE DATABASE {role} OWNER {role}' WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = {name}) \\gexec\n");
-    sql += &format!("COMMENT ON DATABASE {role} IS {mark};\nREVOKE ALL ON DATABASE {role} FROM PUBLIC;\nREVOKE CONNECT, TEMPORARY ON DATABASE postgres, template1 FROM PUBLIC;\n");
+    sql += &format!("SELECT 'CREATE DATABASE {database} OWNER {role}' WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = {db_name}) \\gexec\n");
+    sql += &format!("COMMENT ON DATABASE {database} IS {mark};\nREVOKE ALL ON DATABASE {database} FROM PUBLIC;\nREVOKE CONNECT, TEMPORARY ON DATABASE postgres, template1 FROM PUBLIC;\n");
     if t.read_password.is_some() {
         sql += "\\getenv read_password TEMUKU_READ_PASSWORD\n";
         sql += &make(&reader, &read_name, "read_password");
         // In the database of the project only as its owner, never as the superuser: its owner can put functions and
         // settings there that run in every session. The image trusts every role on the socket.
-        sql += &format!("GRANT CONNECT ON DATABASE {role} TO {reader};\n\\connect {role} {role}\n{SAFE_PATH}");
+        sql += &format!("GRANT CONNECT ON DATABASE {database} TO {reader};\n\\connect {database} {role}\n{SAFE_PATH}");
         // SELECT on every table of its schemas, also on those that its owner makes later, and nothing else.
         sql += &format!(
             "DO $$ DECLARE s text; BEGIN
@@ -124,7 +138,7 @@ mod tests {
 
     fn tenant(read: bool, drop: bool) -> Tenant {
         let secret = |c: &str| c.repeat(48);
-        Tenant { name: "shop-2".into(), password: if drop { String::new() } else { secret("a") }, read_password: (read && !drop).then(|| secret("b")), mark: "0c".repeat(16), drop }
+        Tenant { name: "shop-2".into(), password: if drop { String::new() } else { secret("a") }, read_password: (read && !drop).then(|| secret("b")), mark: "0c".repeat(16), drop, database: None, keep_roles: false }
     }
 
     fn serving(fake: &Fake) {
@@ -156,6 +170,18 @@ mod tests {
         }
         assert!(!sql(&tenant(false, false)).contains("_read\" WITH"), "no read role unless it is asked for");
         assert!(sql(&tenant(false, true)).contains("DROP DATABASE IF EXISTS \"shop-2\" WITH (FORCE);"));
+        // A restored database: the same role, rights and checks, in the database of that name.
+        let mut moved = tenant(true, false);
+        moved.database = Some("shop-2_restored_20261219".into());
+        let moved = sql(&moved);
+        assert!(moved.contains("WHERE datname = 'shop-2_restored_20261219' AND datdba IS DISTINCT FROM (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'shop-2')"), "{moved}");
+        assert!(moved.contains("\\connect \"shop-2_restored_20261219\" \"shop-2\"\n") && moved.contains("GRANT CONNECT ON DATABASE \"shop-2_restored_20261219\" TO \"shop-2_read\";"));
+        assert!(moved.contains("CREATE DATABASE \"shop-2_restored_20261219\" OWNER \"shop-2\"") && !moved.contains("DATABASE \"shop-2\""), "{moved}");
+        // Only the database, while another one of its role stays.
+        let mut kept = tenant(false, true);
+        (kept.database, kept.keep_roles, kept.mark) = (Some("shop-2_restored_20261219".into()), true, String::new());
+        let kept = sql(&kept);
+        assert!(kept.ends_with("DROP DATABASE IF EXISTS \"shop-2_restored_20261219\" WITH (FORCE);\n") && kept.contains("datdba IS DISTINCT FROM") && !kept.contains("DROP ROLE"), "{kept}");
         assert_eq!(ident("a\"b"), "\"a\"\"b\"");
         assert_eq!(literal("a'b"), "'a''b'");
     }

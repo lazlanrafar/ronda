@@ -56,7 +56,7 @@
       {#each tenants as t (t.id)}
         <li class="flex flex-wrap items-center gap-x-3 gap-y-1">
           <code class="break-all">{t.name ?? `database ${t.redis}`}</code>
-          <span class="text-muted-ink text-xs">{t.project ? `of ${t.project}${t.ready ? '' : ', waits for Apply'}` : 'left over, its project was deleted'}</span>
+          <span class="text-muted-ink text-xs">{t.project ? `of ${t.project}${t.ready ? '' : ', waits for Apply'}` : 'left over, no project uses it'}</span>
           {#if t.name && t.project}
             <Button size="sm" variant="ghost" onclick={() => (asking = { tenant: t, drop: false })}>New password</Button>
           {:else if t.name}

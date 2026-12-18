@@ -26,6 +26,10 @@ pub enum ToDeployer {
     /// pg_dump of each database of a Postgres that Temuku runs, in its running container, encrypted for `recipient` and
     /// uploaded to one GitHub release. Answered with `backup`. Only a hub that knows the answer asks.
     Backup { ask: u32, app: String, backup: Backup },
+    /// One backup file from GitHub, decrypted and given to pg_restore in the running container: into a new database that
+    /// stays, or for the weekly test into a temporary one that is dropped at the end. Answered with `restore`. Only a hub
+    /// that knows the answer asks.
+    Restore { ask: u32, app: String, restore: Restore },
 }
 
 /// The hub made the release; the deployer only uploads to it. The token is for this one job: the deployer keeps it in
@@ -56,6 +60,44 @@ pub struct Dump {
     pub database: String,
     /// `DATABASE.dump.age`, or `DATABASE.HHMMSS.dump.age` for another backup of the same day.
     pub asset: String,
+    /// The owner role, for a database restored from a backup: its name is not that of its role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// The token and the private key are for this one job: wiped from memory when it is dropped, never written anywhere. The
+/// file is downloaded from api.github.com, which sends the deployer on to a GitHub host for files.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Restore {
+    pub repository: String,
+    /// The id of the asset on GitHub.
+    pub asset: u64,
+    pub token: String,
+    /// `AGE-SECRET-KEY-1...`, the private key of the hub's backup key pair.
+    pub identity: String,
+    /// The role that owns the new database and runs pg_restore: `postgres` for a backup of `postgres`.
+    pub owner: String,
+    /// Of that role, as in `Tenant`. Empty for `postgres`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mark: String,
+    /// `NAME_restored_YYYYMMDD`, or with `_N` for another one of that day. None for the weekly test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.identity.zeroize();
+        self.token.zeroize();
+    }
+}
+
+impl fmt::Debug for Restore {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Restore({}, asset {}, owner {}, into {:?})", self.repository, self.asset, self.owner, self.database)
+    }
 }
 
 /// What became of one database. `error` says why it failed, without a value.
@@ -85,11 +127,17 @@ pub struct Tenant {
     /// Drops the database and both roles instead.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drop: bool,
+    /// The database, when it is not `name`: one restored from a backup, owned by the role `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    /// With `drop`: only the database goes, because its role owns another one (or is `postgres`). Needs no mark.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_roles: bool,
 }
 
 impl fmt::Debug for Tenant {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "Tenant({}, drop: {})", self.name, self.drop)
+        write!(f, "Tenant({}, {:?}, drop: {})", self.name, self.database, self.drop)
     }
 }
 
@@ -245,6 +293,14 @@ pub enum FromDeployer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// The answer to `restore`: the tables in the database once pg_restore ended without an error, or why it failed.
+    Restore {
+        ask: u32,
+        #[serde(default)]
+        tables: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 /// Holds no secret and no user name: of a login only whether the server has one.
@@ -377,14 +433,50 @@ pub mod check {
         name(s) && !["postgres", "template0", "template1", "public", "none", "pg"].contains(&s)
     }
 
-    /// A password as the hub makes them, hex only. A drop carries none. The mark is hex too, so it is safe in SQL.
+    /// The one database that the weekly test restores into, dropped at its end. A project name holds no `_`.
+    pub const TEST_DATABASE: &str = "temuku_restore_test";
+
+    /// `NAME_restored_YYYYMMDD` or `NAME_restored_YYYYMMDD_N`, NAME `postgres` or a tenant name: at most 61 bytes, under the
+    /// 63 of Postgres. A tenant name holds no `_`, so it is never one of these.
+    pub fn restored(s: &str) -> bool {
+        let Some((base, rest)) = s.split_once("_restored_") else { return false };
+        let (day, n) = rest.split_once('_').unwrap_or((rest, "1"));
+        let digits = |t: &str, most: usize| (1..=most).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit());
+        (base == "postgres" || tenant_name(base)) && day.len() == 8 && digits(day, 8) && digits(n, 2)
+    }
+
+    /// A password or a mark as the hub makes them, hex only, so it is safe in SQL.
+    fn secret(p: &str) -> bool {
+        (32..=128).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    /// A drop carries no password, and one that keeps the roles no mark: it only drops a database that its role owns, which
+    /// may be `postgres` for a restored copy of `postgres`.
     pub fn tenant(t: &super::Tenant) -> bool {
-        let secret = |p: &String| (32..=128).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        tenant_name(&t.name)
-            && secret(&t.mark)
+        let kept = t.drop && t.keep_roles;
+        (tenant_name(&t.name) || (kept && t.name == "postgres" && t.database.is_some()))
+            && t.database.as_deref().is_none_or(restored)
+            && (t.drop || !t.keep_roles)
+            && (secret(&t.mark) || (kept && t.mark.is_empty()))
             && match t.drop {
                 true => t.password.is_empty() && t.read_password.is_none(),
-                false => secret(&t.password) && t.read_password.iter().all(secret),
+                false => secret(&t.password) && t.read_password.as_deref().is_none_or(secret),
+            }
+    }
+
+    /// The new database is a restored name of its own owner's kind: a backup of `postgres` is restored by the superuser only
+    /// into `postgres_restored_...`, one of a project only by a project role into another name. The weekly test has none.
+    pub fn restore(r: &super::Restore) -> bool {
+        let postgres = r.owner == "postgres";
+        let into = |d: &str| restored(d) && d.starts_with("postgres_restored_") == postgres;
+        repository(&r.repository)
+            && github_token(&r.token)
+            && r.asset > 0
+            && r.identity.starts_with("AGE-SECRET-KEY-1")
+            && r.database.as_deref().is_none_or(into)
+            && match postgres {
+                true => r.mark.is_empty(),
+                false => tenant_name(&r.owner) && secret(&r.mark),
             }
     }
 
@@ -401,7 +493,8 @@ pub mod check {
         token.len() <= 255 && token.strip_prefix("github_pat_").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
     }
 
-    /// `postgres` or the database of a project, each once, each with an asset of its own name that is safe in a URL.
+    /// `postgres` or the database of a project, each once, each with an asset of its own name that is safe in a URL. A
+    /// restored database names its owner role.
     pub fn backup(b: &super::Backup) -> bool {
         let asset = |d: &super::Dump| {
             let middle = d.asset.strip_prefix(&d.database).and_then(|a| a.strip_suffix(".dump.age"));
@@ -412,7 +505,13 @@ pub mod check {
             && github_token(&b.token)
             && b.recipient.starts_with("age1")
             && (1..=100).contains(&b.dumps.len())
-            && b.dumps.iter().all(|d| (d.database == "postgres" || tenant_name(&d.database)) && asset(d) && seen.insert(&d.database))
+            && b.dumps.iter().all(|d| {
+                let named = match &d.owner {
+                    None => d.database == "postgres" || tenant_name(&d.database),
+                    Some(owner) => tenant_name(owner) && restored(&d.database) && !d.database.starts_with("postgres_"),
+                };
+                named && asset(d) && seen.insert(&d.database)
+            })
     }
 
     /// `ghcr.io/acme/shop`: a registry host and one to five path parts, no tag. The short Docker Hub form is not taken.
@@ -546,11 +645,34 @@ mod tests {
             bad.iter().for_each(|s| assert!(!f(s), "{s:?} should fail"));
         }
         let hex = "0a".repeat(24);
-        let t = |password: &str, read: Option<&str>, drop| super::Tenant { name: "shop".into(), password: password.into(), read_password: read.map(String::from), mark: "0b".repeat(16), drop };
+        let t = |password: &str, read: Option<&str>, drop| super::Tenant {
+            name: "shop".into(),
+            password: password.into(),
+            read_password: read.map(String::from),
+            mark: "0b".repeat(16),
+            drop,
+            database: None,
+            keep_roles: false,
+        };
         assert!(tenant(&t(&hex, None, false)) && tenant(&t(&hex, Some(&hex), false)) && tenant(&t("", None, true)));
         assert!(!tenant(&t("", None, false)) && !tenant(&t(&hex, None, true)) && !tenant(&t(&hex, Some("x'y"), false)) && !tenant(&t(&"A".repeat(48), None, false)));
         for mark in ["", "x'y", "temuku"] {
             assert!(!tenant(&super::Tenant { mark: mark.into(), ..t(&hex, None, false) }), "{mark:?}");
+        }
+        // A restored database: its own name, owned by the role; a drop that keeps the roles needs no mark, also for postgres.
+        let restored_db = |name: &str, database: &str, keep_roles: bool, mark: &str| super::Tenant { name: name.into(), database: Some(database.into()), keep_roles, mark: mark.into(), ..t("", None, true) };
+        assert!(tenant(&super::Tenant { database: Some("shop_restored_20261219".into()), ..t(&hex, None, false) }));
+        assert!(tenant(&restored_db("shop", "shop_restored_20261219_2", true, "")) && tenant(&restored_db("postgres", "postgres_restored_20261219", true, "")));
+        assert!(tenant(&restored_db("shop", "shop_restored_20261219", false, &"0b".repeat(16))));
+        for bad in [restored_db("postgres", "postgres_restored_20261219", false, ""), restored_db("shop", "shop", true, ""), restored_db("shop", "shop_restored_x", true, ""), restored_db("shop", "shop_restored_20261219", false, "")] {
+            assert!(!tenant(&bad), "{bad:?}");
+        }
+        assert!(!tenant(&super::Tenant { keep_roles: true, ..t(&hex, None, false) }), "keep_roles only with drop");
+        for good in ["shop_restored_20261219", "shop-2_restored_20261219_2", "postgres_restored_20261219_99", &format!("{}_restored_20261219_99", "a".repeat(40))] {
+            assert!(restored(good) && good.len() <= 63, "{good}");
+        }
+        for bad in ["shop", "shop_restored_2026121", "shop_restored_20261219_", "shop_restored_20261219_100", "shop_restored_20261219_2_3", "template1_restored_20261219", "a_b_restored_20261219", "shop_restored_2026121x", TEST_DATABASE, "\"x\"_restored_20261219"] {
+            assert!(!restored(bad), "{bad}");
         }
         assert!(registry("ghcr.io") && registry("localhost:5000") && !registry("ghcr.io/acme") && !registry("nginx") && !registry(""));
         assert!(digest(&format!("sha256:{}", "0a".repeat(32))));
@@ -559,7 +681,7 @@ mod tests {
 
     #[test]
     fn a_backup_names_only_safe_databases_assets_and_tokens() {
-        let dump = |database: &str, asset: &str| Dump { database: database.into(), asset: asset.into() };
+        let dump = |database: &str, asset: &str| Dump { database: database.into(), asset: asset.into(), owner: None };
         let b = |dumps: Vec<Dump>| Backup { recipient: "age1abc".into(), repository: "acme/backups".into(), release: 7, token: "github_pat_11A_b".into(), dumps };
         assert!(check::backup(&b(vec![dump("postgres", "postgres.dump.age"), dump("shop-2", "shop-2.031500.dump.age")])));
         for bad in [
@@ -582,9 +704,60 @@ mod tests {
         for (good, bad) in [("acme/backups", "acme"), ("my-org/db.backups_2", "acme/.."), ("a/b", "-acme/b"), ("A1/.github", "acme/b?x=1")] {
             assert!(repository(good) && !repository(bad), "{good} {bad}");
         }
-        assert!(!format!("{:?}", ToDeployer::Backup { ask: 1, app: "db".into(), backup: ok }).contains("github_pat"));
+        assert!(!format!("{:?}", ToDeployer::Backup { ask: 1, app: "db".into(), backup: ok.clone() }).contains("github_pat"));
+        // A restored database is dumped as its owner, which is named.
+        let owned = |database: &str, owner: Option<&str>| b(vec![Dump { database: database.into(), asset: format!("{database}.dump.age"), owner: owner.map(String::from) }]);
+        assert!(check::backup(&owned("shop_restored_20261219", Some("shop"))));
+        for (database, owner) in [("shop_restored_20261219", None), ("shop", Some("blog")), ("postgres_restored_20261219", Some("shop")), ("shop_restored_20261219", Some("postgres"))] {
+            assert!(!check::backup(&owned(database, owner)), "{database} {owner:?}");
+        }
         // An older hub's answer reader: an answer without dumps still reads.
         assert_eq!(serde_json::from_str::<FromDeployer>(r#"{"type":"backup","ask":3,"error":"x"}"#).unwrap(), FromDeployer::Backup { ask: 3, dumps: vec![], error: Some("x".into()) });
+    }
+
+    #[test]
+    fn a_restore_names_its_owner_and_never_shows_a_secret() {
+        let r = |owner: &str, mark: &str, database: Option<&str>| Restore {
+            repository: "acme/backups".into(),
+            asset: 7,
+            token: "github_pat_11A_b".into(),
+            identity: "AGE-SECRET-KEY-1QQQ".into(),
+            owner: owner.into(),
+            mark: mark.into(),
+            database: database.map(String::from),
+        };
+        let mark = "0b".repeat(16);
+        for good in [r("shop", &mark, Some("shop_restored_20261219")), r("shop", &mark, None), r("postgres", "", Some("postgres_restored_20261219_2")), r("postgres", "", None)] {
+            assert!(check::restore(&good), "{good:?}");
+        }
+        for bad in [
+            r("postgres", "", Some("shop_restored_20261219")),
+            r("shop", &mark, Some("postgres_restored_20261219")),
+            r("shop", "", None),
+            r("postgres", &mark, None),
+            r("pg_read", &mark, None),
+            r("shop", &mark, Some("shop")),
+            r("shop", &mark, Some(TEST_DATABASE)),
+        ] {
+            assert!(!check::restore(&bad), "{bad:?}");
+        }
+        let mut bad = r("shop", &mark, None);
+        bad.token = "ghp_x".into();
+        assert!(!check::restore(&bad));
+        bad = r("shop", &mark, None);
+        bad.identity = "age1abc".into();
+        assert!(!check::restore(&bad));
+        bad = r("shop", &mark, None);
+        bad.asset = 0;
+        assert!(!check::restore(&bad));
+        let asked = ToDeployer::Restore { ask: 1, app: "db".into(), restore: r("shop", &mark, None) };
+        let shown = format!("{asked:?}");
+        assert!(!shown.contains("github_pat") && !shown.contains("AGE-SECRET"), "{shown}");
+        assert_eq!(serde_json::from_str::<ToDeployer>(&serde_json::to_string(&asked).unwrap()).unwrap(), asked);
+        assert_eq!(serde_json::from_str::<FromDeployer>(r#"{"type":"restore","ask":3,"error":"x"}"#).unwrap(), FromDeployer::Restore { ask: 3, tables: 0, error: Some("x".into()) });
+        // Nothing new is sent when it is not used, so a tenant job reads as before.
+        let plain = Tenant { name: "shop".into(), password: String::new(), read_password: None, mark: mark.clone(), drop: true, database: None, keep_roles: false };
+        assert_eq!(serde_json::to_value(&plain).unwrap(), serde_json::json!({ "name": "shop", "mark": mark, "drop": true }));
     }
 
     #[test]

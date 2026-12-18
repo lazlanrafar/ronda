@@ -206,6 +206,7 @@ async fn foreign_ids_look_like_missing_ones() {
             p if p.ends_with("/action") => json!({ "action": "stop" }),
             p if p.ends_with("/token") => json!({ "days": 1 }),
             p if p.ends_with("/backups") => json!({ "keep": 14 }),
+            p if p.ends_with("/restore") => json!({ "run": "1", "database": "postgres" }),
             _ => json!({ "name": "x" }),
         };
         for id in ["999", "x"] {

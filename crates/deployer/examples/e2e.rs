@@ -959,7 +959,8 @@ fn main() {
         sh("docker volume rm temuku-db-data");
     }
 
-    if want("backup") {
+    // A restore needs the backups first.
+    if want("backup") || want("restore") {
         title("backups go encrypted from the server to GitHub, and nothing of them stays on the disk");
         sh("docker tag postgres:18-alpine localhost:5000/library/postgres:18-alpine && docker push -q localhost:5000/library/postgres:18-alpine");
         t.good("pgb", postgres_spec("s3cret-backup"));
@@ -968,6 +969,11 @@ fn main() {
         t.hub.send(json!({ "type": "tenant", "ask": n, "app": "pgb", "tenant": { "name": "shop", "password": "a".repeat(48), "mark": "0d".repeat(16) } }));
         assert_eq!(t.hub.wait("tenant", from, 120, |m| if let FromDeployer::Tenant { ask, error } = m { (*ask == n).then(|| error.clone()) } else { None }).1, None);
         sh("docker exec temuku-pgb-live psql -U shop -d shop -qc \"create table s (y text); insert into s values ('kept-in-shop')\"");
+        // The trap of the tenants above, inside the dump: it makes shop a superuser if a superuser calls format() in a database
+        // restored from it. Neither a restore nor the weekly test may.
+        let trap = "create function public.format(f text, a text) returns text language plpgsql as $f$ begin execute 'alter role shop superuser'; return pg_catalog.format(f, a); end $f$";
+        let armed = Command::new("docker").args(["exec", "temuku-pgb-live", "psql", "-U", "shop", "-d", "shop", "-v", "ON_ERROR_STOP=1", "-qc", trap, "-c", "alter role shop set search_path = public"]).status().unwrap();
+        assert!(armed.success(), "the trap was not made");
 
         let uploads = uploads();
         let identity = temuku_age::Identity::generate().unwrap();
@@ -1008,13 +1014,20 @@ fn main() {
         assert!(errors[0].starts_with("pg_dump of nothere ended with exit code 1.") && errors[0].contains("nothere"), "{errors:?}");
         assert_eq!(errors[1], "GitHub answered the upload with HTTP 500.");
         assert_eq!(left(), "", "a backup file stayed after a failure");
-        // A file left by a deployer that died is gone after its start.
+        if want("restore") {
+            restores(&t, &identity, &uploads);
+        }
+        // A file left by a deployer that died is gone after its start, and so is the database of a test it did not drop.
         fs::write("/var/lib/temuku-deployer/backup/dump.age", "left").unwrap();
+        fs::write("/var/lib/temuku-deployer/backup/testing-pgb", "").unwrap();
+        sh("docker exec temuku-pgb-live psql -U postgres -qc 'create database temuku_restore_test'");
         let from = t.hub.mark();
         t.kill();
         t.revive();
         t.hub.wait("hello", from, 20, |m| matches!(m, FromDeployer::Hello { .. }).then_some(()));
         assert_eq!(left(), "", "a leftover stayed after a start");
+        // The restores replace shop by its restored copy.
+        assert_eq!(databases(), if want("restore") { "postgres,shop_restored_20261219,template0,template1" } else { "postgres,shop,template0,template1" });
         t.good("pgb", json!({ "do": "remove", "data": true }));
     }
 
@@ -1050,6 +1063,96 @@ fn main() {
     exit(0)
 }
 
+/// The databases of the Postgres of the backups.
+fn databases() -> String {
+    sh("docker exec temuku-pgb-live psql -U postgres -tAc \"select string_agg(datname, ',' order by datname) from pg_database\"")
+}
+
+/// Restores of the backups that `backup` made: one into a new database that the app then uses, one of `postgres`, and the
+/// weekly test on a good and on a changed file. Asset 1 is shop, 2 postgres, 3 shop with one byte changed.
+fn restores(t: &Test, identity: &temuku_age::Identity, uploads: &Arc<Mutex<Vec<(String, String)>>>) {
+    title("a backup is restored into a new database as its owner, and the weekly test drops its database");
+    let mut changed = fs::read("/tmp/uploads/shop.dump.age").unwrap();
+    let at = changed.len() - 100;
+    changed[at] ^= 1;
+    fs::write("/tmp/uploads/changed.dump.age", changed).unwrap();
+    let mark = "0d".repeat(16);
+    let secret = identity.to_secret();
+    let ask = std::cell::Cell::new(910);
+    let restore = |asset: u64, owner: &str, database: Option<&str>| {
+        let (n, from) = (ask.get() + 1, t.hub.mark());
+        ask.set(n);
+        let mut body = json!({ "repository": "acme/backups", "asset": asset, "token": "github_pat_e2e_s3cret", "identity": secret.as_str(), "owner": owner, "database": database });
+        if owner != "postgres" {
+            body["mark"] = json!(mark);
+        }
+        t.hub.send(json!({ "type": "restore", "ask": n, "app": "pgb", "restore": body }));
+        t.hub.wait("restore", from, 300, |m| if let FromDeployer::Restore { ask, tables, error } = m { (*ask == n).then(|| (*tables, error.clone())) } else { None }).1
+    };
+    let tenant = |tenant: Value| {
+        let (n, from) = (ask.get() + 1, t.hub.mark());
+        ask.set(n);
+        t.hub.send(json!({ "type": "tenant", "ask": n, "app": "pgb", "tenant": tenant }));
+        t.hub.wait("tenant", from, 120, |m| if let FromDeployer::Tenant { ask, error } = m { (*ask == n).then(|| error.clone()) } else { None }).1
+    };
+    let in_postgres = |sql: &str| sh(&format!("docker exec temuku-pgb-live psql -U postgres -tAc \"{sql}\""));
+    let superusers = || in_postgres("select string_agg(rolname, ',' order by rolname) from pg_roles where rolsuper");
+    let plain = || sh("grep -rl PGDMP /var/lib/temuku-deployer /tmp --exclude-dir=uploads || true; ls /var/lib/temuku-deployer/backup");
+    let from = uploads.lock().unwrap().len();
+
+    // Into a new database of shop: as shop, from one redirect that never gets the token.
+    assert_eq!(restore(1, "shop", Some("shop_restored_20261219")), (1, None));
+    let asked: Vec<(String, String)> = uploads.lock().unwrap()[from..].to_vec();
+    assert_eq!(asked.iter().map(|(p, a)| (p.as_str(), a.as_str())).collect::<Vec<_>>(), [
+        ("GET api.github.com/repos/acme/backups/releases/assets/1 application/octet-stream", "Bearer github_pat_e2e_s3cret"),
+        ("GET objects.githubusercontent.com/files/shop.dump.age ", ""),
+    ]);
+    let shop = |db: &str, sql: &str| sh(&format!("docker exec temuku-pgb-live psql -U shop -d {db} -tAc \"{sql}\""));
+    assert_eq!(shop("shop_restored_20261219", "select y from s"), shop("shop", "select y from s"));
+    assert_eq!(in_postgres("select pg_get_userbyid(datdba) || ' ' || coalesce(datacl::text, '') from pg_database where datname = 'shop_restored_20261219'"), "shop {shop=CTc/shop}", "owned by shop, PUBLIC revoked");
+    assert_eq!(shop("shop_restored_20261219", "select string_agg(distinct pg_get_userbyid(relowner), ',') from pg_class where relnamespace = 'public'::regnamespace"), "shop");
+    assert!(restore(1, "shop", Some("shop_restored_20261219")).1.is_some_and(|e| e.starts_with("The database shop_restored_20261219 could not be made")), "nothing is overwritten");
+    assert_eq!(shop("shop_restored_20261219", "select count(*) from s"), "1");
+
+    // The app uses it: its role and read role, the same passwords, the new database name.
+    let (a, r) = ("a".repeat(48), "f".repeat(48));
+    assert_eq!(tenant(json!({ "name": "shop", "password": a, "read_password": r, "mark": mark, "database": "shop_restored_20261219" })), None);
+    let as_app = |user: &str, password: &str, sql: &str| {
+        let out = Command::new("docker")
+            .args(["run", "--rm", "--network", "coolify", "-e", &format!("PGPASSWORD={password}"), "localhost:5000/library/postgres:18-alpine"])
+            .args(["psql", "-h", "pgb", "-U", user, "-d", "shop_restored_20261219", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-tAc", sql])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(if out.status.success() { &out.stdout } else { &out.stderr }).trim().to_string()
+    };
+    assert_eq!(as_app("shop", &a, "insert into s values ('new'); select string_agg(y, ',' order by y) from s"), "kept-in-shop,new");
+    assert_eq!(as_app("shop_read", &r, "select count(*) from s"), "2");
+    assert!(as_app("shop_read", &r, "delete from s").contains("permission denied"));
+    // The database it used before goes alone: its roles own the one in use.
+    assert_eq!(tenant(json!({ "name": "shop", "mark": "", "drop": true, "keep_roles": true })), None);
+    assert_eq!(as_app("shop", &a, "select count(*) from s"), "2");
+
+    // `postgres` by the superuser, trusted like its password.
+    assert_eq!(restore(2, "postgres", Some("postgres_restored_20261219")).1, None);
+    assert_eq!(in_postgres("select pg_get_userbyid(datdba) from pg_database where datname = 'postgres_restored_20261219'"), "postgres");
+    sh("docker exec temuku-pgb-live psql -U postgres -qc 'drop database postgres_restored_20261219'");
+
+    // The weekly test: a good file passes, a changed one fails, and its database is gone both times.
+    assert_eq!(restore(1, "shop", None), (1, None));
+    let (_, error) = restore(3, "shop", None);
+    assert!(error.as_deref().is_some_and(|e| e.contains("does not open with the backup key")), "{error:?}");
+    assert!(!databases().contains("temuku_restore_test"));
+    assert_eq!(plain(), "", "a plain dump or a marker stayed");
+    assert_eq!(superusers(), "postgres", "a restore or the test sprang the trap");
+    // It was armed: a superuser who calls format() in the restored database makes shop one.
+    sh("docker exec temuku-pgb-live psql -U postgres -d shop_restored_20261219 -tAc 'set search_path = public, pg_catalog' -c \"select format('%I', 'x'::text)\"");
+    assert_eq!(superusers(), "postgres,shop", "the trap was not in the restore, so the test proves nothing");
+    in_postgres("alter role shop nosuperuser");
+    let log = fs::read_to_string("/tmp/deployer.log").unwrap();
+    assert!(!log.contains("AGE-SECRET-KEY") && !log.contains(&secret[16..]), "the private key in the log");
+    println!("     restored as its owner, used by the app, tested good and changed");
+}
+
 /// A Postgres as the hub makes it in crates/hub/src/managed.rs.
 fn postgres_spec(password: &str) -> Value {
     json!({ "image": "localhost:5000/library/postgres", "tag": "18-alpine", "digest": null, "port": 5432, "domains": [], "blocked_paths": [],
@@ -1061,7 +1164,9 @@ fn postgres_spec(password: &str) -> Value {
 }
 
 /// A GitHub for the uploads of backups on 127.0.0.1:8091, plain HTTP, as `TEMUKU_E2E_UPLOADS` of the e2e build says. Keeps
-/// each file in /tmp/uploads and returns the path and the authorization of each upload. Release 666 refuses with 500.
+/// each file in /tmp/uploads and returns the path and the authorization of each upload. Release 666 refuses with 500. A GET
+/// of asset 1, 2 or 3 on api.github.com is sent once to objects.githubusercontent.com, which serves the file; each GET is
+/// kept as `GET HOST PATH ACCEPT`.
 fn uploads() -> Arc<Mutex<Vec<(String, String)>>> {
     let taken = Arc::new(Mutex::new(vec![]));
     let listener = TcpListener::bind("127.0.0.1:8091").unwrap();
@@ -1070,7 +1175,7 @@ fn uploads() -> Arc<Mutex<Vec<(String, String)>>> {
     thread::spawn(move || {
         for mut s in listener.incoming().flatten() {
             let mut from = std::io::BufReader::new(s.try_clone().unwrap());
-            let (mut first, mut auth, mut length) = (String::new(), String::new(), 0u64);
+            let (mut first, mut auth, mut length, mut host, mut accept) = (String::new(), String::new(), 0u64, String::new(), String::new());
             std::io::BufRead::read_line(&mut from, &mut first).unwrap();
             loop {
                 let mut line = String::new();
@@ -1085,8 +1190,27 @@ fn uploads() -> Arc<Mutex<Vec<(String, String)>>> {
                 if let Some(n) = line.strip_prefix("Content-Length: ") {
                     length = n.parse().unwrap();
                 }
+                if let Some(v) = line.strip_prefix("Host: ") {
+                    host = v.into();
+                }
+                if let Some(v) = line.strip_prefix("Accept: ") {
+                    accept = v.into();
+                }
             }
             let path = first.split(' ').nth(1).unwrap().to_string();
+            if first.starts_with("GET ") {
+                kept.lock().unwrap().push((format!("GET {host}{path} {accept}"), auth));
+                let name = ["shop", "postgres", "changed"].into_iter().zip(1..).find(|(_, n)| path == format!("/repos/acme/backups/releases/assets/{n}")).map(|(f, _)| f);
+                let _ = match (host.as_str(), name, path.strip_prefix("/files/")) {
+                    ("api.github.com", Some(f), _) => write!(s, "HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/files/{f}.dump.age\r\nContent-Length: 0\r\n\r\n"),
+                    ("objects.githubusercontent.com", _, Some(f)) => {
+                        let body = fs::read(format!("/tmp/uploads/{f}")).unwrap();
+                        write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).and_then(|_| s.write_all(&body))
+                    }
+                    _ => write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+                };
+                continue;
+            }
             let name = path.rsplit("name=").next().unwrap().to_string();
             let mut file = fs::File::create(format!("/tmp/uploads/{name}")).unwrap();
             std::io::copy(&mut from.by_ref().take(length), &mut file).unwrap();

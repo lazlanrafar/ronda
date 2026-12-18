@@ -549,6 +549,27 @@ pub async fn drop_tenant(State(app): State<Shared>, Extension(user): Extension<U
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A database restored from a backup becomes that of the project whose role owns it, once its name is typed. The database
+/// it used is left over. That project's apps wait to be applied with the new database name.
+pub async fn use_tenant(State(app): State<Shared>, Extension(user): Extension<User>, Path((id, tenant)): Path<(String, String)>, Body(body): Body<Typed>) -> Result<Json<Waiting>, ApiError> {
+    let job = app
+        .blocking(move |app| {
+            let mut conn = app.conn();
+            let tx = conn.transaction()?;
+            let row = managed_db(&tx, user, &id)?;
+            let job = tenants::use_restored(app, &tx, &row, &tenant, &body.name)?;
+            let (by, what) = (actor(&tx, user)?, format!("the restored database {} is used from now on", job.name()));
+            deploy::note(&tx, row.server_id, Some(&row.title()), &by, &what, app.now())?;
+            deploy::tell(&tx, row.server_id, Some(&row.title()), &by, &what, "env", app.now())?;
+            tx.commit()?;
+            Ok(job)
+        })
+        .await?;
+    let different = tenants::run(&app, vec![job]).await?;
+    let users = app.blocking(move |app| different.iter().map(|other| deploy::find(&app.conn(), user, &other.to_string()).map(|r| r.title())).collect()).await?;
+    Ok(Json(Waiting { users }))
+}
+
 // ---- deploys
 
 pub async fn deploys(

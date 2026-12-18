@@ -596,18 +596,38 @@ impl Read for Output {
     }
 }
 
+/// Its stdin, when it was made with one.
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.frames.from.get_mut().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Output {
     /// Once stdout ended: the exit code, and the start of stderr for the reason of a failure.
     pub fn end(self) -> Result<(i64, String)> {
         let said = clean(&String::from_utf8_lossy(self.frames.stderr.as_deref().unwrap_or_default()));
         Ok((exit_code(&self.id, QUICK)?, said))
     }
+
+    /// Closes its stdin and waits at most `limit` for the command to end, its stdout thrown away.
+    pub fn close(mut self, limit: Duration) -> Result<(i64, String)> {
+        let s = self.frames.from.get_ref();
+        s.shutdown(std::net::Shutdown::Write)?;
+        s.set_read_timeout(Some(limit))?;
+        std::io::copy(&mut self, &mut std::io::sink())?;
+        self.end()
+    }
 }
 
-/// Runs a command in a running container without a shell and streams its stdout. A stream that is silent for `silence`
-/// ends with an error.
-pub fn exec_output(name: &str, cmd: &[String], silence: Duration) -> Result<Output> {
-    let id = new_exec(name, cmd, &[], false, true)?;
+/// Runs a command in a running container without a shell and streams its stdout, and with `stdin` what is written to it.
+/// A stream that is silent for `silence` ends with an error.
+pub fn exec_output(name: &str, cmd: &[String], stdin: bool, silence: Duration) -> Result<Output> {
+    let id = new_exec(name, cmd, &[], stdin, true)?;
     let answer = open("POST", &format!("/exec/{id}/start"), UPGRADE, Some(br#"{"Detach":false,"Tty":false}"#.to_vec()), silence)?;
     Ok(Output { id, frames: Frames { from: answer.body, left: 0, kind: 1, stderr: Some(Vec::new()) } })
 }

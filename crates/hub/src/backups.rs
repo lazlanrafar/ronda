@@ -126,6 +126,14 @@ pub fn target(app: &App, conn: &Connection) -> Result<Option<Target>, ApiError> 
     Ok(Some(Target { repository, token, recipient }))
 }
 
+/// The private key, for a restore or the weekly test (D43): it goes only into that job's message to the deployer.
+pub fn identity(app: &App, conn: &Connection) -> Result<Zeroizing<String>, ApiError> {
+    let sealed: Option<Vec<u8>> = conn.query_row("SELECT backup_identity FROM settings", [], |r| r.get(0))?;
+    let sealed = sealed.ok_or_else(|| ApiError::conflict("backups_not_set", "Connect a GitHub repository for backups in the hub settings first."))?;
+    let plain = Zeroizing::new(vault::open(app, conn, IDENTITY, &sealed)?);
+    Ok(Zeroizing::new(std::str::from_utf8(&plain).map_err(|_| ApiError::internal("read the backup key", "it is damaged"))?.to_owned()))
+}
+
 /// `what` holds names, never a value.
 fn tell(conn: &Connection, by: &str, what: &str, now: i64) -> rusqlite::Result<usize> {
     let message = format!("Backups: {what} (by {by})");

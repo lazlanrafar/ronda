@@ -3,10 +3,14 @@
 //! open, then uploaded to the GitHub release that the hub made. The plain dump is only ever in memory, 64 KiB at a time,
 //! and nothing of a backup stays on the disk, however the deployer ends. The token of the job stays in memory and goes
 //! only to uploads.github.com, over TLS with GitHub's certificate checked.
+//!
+//! A restore (D44) goes the other way without a disk: the file comes from api.github.com, through age with the private key
+//! of the hub, into the stdin of pg_restore in the running container. It goes into a new database, never over one.
 use crate::{
     docker,
     job::Deployer,
     state::{self, Folder},
+    tenant::{ident, literal, ours, PSQL, SAFE_PATH},
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,12 +20,20 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use temuku_age::{Recipient, Zeroizing};
-use temuku_proto::deploy::{check, Backup, Dumped, FromDeployer};
+use temuku_age::{Identity, Recipient, Zeroizing};
+use temuku_proto::deploy::{check, Backup, Dumped, FromDeployer, Restore};
 
-/// The one host that ever gets the token.
-#[cfg_attr(any(test, feature = "e2e"), allow(dead_code))]
+/// The hosts that ever get the token: uploads go to one, downloads are asked from the other.
 const UPLOADS: &str = "uploads.github.com";
+const API: &str = "api.github.com";
+/// Where api.github.com sends the download of a file, to a signed URL. The one hop goes only to these, without the token.
+const FILE_HOSTS: [&str; 3] = ["objects.githubusercontent.com", "release-assets.githubusercontent.com", "github-releases.githubusercontent.com"];
+/// After its stdin ended, pg_restore still builds the indexes and checks the keys.
+const RESTORE_END: Duration = Duration::from_secs(3 * 3600);
+/// Of psql that makes or drops a database, and of the count of tables.
+const PSQL_LIMIT: Duration = Duration::from_secs(120);
+/// `backup/testing-APP` while the weekly test of APP has its temporary database.
+const TESTING: &str = "testing-";
 /// GitHub takes a file under 2 GiB.
 const MAX_FILE: u64 = 2 << 30;
 /// The disk keeps at least this much room for the database. Looked at every 64 MiB.
@@ -46,17 +58,11 @@ impl Deployer {
         let recipient = (check::name(app) && check::backup(b)).then(|| b.recipient.parse::<Recipient>().ok()).flatten();
         let to = recipient.ok_or("The hub asked for a backup with a name, a key or a token that is not allowed.")?;
         let Ok(_one) = self.backing.try_lock() else { return Err("Another backup runs on this server. Try again when it ends.".into()) };
-        // The lock of the app only to find its container: a deploy of the database never waits for a dump.
-        let container = {
-            let folder = Folder::lock(&self.cfg.state, app).map_err(|e| format!("The state of {app} cannot be read ({e})."))?;
-            let current = folder.load().ok().and_then(|s| s.current).ok_or_else(|| format!("{app} was not deployed yet."))?;
-            let running = docker::find(app, current.job).map_err(|e| e.to_string())?.filter(|c| c.state == "running");
-            running.ok_or_else(|| format!("{app} does not run. Start it, then try again."))?.id
-        };
+        let container = serving(&self.cfg.state, app)?;
         Ok(b.dumps
             .iter()
             .map(|d| {
-                let done = self.dump(&container, &d.database, &to).and_then(|(mut file, bytes)| upload(b, &d.asset, &mut file, bytes).map(|()| bytes));
+                let done = self.dump(&container, &d.database, d.owner.as_deref(), &to).and_then(|(mut file, bytes)| upload(b, &d.asset, &mut file, bytes).map(|()| bytes));
                 match done {
                     Ok(bytes) => Dumped { database: d.database.clone(), bytes, error: None },
                     Err(e) => Dumped { database: d.database.clone(), bytes: 0, error: Some(e) },
@@ -69,11 +75,11 @@ impl Deployer {
     /// of a project as its owner, never as the superuser, because its owner can put functions and settings there that run
     /// in every session. The image trusts every role on its socket. Names passed `check::backup`, so neither is an option
     /// or a connection string.
-    fn dump(&self, container: &str, database: &str, to: &Recipient) -> Result<(File, u64), String> {
+    fn dump(&self, container: &str, database: &str, owner: Option<&str>, to: &Recipient) -> Result<(File, u64), String> {
         let file = spool(&self.cfg.state).map_err(|e| format!("No file for the backup can be made in {} ({e}).", self.cfg.state.display()))?;
-        let user = if database == "postgres" { "postgres" } else { database };
+        let user = owner.unwrap_or(database);
         let cmd = ["pg_dump", "--format=custom", "--no-password", LOCK_WAIT].map(String::from).into_iter().chain([format!("--username={user}"), format!("--dbname={database}")]).collect::<Vec<_>>();
-        let mut out = docker::exec_output(container, &cmd, SILENCE).map_err(|e| format!("pg_dump could not run. {e}."))?;
+        let mut out = docker::exec_output(container, &cmd, false, SILENCE).map_err(|e| format!("pg_dump could not run. {e}."))?;
         let mut capped = Capped { to: BufWriter::with_capacity(256 << 10, &file), fd: file.as_raw_fd(), written: 0, looked: 0, stop: None };
         let encrypted = temuku_age::encrypt(to, &mut out, &mut capped);
         let (written, stop) = (capped.written, capped.stop.take());
@@ -88,6 +94,222 @@ impl Deployer {
         }
         encrypted.map_err(|e| format!("The backup of {database} could not be written ({e})."))?;
         Ok((file, written))
+    }
+
+    pub fn restore(self: &Arc<Self>, ask: u32, app: String, restore: Restore) {
+        // The token and the key are wiped when `restore` goes, with this closure.
+        self.answer(move |d| match d.run_restore(&app, &restore) {
+            Ok(tables) => FromDeployer::Restore { ask, tables, error: None },
+            Err(e) => FromDeployer::Restore { ask, tables: 0, error: Some(e) },
+        });
+    }
+
+    /// One backup file into a new database of its owner, or for the weekly test into `TEST_DATABASE`, which is dropped on
+    /// every path, as is a new database whose restore failed. Returns the tables it holds.
+    pub fn run_restore(&self, app: &str, r: &Restore) -> Result<u64, String> {
+        let key = (check::name(app) && check::restore(r)).then(|| r.identity.parse::<Identity>().ok()).flatten();
+        let key = key.ok_or("The hub asked for a restore with a name, a key or a token that is not allowed.")?;
+        let Ok(_one) = self.backing.try_lock() else { return Err("Another backup or restore runs on this server. Try again when it ends.".into()) };
+        let container = serving(&self.cfg.state, app)?;
+        let (into, test) = (r.database.as_deref().unwrap_or(check::TEST_DATABASE), r.database.is_none());
+        let testing = self.cfg.state.join("backup").join(format!("{TESTING}{app}"));
+        if test {
+            state::private_dir(testing.parent().unwrap_or(&self.cfg.state)).and_then(|()| File::create(&testing)).map_err(|e| format!("No file can be made in {} ({e}).", self.cfg.state.display()))?;
+        }
+        let made = psql(&container, &made(r, into)).map_err(|e| format!("The database {into} could not be made: {e} A database of that name may be there already, or the role {} was not made by Temuku.", r.owner));
+        let restored = made.clone().and_then(|()| restore_into(&container, r, &key, into)).and_then(|()| tables(&container, &r.owner, into));
+        if test || (made.is_ok() && restored.is_err()) {
+            if let Err(e) = psql(&container, &format!("{SAFE_PATH}DROP DATABASE IF EXISTS {} WITH (FORCE);\n", ident(into))) {
+                return Err(format!("{} The database {into} could not be dropped: {e}", restored.err().unwrap_or_default()).trim_start().to_string());
+            }
+            let _ = fs::remove_file(&testing);
+        }
+        restored
+    }
+}
+
+/// The container of the version of `app` that serves, while it runs. The lock of the app only to find it: a deploy of the
+/// database never waits for a dump or a restore.
+fn serving(state: &Path, app: &str) -> Result<String, String> {
+    let folder = Folder::lock(state, app).map_err(|e| format!("The state of {app} cannot be read ({e})."))?;
+    let current = folder.load().ok().and_then(|s| s.current).ok_or_else(|| format!("{app} was not deployed yet."))?;
+    let running = docker::find(app, current.job).map_err(|e| e.to_string())?.filter(|c| c.state == "running");
+    Ok(running.ok_or_else(|| format!("{app} does not run. Start it, then try again."))?.id)
+}
+
+/// psql as the superuser in `postgres`, the SQL on its stdin. Never in a database whose content came from a dump.
+fn psql(container: &str, sql: &str) -> Result<(), String> {
+    match docker::exec(container, &PSQL.map(String::from), &[], Some(sql.as_bytes()), PSQL_LIMIT) {
+        Ok(0) => Ok(()),
+        Ok(code) => Err(format!("psql ended with exit code {code}: Postgres refused a statement.")),
+        Err(e) => Err(format!("psql could not run. {e}.")),
+    }
+}
+
+/// An empty database of the owner from template0, so nothing of template1 comes along, that no other role may connect
+/// to. A project role must carry the mark of its database and no more rights than a project needs: pg_restore runs as
+/// that role, so one that somebody made a superuser is refused here.
+fn made(r: &Restore, into: &str) -> String {
+    let (owner, database) = (ident(&r.owner), ident(into));
+    let mut sql = SAFE_PATH.to_string();
+    if r.owner != "postgres" {
+        let gone = format!("  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = {}) THEN\n    RAISE EXCEPTION 'temuku: the role is gone';\n  END IF;\n", literal(&r.owner));
+        sql += &format!("DO $$ BEGIN\n{}{gone}END $$;\n", ours(&literal(&r.owner), &r.mark));
+    }
+    if r.database.is_none() {
+        sql += &format!("DROP DATABASE IF EXISTS {database} WITH (FORCE);\n");
+    }
+    sql + &format!("CREATE DATABASE {database} OWNER {owner} TEMPLATE template0;\nREVOKE ALL ON DATABASE {database} FROM PUBLIC;\n")
+}
+
+/// The file through age into pg_restore, connected as the owner (for `postgres` as the superuser, whose own data it is),
+/// in one transaction: a file that is cut short, changed or not for this key leaves the database empty. Sequential and
+/// from stdin, so the plain dump is only ever in memory, 64 KiB at a time.
+fn restore_into(container: &str, r: &Restore, key: &Identity, into: &str) -> Result<(), String> {
+    let body = download(r)?;
+    let cmd = ["pg_restore", "--no-owner", "--no-privileges", "--single-transaction", "--exit-on-error", "--no-password"].map(String::from);
+    let cmd = cmd.into_iter().chain([format!("--username={}", r.owner), format!("--dbname={into}")]).collect::<Vec<_>>();
+    let mut input = docker::exec_output(container, &cmd, true, SILENCE).map_err(|e| format!("pg_restore could not run. {e}."))?;
+    let fed = temuku_age::decrypt(key, body, &mut input);
+    let (code, said) = input.close(RESTORE_END).map_err(|e| format!("pg_restore did not end. {e}."))?;
+    let why = match fed {
+        Ok(()) if code == 0 => return Ok(()),
+        Ok(()) => String::new(),
+        Err(temuku_age::Error::Invalid(why)) => format!("The backup file does not open with the backup key: {why}."),
+        Err(temuku_age::Error::Io(e)) => format!("The restore broke off ({e})."),
+    };
+    let ended = if code == 0 { String::new() } else { format!(" pg_restore ended with exit code {code}. {said}") };
+    Err(format!("{why}{ended}").trim().to_string())
+}
+
+/// The tables of the restored database, counted as its owner. A dump of a database without a table restores to none.
+fn tables(container: &str, owner: &str, database: &str) -> Result<u64, String> {
+    const COUNT: &str = "SET search_path = pg_catalog, pg_temp; SELECT pg_catalog.count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE c.relkind IN ('r', 'p') AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%'";
+    let cmd = ["psql", "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1"].map(String::from);
+    let cmd = cmd.into_iter().chain([format!("--username={owner}"), format!("--dbname={database}"), "-c".into(), COUNT.into()]).collect::<Vec<_>>();
+    let mut out = docker::exec_output(container, &cmd, false, PSQL_LIMIT).map_err(|e| format!("psql could not run. {e}."))?;
+    let mut text = String::new();
+    let read = Read::by_ref(&mut out).take(64).read_to_string(&mut text);
+    let (code, said) = out.end().map_err(|e| format!("psql did not end. {e}."))?;
+    match (read, code, text.trim().parse()) {
+        (Ok(_), 0, Ok(n)) => Ok(n),
+        _ => Err(format!("The tables of {database} could not be counted: psql ended with exit code {code}. {said}").trim().to_string()),
+    }
+}
+
+/// Drops the temporary database of a weekly test that a deployer which died left behind, and only that one. At the start,
+/// before the hub can ask for anything.
+pub fn drop_tests(state: &Path) {
+    let Ok(dir) = fs::read_dir(state.join("backup")) else { return };
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(app) = name.strip_prefix(TESTING).filter(|a| check::name(a)) else { continue };
+        let dropped = serving(state, app).and_then(|c| psql(&c, &format!("{SAFE_PATH}DROP DATABASE IF EXISTS {} WITH (FORCE);\n", ident(check::TEST_DATABASE))));
+        match dropped {
+            Ok(()) => drop(fs::remove_file(entry.path())),
+            // The next test drops it first.
+            Err(e) => eprintln!("the temporary database of a test of {app} stays for now: {e}"),
+        }
+    }
+}
+
+/// The file of a release from api.github.com with the token. GitHub answers with a redirect to a signed URL on a host for
+/// files: exactly one hop is followed, only to those hosts over TLS, and without the token.
+fn download(r: &Restore) -> Result<Box<dyn Read>, String> {
+    let head = Zeroizing::new(format!(
+        "GET /repos/{}/releases/assets/{} HTTP/1.1\r\nHost: {API}\r\nAuthorization: Bearer {}\r\nAccept: application/octet-stream\r\n\
+         X-GitHub-Api-Version: 2022-11-28\r\nUser-Agent: temuku-deployer\r\nConnection: close\r\n\r\n",
+        r.repository, r.asset, r.token
+    ));
+    let (status, location, body) = get(API, &head)?;
+    let (host, path) = match status {
+        200 => return Ok(body),
+        301 | 302 | 303 | 307 | 308 => file_host(&location).ok_or("GitHub sent the download to a place that is not one of its hosts for files.")?,
+        401 => return Err("GitHub does not accept the backup token any more. Save the repository with a new token in the hub settings.".into()),
+        403 | 404 => return Err(format!("GitHub refused the download (HTTP {status}). The file may be gone with its day, or the token may no longer read the repository.")),
+        _ => return Err(format!("GitHub answered the download with HTTP {status}.")),
+    };
+    drop(body);
+    match get(host, &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: temuku-deployer\r\nConnection: close\r\n\r\n"))? {
+        (200, _, body) => Ok(body),
+        (status, ..) => Err(format!("{host} answered the download with HTTP {status}.")),
+    }
+}
+
+/// `https://HOST/PATH` with HOST one of `FILE_HOSTS` exactly: no other scheme, port or user. The path fits a request line.
+fn file_host(location: &str) -> Option<(&'static str, &str)> {
+    let rest = location.strip_prefix("https://")?;
+    let (host, path) = rest.split_at(rest.find('/')?);
+    let host = FILE_HOSTS.into_iter().find(|h| *h == host)?;
+    path.bytes().all(|b| b.is_ascii_graphic()).then_some((host, path))
+}
+
+/// One request: the status, the Location and the body as it comes. Only the status and that header are read.
+fn get(host: &str, head: &str) -> Result<(u16, String, Box<dyn Read>), String> {
+    let broke = |e: io::Error| format!("The download from {host} broke off ({e}).");
+    let mut s = connect(host).map_err(|e| format!("{host} could not be reached from the server ({e})."))?;
+    s.write_all(head.as_bytes()).and_then(|()| s.flush()).map_err(broke)?;
+    let mut from = BufReader::with_capacity(64 << 10, s);
+    let (mut status, mut location, mut length, mut chunked) = (None, String::new(), None, false);
+    for n in 0..=100 {
+        let mut line = String::new();
+        if Read::by_ref(&mut from).take(8 << 10).read_line(&mut line).map_err(broke)? == 0 {
+            return Err(broke(io::ErrorKind::UnexpectedEof.into()));
+        }
+        let line = line.trim_end();
+        match (n, line.split_once(':')) {
+            (0, _) => status = line.split(' ').nth(1).and_then(|c| c.parse::<u16>().ok()),
+            _ if line.is_empty() => break,
+            (100, _) => return Err(format!("{host} answered with too many headers.")),
+            (_, Some((key, value))) => match key.to_ascii_lowercase().as_str() {
+                "location" => location = value.trim().to_string(),
+                "content-length" => length = value.trim().parse::<u64>().ok(),
+                "transfer-encoding" => chunked = value.trim().eq_ignore_ascii_case("chunked"),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    let status = status.ok_or_else(|| format!("The answer of {host} cannot be read."))?;
+    Ok(match (chunked, length) {
+        (true, _) => (status, location, Box::new(Chunked { from, left: 0, done: false })),
+        (false, Some(n)) => (status, location, Box::new(from.take(n))),
+        (false, None) => (status, location, Box::new(from)),
+    })
+}
+
+/// A body in `Transfer-Encoding: chunked`, which an HTTP/1.1 server may send.
+struct Chunked<R> {
+    from: R,
+    left: u64,
+    done: bool,
+}
+
+impl<R: BufRead> Read for Chunked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 && !self.done {
+            // The end of the chunk before, then the size of this one.
+            let mut line = String::new();
+            while line.trim().is_empty() {
+                line.clear();
+                if Read::by_ref(&mut self.from).take(1024).read_line(&mut line)? == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            let size = line.trim().split(';').next().unwrap_or_default().trim();
+            self.left = u64::from_str_radix(size, 16).map_err(|_| io::Error::other("a chunk size that cannot be read"))?;
+            self.done = self.left == 0;
+        }
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = Read::by_ref(&mut self.from).take(self.left).read(buf)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= n as u64;
+        Ok(n)
     }
 }
 
@@ -152,7 +374,7 @@ fn free(fd: i32) -> io::Result<u64> {
 /// Sends the file to the release as `asset`. GitHub's answer is not passed on, only its status.
 fn upload(b: &Backup, asset: &str, file: &mut File, size: u64) -> Result<(), String> {
     let broke = |e: io::Error| format!("The upload of {asset} to GitHub broke off ({e}).");
-    let mut s = connect().map_err(|e| format!("GitHub could not be reached from the server ({e})."))?;
+    let mut s = connect(UPLOADS).map_err(|e| format!("GitHub could not be reached from the server ({e})."))?;
     // Names passed `check::backup`, so they are safe in the path and the token in a header.
     let head = Zeroizing::new(format!(
         "POST /repos/{}/releases/{}/assets?name={asset} HTTP/1.1\r\nHost: uploads.github.com\r\nAuthorization: Bearer {}\r\nAccept: application/vnd.github+json\r\n\
@@ -175,11 +397,12 @@ fn upload(b: &Backup, asset: &str, file: &mut File, size: u64) -> Result<(), Str
     }
 }
 
-/// uploads.github.com over TLS. A test build talks plain HTTP to the address in `TEMUKU_E2E_UPLOADS` instead, and to
-/// nothing without it, so no test ever reaches GitHub.
-fn connect() -> io::Result<Box<dyn temuku_link::Stream>> {
+/// A GitHub host over TLS. A test build talks plain HTTP to the address in `TEMUKU_E2E_UPLOADS` instead, whatever the host,
+/// and to nothing without it, so no test ever reaches GitHub. The request names the host all the same.
+fn connect(host: &str) -> io::Result<Box<dyn temuku_link::Stream>> {
     #[cfg(any(test, feature = "e2e"))]
     {
+        let _ = host;
         let to = std::env::var("TEMUKU_E2E_UPLOADS").map_err(|_| io::Error::other("a test build uploads only to TEMUKU_E2E_UPLOADS"))?;
         let tcp = std::net::TcpStream::connect(to)?;
         tcp.set_read_timeout(Some(NET))?;
@@ -187,7 +410,7 @@ fn connect() -> io::Result<Box<dyn temuku_link::Stream>> {
         Ok(Box::new(tcp))
     }
     #[cfg(not(any(test, feature = "e2e")))]
-    Ok(Box::new(temuku_link::https(UPLOADS, NET)?))
+    Ok(Box::new(temuku_link::https(host, NET)?))
 }
 
 #[cfg(test)]
@@ -202,10 +425,62 @@ mod tests {
         sync::{Mutex, OnceLock},
         thread,
     };
+    use crate::tenant::PSQL;
     use temuku_proto::deploy::{Dump, Restart};
 
     /// Uploads that the fake GitHub took: path, authorization and body. A file named `refused.*` gets 500.
     type Taken = Mutex<Vec<(String, String, Vec<u8>)>>;
+    /// Downloads that it was asked for: host, path, authorization (empty without one) and accept.
+    type Asked = Mutex<Vec<(String, String, String, String)>>;
+
+    fn asked() -> &'static Asked {
+        static ASKED: OnceLock<Asked> = OnceLock::new();
+        ASKED.get_or_init(Mutex::default)
+    }
+
+    const PLAIN: &str = "PGDMP the dump of a project ";
+
+    /// The file of every download: a dump, encrypted for this identity.
+    fn file() -> &'static (temuku_age::Identity, Vec<u8>) {
+        static FILE: OnceLock<(temuku_age::Identity, Vec<u8>)> = OnceLock::new();
+        FILE.get_or_init(|| {
+            let identity = temuku_age::Identity::generate().unwrap();
+            let mut file = vec![];
+            temuku_age::encrypt(&identity.recipient(), PLAIN.as_bytes(), &mut file).unwrap();
+            (identity, file)
+        })
+    }
+
+    /// GitHub as a download meets it. api.github.com redirects asset 1 and 7 to a host for files that answers in chunks,
+    /// 2 to another host, 3 to a host for files that redirects again, 4 to plain HTTP, 5 to a file that was changed; 6 is
+    /// gone.
+    fn download(host: &str, path: &str) -> Vec<u8> {
+        let file = &file().1;
+        let found = |status: &str, location: String| format!("HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n").into_bytes();
+        let n = path.rsplit('/').next().unwrap_or_default();
+        match host {
+            "api.github.com" => match n {
+                "1" | "7" => found("302 Found", format!("https://objects.githubusercontent.com/release-asset/{n}?X-Amz-Signature=abc&response-content-type=application%2Foctet-stream")),
+                "2" => found("302 Found", "https://evil.example/release-asset/2".into()),
+                "3" => found("302 Found", "https://objects.githubusercontent.com/again/3".into()),
+                "4" => found("301 Moved Permanently", "http://objects.githubusercontent.com/release-asset/4".into()),
+                "5" => found("307 Temporary Redirect", "https://release-assets.githubusercontent.com/changed/5".into()),
+                _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            },
+            "objects.githubusercontent.com" if path.starts_with("/again/") => found("302 Found", "https://objects.githubusercontent.com/release-asset/3?x=1".into()),
+            "objects.githubusercontent.com" => {
+                let (a, b) = file.split_at(file.len() / 3);
+                let chunk = |c: &[u8]| [format!("{:x};ext=1\r\n", c.len()).as_bytes(), c, b"\r\n"].concat();
+                [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(), chunk(a), chunk(b), b"0\r\n\r\n".to_vec()].concat()
+            }
+            _ => {
+                let mut changed = file.clone();
+                let at = changed.len() - 20;
+                changed[at] ^= 1;
+                [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", changed.len()).into_bytes(), changed].concat()
+            }
+        }
+    }
 
     fn github() -> &'static Taken {
         static TAKEN: OnceLock<Taken> = OnceLock::new();
@@ -216,7 +491,7 @@ mod tests {
             thread::spawn(move || {
                 for s in listener.incoming().flatten() {
                     let mut from = BufReader::new(s.try_clone().unwrap());
-                    let (mut first, mut auth, mut length) = (String::new(), String::new(), 0);
+                    let (mut first, mut auth, mut length, mut host, mut accept) = (String::new(), String::new(), 0, String::new(), String::new());
                     from.read_line(&mut first).unwrap();
                     for line in from.by_ref().lines().map_while(Result::ok).take_while(|l| !l.is_empty()) {
                         if let Some(v) = line.strip_prefix("Authorization: ") {
@@ -225,6 +500,19 @@ mod tests {
                         if let Some(n) = line.strip_prefix("Content-Length: ") {
                             length = n.parse().unwrap();
                         }
+                        if let Some(v) = line.strip_prefix("Host: ") {
+                            host = v.into();
+                        }
+                        if let Some(v) = line.strip_prefix("Accept: ") {
+                            accept = v.into();
+                        }
+                    }
+                    if first.starts_with("GET ") {
+                        let path = first.split(' ').nth(1).unwrap().to_string();
+                        let answer = download(&host, &path);
+                        asked().lock().unwrap().push((host, path, auth, accept));
+                        let _ = (&s).write_all(&answer);
+                        continue;
                     }
                     let mut body = vec![0; length];
                     from.read_exact(&mut body).unwrap();
@@ -244,7 +532,7 @@ mod tests {
     }
 
     fn backup(identity: &temuku_age::Identity, dumps: &[(&str, &str)]) -> Backup {
-        let dumps = dumps.iter().map(|(database, asset)| Dump { database: database.to_string(), asset: asset.to_string() }).collect();
+        let dumps = dumps.iter().map(|(database, asset)| Dump { database: database.to_string(), asset: asset.to_string(), owner: None }).collect();
         Backup { recipient: identity.recipient().to_string(), repository: "acme/backups".into(), release: 42, token: "github_pat_11A_secret".into(), dumps }
     }
 
@@ -302,6 +590,118 @@ mod tests {
         // One at a time.
         let _held = fake.deployer.backing.lock().unwrap();
         assert!(fake.deployer.run_backup("shop", &ok).unwrap_err().starts_with("Another backup runs"));
+    }
+
+    fn restore(asset: u64, owner: &str, database: Option<&str>) -> Restore {
+        let mark = if owner == "postgres" { String::new() } else { "0c".repeat(16) };
+        let identity = file().0.to_secret().to_string();
+        Restore { repository: "acme/backups".into(), asset, token: "github_pat_11A_secret".into(), identity, owner: owner.into(), mark, database: database.map(String::from) }
+    }
+
+    fn dropped(database: &str) -> String {
+        format!("{SAFE_PATH}DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE);\n")
+    }
+
+    #[test]
+    fn restores_through_one_redirect_that_never_gets_the_token() {
+        github();
+        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        serving(&fake);
+        assert_eq!(fake.deployer.run_restore("shop", &restore(1, "my-shop", Some("my-shop_restored_20261219"))), Ok(3));
+        let calls: Vec<_> = asked().lock().unwrap().iter().filter(|(_, p, ..)| p.ends_with("/assets/1") || p.starts_with("/release-asset/1?")).cloned().collect();
+        let call = |host: &str, path: &str, auth: &str, accept: &str| (host.to_string(), path.to_string(), auth.to_string(), accept.to_string());
+        assert_eq!(calls, [
+            call("api.github.com", "/repos/acme/backups/releases/assets/1", "Bearer github_pat_11A_secret", "application/octet-stream"),
+            call("objects.githubusercontent.com", "/release-asset/1?X-Amz-Signature=abc&response-content-type=application%2Foctet-stream", "", ""),
+        ]);
+        let execs = fake.execs.lock().unwrap();
+        let cmd = |i: usize| execs[i].0["Cmd"].clone();
+        // Made empty by the superuser in `postgres`, for a role that is Temuku's, and nothing is dropped first.
+        assert_eq!(cmd(0), serde_json::json!(PSQL));
+        let made = &execs[0].1;
+        assert!(made.contains("CREATE DATABASE \"my-shop_restored_20261219\" OWNER \"my-shop\" TEMPLATE template0;\nREVOKE ALL ON DATABASE \"my-shop_restored_20261219\" FROM PUBLIC;"), "{made}");
+        assert!(made.contains("r.rolsuper OR") && made.contains(&format!("'temuku {}'", "0c".repeat(16))) && !made.contains("DROP"), "{made}");
+        // pg_restore as the owner, the plain dump on its stdin: no file, no env.
+        assert_eq!(cmd(1), serde_json::json!(["pg_restore", "--no-owner", "--no-privileges", "--single-transaction", "--exit-on-error", "--no-password", "--username=my-shop", "--dbname=my-shop_restored_20261219"]));
+        assert_eq!((execs[1].1.as_str(), &execs[1].0["Env"]), (PLAIN, &serde_json::json!([])));
+        assert_eq!(cmd(2).as_array().unwrap()[7..9], ["--username=my-shop", "--dbname=my-shop_restored_20261219"]);
+        assert_eq!(execs.len(), 3, "a restore that worked keeps its database");
+    }
+
+    #[test]
+    fn the_weekly_test_drops_its_database_on_every_path() {
+        github();
+        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        serving(&fake);
+        // `postgres` by the superuser, then a changed file, then a pg_restore that fails.
+        assert_eq!(fake.deployer.run_restore("shop", &restore(7, "postgres", None)), Ok(3));
+        let changed = fake.deployer.run_restore("shop", &restore(5, "my-shop", None)).unwrap_err();
+        assert!(changed.starts_with("The backup file does not open with the backup key"), "{changed}");
+        let failed = fake.deployer.run_restore("shop", &restore(7, "broken", None)).unwrap_err();
+        assert!(failed.contains("pg_restore ended with exit code 1. pg_restore: error: could not execute query"), "{failed}");
+        let execs = fake.execs.lock().unwrap();
+        let sql: Vec<&str> = execs.iter().filter(|(b, _)| b["Cmd"] == serde_json::json!(PSQL)).map(|(_, input)| input.as_str()).collect();
+        let test = check::TEST_DATABASE;
+        assert_eq!(sql.iter().filter(|i| **i == dropped(test)).count(), 3, "{sql:?}");
+        let made: Vec<&&str> = sql.iter().filter(|i| i.contains("CREATE DATABASE")).collect();
+        assert_eq!(made.len(), 3);
+        assert!(made.iter().all(|i| i.contains(&format!("DROP DATABASE IF EXISTS \"{test}\" WITH (FORCE);\nCREATE DATABASE \"{test}\""))), "dropped before it is made");
+        assert!(made[0].contains("OWNER \"postgres\"") && !made[0].contains("rolsuper"), "{}", made[0]);
+        assert!(!fake.deployer.cfg.state.join("backup/testing-shop").exists());
+    }
+
+    #[test]
+    fn follows_one_hop_only_to_a_github_host_for_files() {
+        github();
+        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        serving(&fake);
+        for (asset, why) in [(2, "not one of its hosts for files"), (4, "not one of its hosts for files"), (3, "objects.githubusercontent.com answered the download with HTTP 302."), (6, "GitHub refused the download (HTTP 404)")] {
+            let e = fake.deployer.run_restore("shop", &restore(asset, "my-shop", Some("my-shop_restored_20261219"))).unwrap_err();
+            assert!(e.contains(why), "{asset}: {e}");
+            // What it made goes again.
+            assert_eq!(fake.execs.lock().unwrap().last().unwrap().1, dropped("my-shop_restored_20261219"), "{asset}");
+        }
+        // Never another host, the token only to api.github.com, and one hop.
+        let all = asked().lock().unwrap();
+        assert!(all.iter().all(|(host, _, auth, _)| (host == "api.github.com") != auth.is_empty() && host != "evil.example"), "{all:?}");
+        assert_eq!(all.iter().filter(|(_, p, ..)| p == "/again/3" || p.starts_with("/release-asset/3?")).count(), 1, "{all:?}");
+        for bad in ["https://objects.githubusercontent.com:8443/x", "https://u@objects.githubusercontent.com/x", "https://objects.githubusercontent.com.evil.example/x", "https://objects.githubusercontent.com/a b", "https://objects.githubusercontent.com", "//objects.githubusercontent.com/x"] {
+            assert!(file_host(bad).is_none(), "{bad}");
+        }
+        assert_eq!(file_host("https://release-assets.githubusercontent.com/x?a=1"), Some(("release-assets.githubusercontent.com", "/x?a=1")));
+    }
+
+    #[test]
+    fn makes_nothing_of_a_bad_restore_and_drops_nothing_it_did_not_make() {
+        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |asked| asked.ends_with("/exec").then_some("no such container"));
+        serving(&fake);
+        let mut bad = restore(1, "my-shop", Some("my-shop_restored_20261219"));
+        bad.identity = "AGE-SECRET-KEY-1NOTAKEY".into();
+        assert!(fake.deployer.run_restore("shop", &bad).unwrap_err().contains("not allowed"));
+        let e = fake.deployer.run_restore("shop", &restore(1, "my-shop", Some("my-shop_restored_20261219"))).unwrap_err();
+        assert!(e.starts_with("The database my-shop_restored_20261219 could not be made: psql could not run.") && !e.contains("dropped"), "{e}");
+        // The test drops its database all the same, and says so when it cannot; the next start tries again.
+        let e = fake.deployer.run_restore("shop", &restore(7, "my-shop", None)).unwrap_err();
+        assert!(e.contains("The database temuku_restore_test could not be dropped"), "{e}");
+        assert!(fake.deployer.cfg.state.join("backup/testing-shop").exists());
+        // One at a time, with the backups.
+        let _held = fake.deployer.backing.lock().unwrap();
+        assert!(fake.deployer.run_restore("shop", &restore(1, "my-shop", None)).unwrap_err().starts_with("Another backup or restore runs"));
+    }
+
+    #[test]
+    fn a_start_drops_the_test_database_that_a_dead_deployer_left() {
+        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        serving(&fake);
+        let dir = fake.deployer.cfg.state.join("backup");
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["testing-shop", "testing-gone", "testing-A", "other"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        drop_tests(&fake.deployer.cfg.state);
+        let execs = fake.execs.lock().unwrap();
+        assert_eq!((execs.len(), execs[0].1.as_str()), (1, dropped(check::TEST_DATABASE).as_str()));
+        assert!(!dir.join("testing-shop").exists() && dir.join("testing-gone").exists() && dir.join("other").exists());
     }
 
     #[test]

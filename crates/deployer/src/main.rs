@@ -24,6 +24,7 @@ fn start() -> Result<(), String> {
     unsafe { libc::umask(0o022) };
     state::private_dir(&cfg.state).map_err(|e| format!("{} cannot be used: {e}", cfg.state.display()))?;
     backup::clean(&cfg.state);
+    backup::drop_tests(&cfg.state);
     route::base(&cfg).map_err(|e| format!("No route can be written to {} ({e}). That folder and the one above it must be writable and on the same disk. Set TEMUKU_ROUTES.", cfg.routes.display()))?;
     let hub = live::Outbox::new().map_err(|e| e.to_string())?;
     let (url, token) = (cfg.hub.clone(), cfg.token.clone());

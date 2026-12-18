@@ -133,11 +133,19 @@ export type CronJob = { name: string; schedule: string; command: string[]; limit
 export type CronRuns = { name: string; next: number[]; runs: CronRun[] }
 export type CronRun = { started: number; secs: number; outcome: 'running' | 'ok' | 'failed' | 'time_limit' | 'skipped'; exit_code: number | null; log: string }
 /** GET /deploy/apps/:id/backups, for a Postgres that Temuku runs. Daily at 03:00 UTC; next: unix seconds while on. runs: newest first. */
-export type Backups = { available: boolean; repository: string | null; on: boolean; keep: number; next: number | null; runs: BackupRun[] }
-export type BackupRun = {
-  id: string; started: number; ended: number | null; outcome: 'running' | 'ok' | 'failed'; message: string; tag: string; by: string | null
-  databases: { database: string; asset: string; bytes: number; error?: string }[] // bytes: encrypted
+export type Backups = {
+  available: boolean; repository: string | null; on: boolean; keep: number; next: number | null; runs: BackupRun[]
+  test: BackupRun | null // the newest weekly test
+  restored: RestoredDatabase[]
+  targets: Record<string, string> // the database a restore of each one gets now
 }
+/** kind test: the weekly restore of the newest backup into a temporary database. bytes: encrypted, of a backup. tables: of a test or restore that worked. */
+export type BackupRun = {
+  id: string; kind: 'backup' | 'test' | 'restore'; started: number; ended: number | null; outcome: 'running' | 'ok' | 'failed'; message: string; tag: string; by: string | null
+  databases: { database: string; asset: string; bytes: number; error?: string; owner?: string; tables?: number; restored?: string }[]
+}
+/** A database restored from a backup that no project uses. project: the one whose user owns it, which can use it. */
+export type RestoredDatabase = { id: string; database: string; project: string | null }
 /** What the settings form changes. Env, files and the token have their own routes. */
 export type AppSettings = Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token' | 'tag' | 'refs' | 'changes' | 'address'>
 export type NewApp = { name: string; image: string; tag?: string; x?: number; y?: number } & Partial<AppSettings>
