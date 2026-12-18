@@ -4,7 +4,7 @@
 //! is applied, before its apps deploy, through psql in its running container (see the deployer's tenant.rs).
 use crate::{
     api::ApiError,
-    auth::User,
+    auth::{random_hex, User},
     deploy::{self, Row},
     deployer, managed, monitor,
     projects::{self, Loaded},
@@ -26,6 +26,10 @@ struct Passwords {
     password: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read_password: Option<String>,
+    /// In the comment of its roles: made once with the database, never changed, so a role of an older database of the same
+    /// name, left in a volume that is used again, is not taken for this one.
+    #[serde(default)]
+    mark: String,
 }
 
 /// A database that Temuku runs in another project, as the scope of a project holds it.
@@ -123,17 +127,18 @@ pub fn check_ready(loaded: &Loaded, row: &Row) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// What Postgres has to make, change or drop, and what the hub notes when it is done.
+/// What Postgres has to make, change or drop, and what the hub notes when it is done. The passwords are read when it runs.
 pub struct Job {
     id: i64,
-    version: i64,
     server: i64,
     slug: String,
     /// `PROJECT/NAME` of the database.
     title: String,
     /// Whose apps wait for new values once it is done.
     project: Option<i64>,
-    tenant: Tenant,
+    /// Of the database and its roles.
+    name: String,
+    drop: bool,
 }
 
 /// The server, the slug, `PROJECT/NAME` and the kind of a database.
@@ -191,7 +196,7 @@ pub fn prepare(app: &App, conn: &Connection, project: &projects::Project, apps: 
             None => {
                 let name = new_name(conn, db, &project.name, project.id).map_err(named)?;
                 let id = conn.prepare_cached("INSERT INTO tenants (app_id, project_id, name) VALUES (?, ?, ?)")?.insert(params![db, project.id, name])?;
-                store(app, conn, id, &Passwords { password: managed::password(), read_password: None }, 1)?;
+                store(app, conn, id, &Passwords { password: managed::password(), read_password: None, mark: random_hex(16) }, 1)?;
                 kept(conn, db, project.id)?.ok_or_else(|| ApiError::internal("database of a project", "gone"))?
             }
         };
@@ -205,25 +210,65 @@ pub fn prepare(app: &App, conn: &Connection, project: &projects::Project, apps: 
         }
         if kept.done < version {
             gate(app, conn, server).map_err(named)?;
-            let tenant = Tenant { name, password: p.password, read_password: p.read_password, drop: false };
-            jobs.push(Job { id: kept.id, version, server, slug, title, project: Some(project.id), tenant });
+            jobs.push(Job { id: kept.id, server, slug, title, project: Some(project.id), name, drop: false });
         }
     }
     Ok(jobs)
 }
 
+/// Two jobs of one role must reach Postgres in the order of its passwords, or it keeps an older one than the hub. So one job
+/// runs at a time, with what the hub keeps when it starts. shortcut: one lock for every server, so a slow database delays
+/// the jobs of the others; key it by server when that hurts.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// How the deployer begins its answer when Postgres refused a statement of the SQL, see its tenant.rs.
+const REFUSED: &str = "psql ended with exit code 3:";
+
 /// Has Postgres do the jobs one after the other, and notes each that is done. Returns the apps that wait for new values.
 pub async fn run(app: &Shared, jobs: Vec<Job>) -> Result<Vec<i64>, ApiError> {
+    let _one = ONE_AT_A_TIME.lock().await;
     let mut different = Vec::new();
-    for Job { id, version, server, slug, title, project, tenant } in jobs {
-        let drop = tenant.drop;
-        deployer::tenant(app, server, slug, tenant).await.map_err(|mut e| {
+    for Job { id, server, slug, title, project, drop, .. } in jobs {
+        let Some((version, tenant)) = app.blocking(move |app| latest(app, id, drop)).await? else { continue };
+        if let Err(mut e) = deployer::tenant(app, server, slug, tenant).await {
+            if !drop && e.message.starts_with(REFUSED) {
+                if let Some(name) = app.blocking(move |app| renamed(app, id)).await? {
+                    e.message += &format!(" The next apply makes it as {name}.");
+                }
+            }
             e.message = format!("{title}: {}", e.message);
-            e
-        })?;
+            return Err(e);
+        }
         different.extend(app.blocking(move |app| done(app, id, version, project, drop)).await?);
     }
     Ok(different)
+}
+
+/// What Postgres is to have now, and the version of its passwords. None when a job that ran meanwhile did it already.
+fn latest(app: &App, id: i64, drop: bool) -> Result<Option<(i64, Tenant)>, ApiError> {
+    let conn = app.conn();
+    let Some(kept) = conn.prepare_cached(&format!("{KEPT} WHERE id = ?"))?.query_row([id], kept_row).optional()? else { return Ok(None) };
+    if !drop && kept.done >= kept.version {
+        return Ok(None);
+    }
+    let p = passwords(app, &conn, &kept)?;
+    let (name, mark) = (kept.name.unwrap_or_default(), p.mark);
+    let tenant = match drop {
+        true => Tenant { name, password: String::new(), read_password: None, mark, drop },
+        false => Tenant { name, password: p.password, read_password: p.read_password, mark, drop },
+    };
+    Ok(Some((kept.version, tenant)))
+}
+
+/// Postgres refused a name that it never had for this project: a role or a database of that name that Temuku did not make
+/// is in the way. The next apply takes the other name, so the project does not fail on it for ever.
+fn renamed(app: &App, id: i64) -> Result<Option<String>, ApiError> {
+    let conn = app.conn();
+    let sql = "SELECT t.app_id, t.project_id, p.name FROM tenants t JOIN projects p ON p.id = t.project_id WHERE t.id = ? AND t.done = 0 AND t.name IS NOT NULL";
+    let Some((db, project, title)) = conn.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))).optional()? else { return Ok(None) };
+    let Ok(name) = new_name(&conn, db, &title, project) else { return Ok(None) };
+    conn.execute("UPDATE tenants SET name = ? WHERE id = ? AND done = 0", params![name, id])?;
+    Ok(Some(name))
 }
 
 fn done(app: &App, id: i64, version: i64, project: Option<i64>, drop: bool) -> Result<Vec<i64>, ApiError> {
@@ -306,11 +351,9 @@ pub fn regenerate(app: &App, conn: &Connection, db: &Row, id: &str) -> Result<Jo
     let (server, slug, title, _) = about(conn, db.id)?;
     gate(app, conn, server)?;
     let old = passwords(app, conn, &kept)?;
-    let new = Passwords { password: managed::password(), read_password: old.read_password.map(|_| managed::password()) };
-    let version = kept.version + 1;
-    store(app, conn, kept.id, &new, version)?;
-    let tenant = Tenant { name: kept.name.unwrap_or_default(), password: new.password, read_password: new.read_password, drop: false };
-    Ok(Job { id: kept.id, version, server, slug, title, project: Some(project), tenant })
+    let new = Passwords { password: managed::password(), read_password: old.read_password.map(|_| managed::password()), mark: old.mark };
+    store(app, conn, kept.id, &new, kept.version + 1)?;
+    Ok(Job { id: kept.id, server, slug, title, project: Some(project), name: kept.name.unwrap_or_default(), drop: false })
 }
 
 /// The database and roles of a project that was deleted, gone with all their data. `typed` must be the name.
@@ -326,13 +369,12 @@ pub fn drop_left_over(app: &App, conn: &Connection, db: &Row, id: &str, typed: &
     }
     let (server, slug, title, _) = about(conn, db.id)?;
     gate(app, conn, server)?;
-    let tenant = Tenant { name, password: String::new(), read_password: None, drop: true };
-    Ok(Job { id: kept.id, version: kept.version, server, slug, title, project: None, tenant })
+    Ok(Job { id: kept.id, server, slug, title, project: None, name, drop: true })
 }
 
 impl Job {
     /// The database and its roles, for the history.
     pub fn name(&self) -> &str {
-        &self.tenant.name
+        &self.name
     }
 }
