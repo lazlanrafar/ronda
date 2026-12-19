@@ -426,9 +426,14 @@ fn fits(conn: &Connection, server: i64, spec: &Spec) -> Result<(), ApiError> {
 
 /// Whether the deployer of the server is known to be older than the new fields.
 pub fn outdated(conn: &Connection, server: i64) -> Result<bool, ApiError> {
+    older_than(conn, server, NEW_FIELDS_SINCE)
+}
+
+/// Whether the deployer of the server is known to be older than `since`.
+pub fn older_than(conn: &Connection, server: i64, since: &str) -> Result<bool, ApiError> {
     let version: Option<String> = conn.prepare_cached("SELECT version FROM deployers WHERE server_id = ?")?.query_row([server], |r| r.get(0)).optional()?.flatten();
     // One of the same version as the hub is built from the same source.
-    Ok(version.is_some_and(|v| monitor::older(&v, NEW_FIELDS_SINCE) && monitor::older(&v, crate::VERSION)))
+    Ok(version.is_some_and(|v| monitor::older(&v, since) && monitor::older(&v, crate::VERSION)))
 }
 
 pub fn check_image(image: &str) -> Result<(), ApiError> {

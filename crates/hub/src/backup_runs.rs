@@ -11,7 +11,7 @@ use crate::{
     auth::User,
     backups::{self, Target},
     deploy::{self, Row},
-    deployer, managed, monitor, tenants, App, Shared,
+    deployer, github_app, managed, monitor, tenants, App, Shared,
 };
 use axum::{
     extract::{Path, State},
@@ -37,6 +37,8 @@ const KEPT_RUNS: i64 = 100;
 const MAX_KEEP: i64 = 90;
 /// Of the releases of one service that the hub reads; more is left alone.
 const MAX_TAGS: usize = 1000;
+/// The first deployer that takes a token of the GitHub App (`ghs_`).
+const APP_TOKENS_SINCE: &str = "0.7.3";
 
 /// The newest 03:00 UTC at or before `now`.
 fn due_since(now: i64) -> i64 {
@@ -121,6 +123,9 @@ fn claim(app: &App, tx: &Connection, id: i64, kind: &str, tag: &dyn Fn(&Row, &Ta
     if deploy::outdated(tx, row.server_id)? {
         return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for backups. Update it with its install command."));
     }
+    if target.app.is_some() && deploy::older_than(tx, row.server_id, APP_TOKENS_SINCE)? {
+        return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for backups through the GitHub App. Update it with its install command."));
+    }
     if !deployer::connected(app, row.server_id) {
         return Err(deployer::offline());
     }
@@ -135,18 +140,29 @@ fn claim(app: &App, tx: &Connection, id: i64, kind: &str, tag: &dyn Fn(&Row, &Ta
 
 /// Release, upload and retention. Every way it ends is noted, and the alert follows.
 pub async fn run(app: Shared, plan: Plan) {
-    let Plan { id, row, target, tag, databases, keep, started } = plan;
-    let (repository, token) = (target.repository.clone(), target.token.clone());
+    let Plan { id, row, mut target, tag, databases, keep, started } = plan;
     let about = format!("{} on {}", row.title(), date(started));
     let marks: BTreeMap<String, String> = databases.iter().filter_map(|(d, _, mark)| Some((d.clone(), mark.clone()?))).collect();
-    let made = app.blocking(move |app| Ok(release(app, &repository, &token, &tag, &about, &databases, started))).await.unwrap_or_else(|e| Err(e.message));
+    let made = match github_app::ready(&app, &mut target, true).await {
+        Ok(()) => {
+            let (repository, token) = (target.repository.clone(), target.token.clone());
+            app.blocking(move |app| Ok(release(app, &repository, &token, &tag, &about, &databases, started))).await.unwrap_or_else(|e| Err(e.message))
+        }
+        Err(e) => Err(e),
+    };
     let result = match made {
         Ok((release, dumps)) => {
+            // shortcut: one token for the whole job, and one of the App lasts an hour, so dumps that take longer fail to
+            // upload; make one per database when a server's dumps take that long.
             let backup = Backup { recipient: target.recipient.clone(), repository: target.repository.clone(), release, token: target.token.to_string(), dumps: dumps.clone() };
             deployer::backup(&app, row.server_id, row.slug.clone(), backup).await.map(|(done, others)| (dumps, done, others))
         }
         Err(e) => Err(e),
     };
+    if result.is_ok() {
+        // The upload may have outlived the token of the App: the old days are deleted with a new one, or tried with the old.
+        let _ = github_app::ready(&app, &mut target, true).await;
+    }
     let _ = app.blocking(move |app| finish(app, id, &row, (&target, keep), result, &marks)).await;
 }
 
@@ -196,8 +212,8 @@ fn assets_of(release: &Value) -> Vec<(u64, String, bool)> {
 /// Never GitHub's own words: an answer is not shown.
 fn github_said(status: u16) -> String {
     match status {
-        401 => "GitHub does not accept the backup token any more. Save the repository with a new token in the hub settings.".into(),
-        403 | 404 => format!("GitHub refused it (HTTP {status}). Check that the backup token may still write to the repository."),
+        401 => "GitHub does not accept the backup token any more. Save the repository with a new token, or connect GitHub again, in the hub settings.".into(),
+        403 | 404 => format!("GitHub refused it (HTTP {status}). Check that the backup token or the GitHub App may still write to the repository."),
         _ => format!("GitHub answered with HTTP {status}. The next backup tries again."),
     }
 }
@@ -607,13 +623,15 @@ pub fn begin_restore(app: &App, user: User, id: &str, asked: &Asked) -> Result<R
 /// against the SHA-256 of the upload, decrypts and restores it. Every way it ends is noted; a restored database is kept
 /// when it worked, forgotten when the deployer says it failed, and left over when nobody knows.
 pub async fn restore(app: Shared, plan: Restoring) {
-    let Restoring { id, kind, row, target, identity, items } = plan;
+    let Restoring { id, kind, row, mut target, identity, items } = plan;
     let (mut databases, mut failed) = (vec![], vec![]);
     for item in items {
         if let Some(note) = item.skip {
             databases.push(Database { database: item.database, asset: item.asset, note: Some(note), ..Default::default() });
             continue;
         }
+        // One token of the App per file, which only downloads: a token lasts an hour.
+        let ready = github_app::ready(&app, &mut target, false).await;
         let restore = Restore {
             repository: target.repository.clone(),
             asset: item.asset_id,
@@ -624,7 +642,10 @@ pub async fn restore(app: Shared, plan: Restoring) {
             database: item.into.as_ref().map(|(name, _)| name.clone()),
             sha256: item.sha256.clone(),
         };
-        let mut result = deployer::restore(&app, row.server_id, row.slug.clone(), restore).await;
+        let mut result = match ready {
+            Ok(()) => deployer::restore(&app, row.server_id, row.slug.clone(), restore).await,
+            Err(e) => Err((e, false)),
+        };
         if let Some((name, tenant)) = item.into.clone() {
             match &mut result {
                 Err((why, true)) => *why += &format!(" The database {name} is left over: drop it under Other projects when it is not needed."),

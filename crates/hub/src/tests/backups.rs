@@ -24,7 +24,7 @@ async fn hub() -> Hub {
 }
 
 fn unset() -> Value {
-    json!({ "set": false, "repository": null, "public_key": null, "key_downloaded_at": null, "key_downloaded_by": null })
+    json!({ "set": false, "repository": null, "public_key": null, "key_downloaded_at": null, "key_downloaded_by": null, "app": null, "via_app": false })
 }
 
 #[tokio::test]
@@ -58,7 +58,7 @@ async fn keeps_the_token_and_the_key_sealed() {
     let saved = hub.json("PUT", "/api/settings/backups", json!({ "repository": " acme/backups ", "token": TOKEN })).await;
     let public = saved["public_key"].as_str().unwrap().to_owned();
     assert!(public.starts_with("age1") && public.len() == 62, "{public}");
-    assert_eq!(saved, json!({ "set": true, "repository": "acme/backups", "public_key": public, "key_downloaded_at": null, "key_downloaded_by": null }));
+    assert_eq!(saved, json!({ "set": true, "repository": "acme/backups", "public_key": public, "key_downloaded_at": null, "key_downloaded_by": null, "app": null, "via_app": false }));
     assert_eq!(hub.json("GET", "/api/settings/backups", Value::Null).await, saved);
 
     // Another repository and token: the same key, so that older backups still open with it.
@@ -766,4 +766,205 @@ async fn a_restore_that_nobody_saw_end_leaves_its_database_over() {
     assert!(done["message"].as_str().unwrap().contains("lost its connection") && done["message"].as_str().unwrap().ends_with("The database shop_restored_20261219 is left over: drop it under Other projects when it is not needed."), "{done}");
     let (_, left_over, ready) = copy(&hub).unwrap();
     assert!(left_over && !ready);
+}
+
+// ---- through the GitHub App
+
+/// Made for these tests only (openssl genrsa 2048); it opens nothing.
+const APP_KEY: &str = include_str!("github_app_key.pem");
+
+type Asked = Arc<std::sync::Mutex<Vec<(String, String, Value)>>>;
+
+/// Whether `token` is a JWT of the App 7.
+fn app_jwt(token: &str) -> bool {
+    let claims = token.split('.').nth(1).and_then(crate::oauth::unbase64).and_then(|c| serde_json::from_slice::<Value>(&c).ok());
+    token.split('.').count() == 3 && claims.is_some_and(|c| c["iss"] == "7")
+}
+
+/// GitHub as the App flow sees it, then the releases of `fake_github`. The App 7 is `temuku-backups-hub`; its installation
+/// 70 reaches acme/backups (private) and acme/open (public); any other installation is one of another App.
+fn fake_app_github(gh: Arc<std::sync::Mutex<Gh>>, asked: Asked) -> crate::backups::GitHub {
+    let releases = fake_github(gh);
+    Box::new(move |method, path, token, body| {
+        let mut log = asked.lock().unwrap();
+        log.push((format!("{method} {path}"), token.into(), body.cloned().unwrap_or(Value::Null)));
+        Ok(match (method, path) {
+            ("POST", "/app-manifests/good-code/conversions") if token.is_empty() => {
+                (201, json!({ "id": 7, "slug": "temuku-backups-hub", "pem": APP_KEY, "client_id": "Iv1.abc", "client_secret": "cs_secret", "webhook_secret": "wh_secret" }))
+            }
+            ("POST", p) if p.starts_with("/app-manifests/") => (404, Value::Null),
+            ("GET", "/app/installations/70") if app_jwt(token) => (200, json!({ "id": 70 })),
+            ("GET", p) if p.starts_with("/app/installations/") => (404, Value::Null),
+            ("POST", "/app/installations/70/access_tokens") if app_jwt(token) => (201, json!({ "token": format!("ghs_minted{}", log.len()), "expires_at": "2026-12-19T04:00:00Z" })),
+            ("GET", "/installation/repositories?per_page=100") if token.starts_with("ghs_minted") => (200, json!({ "repositories": [
+                { "full_name": "acme/backups", "private": true }, { "full_name": "acme/open", "private": false }, { "full_name": "../x", "private": true },
+            ] })),
+            ("DELETE", "/app/installations/70") if app_jwt(token) => (204, Value::Null),
+            _ => {
+                drop(log);
+                return releases(method, path, token, body);
+            }
+        })
+    })
+}
+
+async fn app_hub() -> (Hub, Arc<std::sync::Mutex<Gh>>, Asked) {
+    let mut hub = hub().await;
+    let (gh, asked) = (Arc::new(std::sync::Mutex::new(Gh::default())), Asked::default());
+    Arc::get_mut(&mut hub.app).unwrap().github = fake_app_github(gh.clone(), asked.clone());
+    (hub, gh, asked)
+}
+
+/// Makes and installs the App as the web app does after each return from GitHub.
+async fn connect_app(hub: &Hub) -> Value {
+    let started = hub.json("POST", "/api/settings/backups/github/start", json!({})).await;
+    hub.json("POST", "/api/settings/backups/github/created", json!({ "code": "good-code", "state": started["state"] })).await;
+    hub.json("POST", "/api/settings/backups/github/installed", json!({ "installation_id": 70 })).await
+}
+
+#[tokio::test]
+async fn connects_through_a_github_app_without_a_token() {
+    let (hub, _, asked) = app_hub().await;
+    hub.telegram();
+    let installed = |body: Value| hub.call("POST", "/api/settings/backups/github/installed", body);
+    assert_eq!(code(installed(json!({ "installation_id": 70 })).await).await, "no_github_app", "an App made here comes first");
+
+    let started = hub.json("POST", "/api/settings/backups/github/start", json!({})).await;
+    let state = started["state"].as_str().unwrap();
+    assert!(state.len() == 64 && state.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(started["url"], json!(format!("https://github.com/settings/apps/new?state={state}")));
+    let manifest: Value = serde_json::from_str(started["manifest"].as_str().unwrap()).unwrap();
+    let name = manifest["name"].as_str().unwrap();
+    assert!(name.starts_with("Temuku backups ") && name.len() <= 34, "{name}");
+    assert_eq!(manifest, json!({
+        "name": name, "url": "https://temuku.test", "public": false, "setup_on_update": true,
+        "redirect_url": "https://temuku.test/settings?section=backups&github=created",
+        "setup_url": "https://temuku.test/settings?section=backups&github=installed",
+        "default_permissions": { "contents": "write", "metadata": "read" }, "default_events": [],
+        "hook_attributes": { "url": "https://temuku.test", "active": false },
+    }));
+    let org = hub.json("POST", "/api/settings/backups/github/start", json!({ "organization": "acme" })).await;
+    assert!(org["url"].as_str().unwrap().starts_with("https://github.com/organizations/acme/settings/apps/new?state="));
+    assert_eq!(code(hub.call("POST", "/api/settings/backups/github/start", json!({ "organization": "acme/x" })).await).await, "invalid_organization");
+
+    let made = hub.json("POST", "/api/settings/backups/github/created", json!({ "code": "good-code", "state": state })).await;
+    assert_eq!(made, json!({ "install_url": "https://github.com/apps/temuku-backups-hub/installations/new" }));
+    assert_eq!(code(hub.call("POST", "/api/settings/backups/github/start", json!({})).await).await, "github_app_exists");
+    let sealed: Vec<u8> = hub.app.conn().query_row("SELECT backup_app_key FROM settings", [], |r| r.get(0)).unwrap();
+    assert!(!String::from_utf8_lossy(&sealed).contains("PRIVATE KEY"));
+
+    // Somebody else's installation, sent in a link, is not one of this App.
+    assert_eq!(code(installed(json!({ "installation_id": 666 })).await).await, "foreign_installation");
+    assert_eq!(code(installed(json!({ "installation_id": 70, "repository": "acme/open" })).await).await, "public_repository");
+    assert_eq!(code(installed(json!({ "installation_id": 70, "repository": "acme/else" })).await).await, "repository_not_found");
+    assert!(!hub.json("GET", "/api/settings/backups", Value::Null).await["set"].as_bool().unwrap());
+
+    // The only private repository is taken at once.
+    let done = hub.json("POST", "/api/settings/backups/github/installed", json!({ "installation_id": 70 })).await;
+    assert_eq!(done["repositories"], json!([{ "full_name": "acme/backups", "private": true }, { "full_name": "acme/open", "private": false }]));
+    let settings = &done["settings"];
+    assert_eq!((&settings["set"], &settings["repository"], &settings["app"], &settings["via_app"]), (&json!(true), &json!("acme/backups"), &json!("temuku-backups-hub"), &json!(true)));
+    assert!(settings["public_key"].as_str().unwrap().starts_with("age1"));
+    let listed = asked.lock().unwrap().iter().find(|(call, ..)| call == "POST /app/installations/70/access_tokens").unwrap().2.clone();
+    assert_eq!(listed, json!({ "permissions": { "metadata": "read" } }), "listing needs no more");
+    assert_eq!(hub.messages(), [
+        "Backups: the GitHub App temuku-backups-hub was made (by admin)",
+        "Backups: they now go to the GitHub repository acme/backups through the GitHub App (by admin)",
+    ]);
+
+    // Neither the private key nor GitHub's secrets are in any answer.
+    let (_, token) = connection(&hub, "bot", &["read"], Value::Null).await;
+    let shown = tool(&hub, &token, "get_backups", json!({})).await;
+    assert_eq!(shown, json!({ "set": true, "repository": "acme/backups", "public_key": settings["public_key"] }));
+    let middle = APP_KEY.lines().nth(5).unwrap();
+    for answer in [made, done.clone(), hub.json("GET", "/api/settings/backups", Value::Null).await, hub.json("GET", "/api/settings", Value::Null).await, shown] {
+        let text = answer.to_string();
+        assert!(!text.contains("PRIVATE KEY") && !text.contains(middle) && !text.contains("cs_secret") && !text.contains("wh_secret"), "{text}");
+    }
+
+    // Disconnected: uninstalled, forgotten, and the owner is told where to delete the App.
+    let gone = hub.json("DELETE", "/api/settings/backups/github", Value::Null).await;
+    assert_eq!(gone["app_url"], "https://github.com/settings/apps/temuku-backups-hub");
+    assert_eq!((&gone["settings"]["set"], &gone["settings"]["app"]), (&json!(false), &Value::Null));
+    assert!(asked.lock().unwrap().iter().any(|(call, token, _)| call == "DELETE /app/installations/70" && app_jwt(token)));
+    let key: Option<Vec<u8>> = hub.app.conn().query_row("SELECT backup_app_key FROM settings", [], |r| r.get(0)).unwrap();
+    assert!(key.is_none());
+    assert_eq!(code(hub.call("DELETE", "/api/settings/backups/github", Value::Null).await).await, "no_github_app");
+}
+
+async fn created(hub: &Hub, state: &str) -> Response<Body> {
+    hub.call("POST", "/api/settings/backups/github/created", json!({ "code": "good-code", "state": state })).await
+}
+
+#[tokio::test]
+async fn the_answer_of_github_counts_once_for_its_admin_within_10_minutes() {
+    let (hub, _, _) = app_hub().await;
+    let start = || hub.json("POST", "/api/settings/backups/github/start", json!({}));
+    assert_eq!(code(created(&hub, &"0".repeat(64)).await).await, "github_state", "forged");
+
+    let (_, other) = hub.join("ada", "admin", &[], &[]).await;
+    let state = start().await["state"].as_str().unwrap().to_owned();
+    assert_eq!(code(created(&other, &state).await).await, "github_state", "another admin");
+    assert_eq!(code(created(&hub, &state).await).await, "github_state", "used once, also when refused");
+
+    hub.clock(10_000);
+    let state = start().await["state"].as_str().unwrap().to_owned();
+    hub.clock(10_600);
+    assert_eq!(code(created(&hub, &state).await).await, "github_state", "expired");
+
+    let state = start().await["state"].as_str().unwrap().to_owned();
+    hub.clock(11_199);
+    assert_eq!(created(&hub, &state).await.status(), 200);
+    assert_eq!(code(created(&hub, &state).await).await, "github_state", "replayed");
+    // A code that GitHub does not know any more makes nothing.
+    hub.json("DELETE", "/api/settings/backups/github", Value::Null).await;
+    let state = start().await["state"].as_str().unwrap().to_owned();
+    let res = hub.call("POST", "/api/settings/backups/github/created", json!({ "code": "old-code", "state": state })).await;
+    assert_eq!((res.status(), code(res).await), (StatusCode::BAD_GATEWAY, "github_failed".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_through_the_app_gets_a_token_made_for_it() {
+    let (hub, gh, asked) = app_hub().await;
+    let (db, _, mut ws) = with_postgres(&hub, crate::VERSION).await;
+    connect_app(&hub).await;
+    let token: Option<Vec<u8>> = hub.app.conn().query_row("SELECT backup_token FROM settings", [], |r| r.get(0)).unwrap();
+    assert!(token.is_none(), "the token saved before is dropped");
+    let minted = |asked: &Asked| asked.lock().unwrap().iter().filter(|(call, ..)| call == "POST /app/installations/70/access_tokens").map(|(.., body)| body.clone()).collect::<Vec<_>>();
+    let before = minted(&asked).len();
+
+    hub.clock(DAY_ONE - 60);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    let backup = daily(&hub, &gh, &mut ws, &db, DAY_ONE + 30).await;
+    let sent = backup["backup"]["token"].as_str().unwrap().to_owned();
+    assert!(sent.starts_with("ghs_minted"), "{sent}");
+    let write = json!({ "repositories": ["backups"], "permissions": { "contents": "write" } });
+    // One for the release and the upload, a new one for deleting old days.
+    assert_eq!(minted(&asked)[before..], [write.clone(), write]);
+    let calls = gh.lock().unwrap().calls.clone();
+    assert!(calls.iter().any(|(_, t)| *t == sent) && calls.iter().all(|(_, t)| t.starts_with("ghs_minted")), "{calls:?}");
+
+    // A restore downloads only, with a token of its own.
+    let run = view(&hub, &db).await["runs"][0]["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/deploy/apps/{db}/backups/restore");
+    let (res, restore) = tokio::join!(hub.call("POST", &path, json!({ "run": run, "database": "postgres" })), restored(&mut ws, Ok(2)));
+    assert_eq!(res.status(), 202);
+    let used = restore["restore"]["token"].as_str().unwrap();
+    assert!(used.starts_with("ghs_minted") && used != sent);
+    assert_eq!(minted(&asked).last().unwrap(), &json!({ "repositories": ["backups"], "permissions": { "contents": "read" } }));
+    ended(&hub, &db).await;
+
+    // No token of an hour is kept, nor shown.
+    let text = format!("{}{}", view(&hub, &db).await, hub.json("GET", "/api/settings/backups", Value::Null).await);
+    assert!(!text.contains("ghs_") && !text.contains("PRIVATE KEY"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_deployer_gets_no_token_of_the_app() {
+    let (hub, gh, _) = app_hub().await;
+    let (db, _, _ws) = with_postgres(&hub, "0.7.1").await;
+    connect_app(&hub).await;
+    let res = hub.call("POST", &format!("/api/deploy/apps/{db}/backups"), Value::Null).await;
+    assert_eq!(code(res).await, "deployer_outdated");
+    assert!(gh.lock().unwrap().calls.is_empty());
 }

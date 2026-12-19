@@ -35,7 +35,7 @@ const groupList = (): ServerGroup[] => serverGroups.map((x) => ({ ...x, user_ids
 const sees = (id: string) => me()?.role === 'admin' || (!!me() && visible(me()!, groupList()).has(id))
 const randomId = (prefix: string) => `${prefix}_${Math.random().toString(36).slice(2, 8)}`
 let settings: Settings = { telegram_token_set: false, telegram_chat_id: '', ping_url: '', webhook_set: false, muted_until: null }
-let backups: BackupSettings = { set: false, repository: null, public_key: null, key_downloaded_at: null, key_downloaded_by: null }
+let backups: BackupSettings = { set: false, repository: null, public_key: null, key_downloaded_at: null, key_downloaded_by: null, app: null, via_app: false }
 
 const g = (kind: Group['kind'], name: string, cpu_pct: number, mb: number, project?: string, app?: string): Group =>
   ({ kind, name, cpu_pct, mem_bytes: mb * MB, project, app })
@@ -290,6 +290,22 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
     if (body.repository.endsWith('/public')) return fail(400, 'public_repository', `${body.repository} is public. Backups go only to a private repository.`)
     backups = { ...backups, set: true, repository: body.repository, public_key: backups.public_key ?? 'age1mockmockmockmockmockmockmockmockmockmockmockmockmockmockmo' }
     return Response.json(backups)
+  }
+  // GitHub cannot be reached from here: open /settings?section=backups&github=created&code=x&state=y to walk the rest.
+  if (key === 'POST /settings/backups/github/start') return fail(409, 'public_url_not_https', 'GitHub sends you back only to an https address. Set TEMUKU_PUBLIC_URL to one, or use a token instead.')
+  if (key === 'POST /settings/backups/github/created') {
+    backups = { ...backups, app: 'temuku-backups-mock' }
+    return Response.json({ install_url: '/settings?section=backups&github=installed&installation_id=1&setup_action=install' })
+  }
+  if (key === 'POST /settings/backups/github/installed') {
+    const repositories = [{ full_name: 'mock/backups', private: true }, { full_name: 'mock/archive', private: true }, { full_name: 'mock/site', private: false }]
+    if (body.repository) backups = { ...backups, set: true, via_app: true, repository: body.repository, public_key: backups.public_key ?? 'age1mockmockmockmockmockmockmockmockmockmockmockmockmockmockmo' }
+    return Response.json({ repositories, settings: backups })
+  }
+  if (key === 'DELETE /settings/backups/github') {
+    const app_url = `https://github.com/settings/apps/${backups.app}`
+    backups = { ...backups, app: null, set: backups.set && !backups.via_app, via_app: false }
+    return Response.json({ app_url, settings: backups })
   }
   if (key === 'POST /settings/backups/key') {
     backups = { ...backups, key_downloaded_at: now(), key_downloaded_by: 'admin' }

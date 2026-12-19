@@ -2,7 +2,7 @@
 use crate::{
     alerts, apps, backup_runs, backups,
     auth::{self, User},
-    connections, cron, db, deploy, deploy_api, deployer, disk,
+    connections, cron, db, deploy, deploy_api, deployer, disk, github_app,
     live::{self, Viewer},
     mcp, monitor, notify, oauth, projects, projects_api, proposals, users, App, Shared, VERSION,
 };
@@ -149,7 +149,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
         (
             header::CONTENT_SECURITY_POLICY,
             "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; \
-             object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+             object-src 'none'; base-uri 'none'; form-action 'self' https://github.com; frame-ancestors 'none'",
         ),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::X_FRAME_OPTIONS, "DENY"),
@@ -235,6 +235,10 @@ pub fn router(app: Shared) -> Router {
         .route("/api/settings/test-webhook", post(test_webhook))
         .route("/api/settings/backups", get(backups::get).put(backups::save))
         .route("/api/settings/backups/key", post(backups::key))
+        .route("/api/settings/backups/github", delete(github_app::disconnect))
+        .route("/api/settings/backups/github/start", post(github_app::start))
+        .route("/api/settings/backups/github/created", post(github_app::created))
+        .route("/api/settings/backups/github/installed", post(github_app::installed))
         .route("/api/users", get(users::list).post(users::invite))
         .route("/api/users/{id}", patch(users::update).delete(users::delete))
         .route("/api/users/{id}/link", post(users::renew_link))

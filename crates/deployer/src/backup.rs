@@ -273,7 +273,7 @@ fn download(r: &Restore) -> Result<(Box<dyn Read>, Option<u64>), String> {
     let (host, path) = match status {
         200 => return Ok((body, size)),
         301 | 302 | 303 | 307 | 308 => file_host(&location).ok_or("GitHub sent the download to a place that is not one of its hosts for files.")?,
-        401 => return Err("GitHub does not accept the backup token any more. Save the repository with a new token in the hub settings.".into()),
+        401 => return Err("GitHub does not accept the backup token any more. Save the repository with a new token, or connect GitHub again, in the hub settings.".into()),
         403 | 404 => return Err(format!("GitHub refused the download (HTTP {status}). The file may be gone with its day, or the token may no longer read the repository.")),
         _ => return Err(format!("GitHub answered the download with HTTP {status}.")),
     };
@@ -501,8 +501,8 @@ fn upload(b: &Backup, asset: &str, file: &mut File, size: u64) -> Result<u64, St
             body.take(64 << 10).read_to_string(&mut text).map_err(broke)?;
             serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["id"].as_u64()).ok_or_else(|| "GitHub's answer to the upload cannot be read.".into())
         }
-        401 => Err("GitHub does not accept the backup token any more. Save the repository with a new token in the hub settings.".into()),
-        403 | 404 => Err(format!("GitHub refused the upload (HTTP {status}). Check that the backup token may still write to the repository.")),
+        401 => Err("GitHub does not accept the backup token any more. Save the repository with a new token, or connect GitHub again, in the hub settings.".into()),
+        403 | 404 => Err(format!("GitHub refused the upload (HTTP {status}). Check that the backup token or the GitHub App may still write to the repository.")),
         422 => Err(format!("The release already holds a file named {asset}.")),
         code => Err(format!("GitHub answered the upload with HTTP {code}.")),
     }

@@ -495,6 +495,15 @@ CREATE INDEX backups_of_app ON backups (app_id, started);
 ALTER TABLE tenants ADD COLUMN role TEXT;
 -- backup, test (the weekly restore of the newest backup into a temporary database) or restore.
 ALTER TABLE backups ADD COLUMN kind TEXT NOT NULL DEFAULT 'backup';
+","
+-- A GitHub App that the hub settings made for the backups instead of a token: its id and slug, the organization that owns
+-- it ('' for the owner's own account), its private key sealed, and once installed the installation. backup_token wins
+-- while it is set.
+ALTER TABLE settings ADD COLUMN backup_app_id INTEGER;
+ALTER TABLE settings ADD COLUMN backup_app_slug TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN backup_app_org TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN backup_app_key BLOB;
+ALTER TABLE settings ADD COLUMN backup_installation INTEGER;
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

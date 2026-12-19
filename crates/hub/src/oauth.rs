@@ -148,12 +148,12 @@ fn shown_name(name: &str) -> String {
 
 const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn base64(bytes: &[u8]) -> String {
+pub fn base64(bytes: &[u8]) -> String {
     let three = |c: &[u8]| (0..3).fold(0, |n, i| n << 8 | u32::from(c.get(i).copied().unwrap_or(0)));
     bytes.chunks(3).flat_map(|c| (0..=c.len()).map(move |i| LETTERS[(three(c) >> (18 - 6 * i) & 63) as usize] as char)).collect()
 }
 
-fn unbase64(text: &str) -> Option<Vec<u8>> {
+pub fn unbase64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     for c in text.as_bytes().chunks(4) {
         let mut n = 0;

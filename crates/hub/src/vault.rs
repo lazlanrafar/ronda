@@ -34,7 +34,7 @@ fn has_values(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM services WHERE secrets IS NOT NULL) OR EXISTS (SELECT 1 FROM projects WHERE secrets IS NOT NULL)
            OR EXISTS (SELECT 1 FROM deploys WHERE spec IS NOT NULL) OR EXISTS (SELECT 1 FROM proposals WHERE content IS NOT NULL)
-           OR EXISTS (SELECT 1 FROM settings WHERE backup_token IS NOT NULL OR backup_identity IS NOT NULL)
+           OR EXISTS (SELECT 1 FROM settings WHERE backup_token IS NOT NULL OR backup_identity IS NOT NULL OR backup_app_key IS NOT NULL)
            OR EXISTS (SELECT 1 FROM tenants WHERE secrets IS NOT NULL)",
         [],
         |r| r.get(0),
@@ -115,6 +115,8 @@ mod tests {
         assert!(!super::has_values(&conn).unwrap());
         conn.execute_batch("PRAGMA foreign_keys = OFF; INSERT INTO tenants (app_id, name, secrets) VALUES (1, 'shop', x'00');").unwrap();
         assert!(super::has_values(&conn).unwrap());
+        conn.execute_batch("DELETE FROM tenants; UPDATE settings SET backup_app_key = x'00';").unwrap();
+        assert!(super::has_values(&conn).unwrap(), "the key of the GitHub App of the backups");
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }

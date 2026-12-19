@@ -12,6 +12,7 @@ mod deploy;
 mod deploy_api;
 mod deployer;
 mod disk;
+mod github_app;
 mod live;
 mod managed;
 mod mcp;
@@ -83,6 +84,8 @@ pub struct App {
     pub check_repository: fn(&str, &str) -> Result<(), ApiError>,
     /// `backups::call_github`; the tests put in a GitHub of their own.
     pub github: backups::GitHub,
+    /// The GitHub Apps for the backups that admins started to make.
+    pub github_states: Mutex<github_app::States>,
     /// The time the tests set; 0 is the real one.
     #[cfg(test)]
     pub clock: std::sync::atomic::AtomicI64,
@@ -112,6 +115,7 @@ impl App {
             telegram_api: "https://api.telegram.org".into(),
             check_repository: backups::check_github,
             github: Box::new(backups::call_github),
+            github_states: Mutex::default(),
             #[cfg(test)]
             clock: Default::default(),
         }))

@@ -488,7 +488,7 @@ pub mod check {
         let postgres = r.owner == "postgres";
         let into = |d: &str| restored(d) && d.starts_with("postgres_restored_") == postgres;
         repository(&r.repository)
-            && github_token(&r.token)
+            && job_token(&r.token)
             && r.asset > 0
             && r.identity.starts_with("AGE-SECRET-KEY-1")
             && r.sha256.len() == 64
@@ -513,6 +513,13 @@ pub mod check {
         token.len() <= 255 && token.strip_prefix("github_pat_").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
     }
 
+    /// What a backup or a restore job carries: a fine-grained token, or one of an hour that the hub made with its GitHub App
+    /// for the backup repository only.
+    pub fn job_token(token: &str) -> bool {
+        let app = token.len() <= 255 && token.strip_prefix("ghs_").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+        github_token(token) || app
+    }
+
     /// `postgres` or the database of a project, each once, each with an asset of its own name that is safe in a URL. A
     /// restored database names its owner role.
     pub fn backup(b: &super::Backup) -> bool {
@@ -522,7 +529,7 @@ pub mod check {
         };
         let mut seen = std::collections::HashSet::new();
         repository(&b.repository)
-            && github_token(&b.token)
+            && job_token(&b.token)
             && b.recipient.starts_with("age1")
             && (1..=100).contains(&b.dumps.len())
             && b.dumps.iter().all(|d| {
@@ -718,12 +725,23 @@ mod tests {
             assert!(!check::backup(&b(bad.clone())), "{bad:?}");
         }
         let ok = b(vec![dump("postgres", "postgres.dump.age")]);
-        let changes: [fn(&mut Backup); 4] = [|b| b.token = "ghp_classic".into(), |b| b.token = "github_pat_a\r\nX: y".into(), |b| b.repository = "acme/b/c".into(), |b| b.recipient = "x".into()];
+        let changes: [fn(&mut Backup); 6] = [
+            |b| b.token = "ghp_classic".into(),
+            |b| b.token = "github_pat_a\r\nX: y".into(),
+            |b| b.token = "ghs_".into(),
+            |b| b.token = "ghs_a\nX: y".into(),
+            |b| b.repository = "acme/b/c".into(),
+            |b| b.recipient = "x".into(),
+        ];
         for change in changes {
             let mut bad = ok.clone();
             change(&mut bad);
             assert!(!check::backup(&bad), "{bad:?}");
         }
+        // A token of an hour that the hub made with its GitHub App.
+        let mut app = ok.clone();
+        app.token = "ghs_16C7e42F292c6912E7710c838347Ae178B4a".into();
+        assert!(check::backup(&app));
         for (good, bad) in [("acme/backups", "acme"), ("my-org/db.backups_2", "acme/.."), ("a/b", "-acme/b"), ("A1/.github", "acme/b?x=1")] {
             assert!(repository(good) && !repository(bad), "{good} {bad}");
         }
