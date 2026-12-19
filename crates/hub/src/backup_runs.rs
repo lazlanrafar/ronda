@@ -38,7 +38,7 @@ const MAX_KEEP: i64 = 90;
 /// Of the releases of one service that the hub reads; more is left alone.
 const MAX_TAGS: usize = 1000;
 /// The first deployer that takes a token of the GitHub App (`ghs_`).
-const APP_TOKENS_SINCE: &str = "0.7.3";
+const APP_TOKENS_SINCE: &str = "0.7.4";
 
 /// The newest 03:00 UTC at or before `now`.
 fn due_since(now: i64) -> i64 {

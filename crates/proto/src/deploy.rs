@@ -516,7 +516,8 @@ pub mod check {
     /// What a backup or a restore job carries: a fine-grained token, or one of an hour that the hub made with its GitHub App
     /// for the backup repository only.
     pub fn job_token(token: &str) -> bool {
-        let app = token.len() <= 255 && token.strip_prefix("ghs_").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+        // Since 2026 GitHub makes them stateless, `ghs_APPID_JWT`: about 520 characters with the dots and dashes of a JWT.
+        let app = token.len() <= 2048 && token.strip_prefix("ghs_").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)));
         github_token(token) || app
     }
 
@@ -742,6 +743,12 @@ mod tests {
         let mut app = ok.clone();
         app.token = "ghs_16C7e42F292c6912E7710c838347Ae178B4a".into();
         assert!(check::backup(&app));
+        app.token = format!("ghs_1234567_eyJhbGciOiJSUzI1NiJ9.{}.{}-_x", "a".repeat(300), "B".repeat(170));
+        assert!(app.token.len() > 500 && check::backup(&app));
+        for bad in [format!("ghs_{}", "a".repeat(2045)), "ghs_a.b c".into(), "ghs_a/b".into()] {
+            app.token = bad;
+            assert!(!check::backup(&app), "{}", app.token.len());
+        }
         for (good, bad) in [("acme/backups", "acme"), ("my-org/db.backups_2", "acme/.."), ("a/b", "-acme/b"), ("A1/.github", "acme/b?x=1")] {
             assert!(repository(good) && !repository(bad), "{good} {bad}");
         }
