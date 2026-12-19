@@ -2,7 +2,9 @@
 export type GithubReturn = { step: 'created'; code: string; state: string } | { step: 'installed'; installation_id: number }
 
 /** The step named by the address GitHub sent the owner back to, or null when it is none or cannot be read. */
-export function githubReturn(query: URLSearchParams): GithubReturn | null {
+export function githubReturn(search: string): GithubReturn | null {
+  // A second "?" may come when GitHub adds its values to an address that has a query already.
+  const query = new URLSearchParams(search.replace(/^\?/, '').replaceAll('?', '&'))
   const [code, state, id] = [query.get('code'), query.get('state'), query.get('installation_id')]
   switch (query.get('github')) {
     case 'created':

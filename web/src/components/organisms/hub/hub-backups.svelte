@@ -34,7 +34,7 @@
   api<BackupSettings>('GET', '/settings/backups').then(show, (e) => (error = message(e)))
 
   // Back from GitHub: the address is cleaned at once, so a reload never sends a used code again.
-  const back = githubReturn(new URLSearchParams(location.search))
+  const back = githubReturn(location.search)
   if (back) {
     go(`${location.pathname}?section=backups`, true)
     finish().catch((e) => (error = message(e)))

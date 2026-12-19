@@ -58,6 +58,10 @@ The response carries no instructions.
 | `GET /api/settings/backups` (admin) | | `BackupSettings` |
 | `PUT /api/settings/backups` (admin) | `{repository, token}`: `owner/name` and a fine-grained token (`github_pat_...`) of that repository with Contents read and write | `BackupSettings`. 400 `invalid_repository`, `invalid_token`, `github_token_refused`, `repository_not_found`, `public_repository`, `missing_rights`, `repository_moved`; 502 `github_unreachable`, `github_busy`, `github_failed`. Nothing is saved on an error |
 | `POST /api/settings/backups/key` (admin) | | `{identity}`: the private key as an age identity file (`AGE-SECRET-KEY-1...`). Recorded as the last download and told on Telegram and the webhook; 409 `backups_not_set` |
+| `POST /api/settings/backups/github/start` (admin) | `{organization?}` | `{url, manifest, state}`: the browser posts `manifest` to `url` on github.com. The state works once, for 10 minutes, for this admin. 409 `public_url_not_https` |
+| `POST /api/settings/backups/github/created` (admin) | `{code, state}` from GitHub's redirect | `{install_url}`; the App id, slug and sealed private key are kept, GitHub's client and webhook secrets dropped. 400 for a state that is unknown, used, expired or of another admin |
+| `POST /api/settings/backups/github/installed` (admin) | `{installation_id, repository?}` | `{repositories: [{full_name, private}], settings}`. 400 `foreign_installation` when the App JWT cannot see it; a public or unreachable repository is refused. One private repository is chosen by itself |
+| `DELETE /api/settings/backups/github` (admin) | | `{app_url, settings}`: the App is uninstalled (best effort) and forgotten; `app_url` is where the owner deletes it on GitHub |
 | `POST /api/mute` (admin) | `{minutes}` as above, for every server | `Settings` |
 | `GET /api/users` (admin) | | `User[]`, by username |
 | `POST /api/users` (admin) | `{username, role, group_ids, server_ids}` | `Invited`; the link is shown once and works once, for 7 days; 409 `username_taken` |
