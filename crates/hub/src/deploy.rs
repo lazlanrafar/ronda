@@ -765,9 +765,12 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
 /// Every value that the containers of an app may know: what it was deployed with, and what is saved now.
 pub fn hidden(app: &App, conn: &Connection, id: i64) -> Result<Hidden, ApiError> {
     let row = by_id(conn, id)?.ok_or_else(no_app)?;
+    // Whoever sees the app reads these names anyway; a role or database named alike would turn them into holes.
+    let names = [&row.project, &row.name, &row.slug];
+    let secret = |value: &str| !names.iter().any(|name| name.as_str() == value);
     let mut hidden = Hidden::default();
     let mut add = |stored: Stored| {
-        stored.spec.env.iter().chain(&stored.borrowed).for_each(|(key, value)| hidden.value(key, value));
+        stored.spec.env.iter().chain(&stored.borrowed).filter(|(_, value)| secret(value)).for_each(|(key, value)| hidden.value(key, value));
         stored.spec.files.iter().for_each(|file| hidden.file(&file.path, &file.content));
     };
     let deploys: Vec<i64> = conn
@@ -780,7 +783,7 @@ pub fn hidden(app: &App, conn: &Connection, id: i64) -> Result<Hidden, ApiError>
     let loaded = projects::load(app, conn, row.project_id)?;
     // A broken reference only means that this value never reached a container.
     let env = references::resolve(&loaded.scope, &row.name).into_iter().filter_map(|(key, value)| Some((key, value.ok()?)));
-    env.chain(references::borrowed(&loaded.scope, &row.name)).for_each(|(key, value)| hidden.value(&key, &value));
+    env.chain(references::borrowed(&loaded.scope, &row.name)).filter(|(_, value)| secret(value)).for_each(|(key, value)| hidden.value(&key, &value));
     loaded.files.get(&id).into_iter().flatten().for_each(|(path, content)| hidden.file(path, content));
     Ok(hidden)
 }
