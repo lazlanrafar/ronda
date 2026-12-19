@@ -45,7 +45,8 @@
     </label>
     <label class="grid gap-1">
       <span>Fine-grained token</span>
-      <Input type="password" bind:value={token} autocomplete="off" placeholder={saved.set ? 'Saved. Paste a new one to change it.' : 'github_pat_...'} />
+      <!-- Browsers ignore "off" here and fill in a saved login; "new-password" stops that. -->
+      <Input type="password" bind:value={token} autocomplete="new-password" placeholder={saved.set ? 'Saved. Paste a new one to change it.' : 'github_pat_...'} />
       <span class="text-muted-ink text-xs">
         Make it on GitHub for this repository only, with the permission Contents: read and write. The hub checks it before it saves, and refuses a public repository.
       </span>
